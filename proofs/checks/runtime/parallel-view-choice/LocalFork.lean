@@ -105,6 +105,31 @@ theorem ignoring_completed_prefix_rows_preserves_unfinished_rows
 
 #print axioms ignoring_completed_prefix_rows_preserves_unfinished_rows
 
+/-- When selecting a parallel borrow, an outside row waiting for a peer in a
+strict source suffix contributes no immediate operation. Removing these rows
+preserves the order and multiplicity of every admitted row and every row
+outside the suffix, including earlier prerequisites and independent siblings. -/
+theorem removing_waiting_successors_preserves_the_competing_rows
+    {α : Type} (rows : List α) (admitted waiting suffix : α → Bool)
+    (disjoint : ∀ row ∈ rows, admitted row = true → waiting row = false) :
+    let kept := rows.filter fun row => !(waiting row && suffix row)
+    kept.filter admitted = rows.filter admitted ∧
+      kept.filter (fun row => !suffix row) = rows.filter (fun row => !suffix row) := by
+  dsimp only
+  constructor
+  · simp only [List.filter_filter]
+    apply List.filter_congr
+    intro row member
+    cases h : admitted row with
+    | false => simp
+    | true => simp [disjoint row member h]
+  · simp only [List.filter_filter]
+    apply List.filter_congr
+    intro row _
+    cases suffix row <;> simp
+
+#print axioms removing_waiting_successors_preserves_the_competing_rows
+
 /-- Source ranges, rather than the previous visit's selected arm, determine
 which arm contains a proposed parallel group. -/
 def armAt (first split finish event : Nat) : Option Bool :=

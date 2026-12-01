@@ -12,6 +12,81 @@ type Work = g::Msg<232, ()>;
 type Ack = g::Msg<233, ()>;
 type Tick = g::Msg<234, ()>;
 
+#[hibana_runtime::main(crate::in_process::InProcess::default())]
+#[test]
+async fn a_pending_loan_return_leaves_the_workers_parallel_prefix_borrowable()
+-> Result<(), hibana::EndpointError> {
+    use hibana::{
+        Endpoint,
+        runtime::resolver::{DecisionArm, ResolverRef},
+    };
+    type Loan<'r> = g::Msg<0, Endpoint<'r, 3>>;
+    type Left = g::Msg<1, ()>;
+    type Right = g::Msg<2, ()>;
+    type Notice = g::Msg<3, ()>;
+    type Independent = g::Msg<4, ()>;
+    type Returned<'r> = g::Msg<5, Endpoint<'r, 3>>;
+    let choice = g::route(
+        g::send::<3, 2, Left>(),
+        g::seq(g::send::<3, 2, Right>(), g::send::<1, 2, Notice>()),
+    )
+    .resolve::<0>();
+    let global = g::seq(
+        g::send::<0, 1, Loan>(),
+        g::seq(
+            g::par(choice, g::send::<3, 2, Independent>()),
+            g::send::<1, 0, Returned>(),
+        ),
+    );
+    let owner_program = project::<0>(&global);
+    let worker_program = project::<1>(&global);
+    let peer_program = project::<2>(&global);
+    let resource_program = project::<3>(&global);
+    for arm in [DecisionArm::Left, DecisionArm::Right] {
+        let network = common::TestTransport::new();
+        let [mut a, mut b, mut c] = [[0; 16384]; 3];
+        let [mut sa, mut sb, mut sc] = core::array::from_fn(|_| SessionKitStorage::uninit());
+        let initial = sa.init().rendezvous(&mut a, network.clone()).unwrap();
+        let holder = sb.init().rendezvous(&mut b, network.clone()).unwrap();
+        let service = sc.init().rendezvous(&mut c, network).unwrap();
+        holder
+            .set_resolver(
+                &resource_program,
+                ResolverRef::<0>::decision_state(&arm, |a| Ok(*a)),
+            )
+            .unwrap();
+        let sid = SessionId::new(12960);
+        let mut owner = initial.enter(sid, &owner_program).unwrap();
+        let resource = initial.enter(sid, &resource_program).unwrap();
+        let mut worker = holder.enter(sid, &worker_program).unwrap();
+        let mut peer = service.enter(sid, &peer_program).unwrap();
+        owner.send::<Loan>(resource).await?;
+        let mut resource = worker.recv::<Loan>().await?;
+        {
+            // Notice depends on a choice made through the delegated view.
+            let [mut notice] = worker.par()?;
+            let [mut decision, mut independent] = resource.par()?;
+            independent.send::<Independent>(&()).await?;
+            peer.recv::<Independent>().await?;
+            match arm {
+                DecisionArm::Left => {
+                    decision.send::<Left>(&()).await?;
+                    peer.recv::<Left>().await?;
+                }
+                DecisionArm::Right => {
+                    decision.send::<Right>(&()).await?;
+                    peer.recv::<Right>().await?;
+                    notice.send::<Notice>(&()).await?;
+                    peer.recv::<Notice>().await?;
+                }
+            }
+        }
+        worker.send::<Returned>(resource).await?;
+        let _resource = owner.recv::<Returned>().await?;
+    }
+    Ok(())
+}
+
 #[path = "common/admission_observations.rs"]
 mod admission_observations;
 use admission_observations::{observed_poll, record_contracts, record_observation};

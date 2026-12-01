@@ -243,6 +243,12 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
             }
             if source.contains(&event) {
                 inside = true;
+            } else if admission.is_err()
+                && self.context.program.source_precedes(source.end - 1, event)
+            {
+                // A later operation waiting on another view (including the
+                // return of that view) cannot compete with its own parallel prefix.
+                continue;
             } else if !self.progress.cursor.completed_roll_alternative_to(
                 index,
                 source.start,
