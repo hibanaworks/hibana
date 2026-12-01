@@ -3,8 +3,11 @@ open Hibana
 theorem physicalFamilySourceChecks : physicalFamily.all ProtocolProjectionMember.sourceCheck = true := by
   native_decide
 
+-- Separate kernel reductions retain the same checks for every list element.
 theorem physicalFamilyDescriptorChecks : physicalFamily.all ProtocolProjectionMember.descriptorCheck = true := by
-  decide
+  simp only [physicalFamily, List.all_cons, List.all_nil, Bool.and_eq_true, and_true]
+  repeat' apply And.intro
+  all_goals as_aux_lemma => decide
 
 theorem physicalFamilyQualified : ProjectionFamilyRefines physicalFamily :=
   a_checked_projection_family_refines physicalFamilySourceChecks physicalFamilyDescriptorChecks
@@ -50,9 +53,18 @@ theorem physicalCyclicAllRolesRefine :
 theorem physicalCyclicMutationsWithinDomain :
     (physicalRole0Mutants ++ physicalRole1Mutants ++ physicalRole2Mutants).all (·.physicalFastDomain) = true := by decide
 
-theorem physicalCyclicRole0MutationsRejected : physicalRole0Mutants.all (fun d => !d.physicalFastCheck) = true := by decide
-theorem physicalCyclicRole1MutationsRejected : physicalRole1Mutants.all (fun d => !d.physicalFastCheck) = true := by decide
-theorem physicalCyclicRole2MutationsRejected : physicalRole2Mutants.all (fun d => !d.physicalFastCheck) = true := by decide
+theorem physicalCyclicRole0MutationsRejected : physicalRole0Mutants.all (fun d => !d.physicalFastCheck) = true := by
+  simp only [physicalRole0Mutants, List.all_cons, List.all_nil, Bool.and_eq_true, and_true]
+  repeat' apply And.intro
+  all_goals as_aux_lemma => decide
+theorem physicalCyclicRole1MutationsRejected : physicalRole1Mutants.all (fun d => !d.physicalFastCheck) = true := by
+  simp only [physicalRole1Mutants, List.all_cons, List.all_nil, Bool.and_eq_true, and_true]
+  repeat' apply And.intro
+  all_goals as_aux_lemma => decide
+theorem physicalCyclicRole2MutationsRejected : physicalRole2Mutants.all (fun d => !d.physicalFastCheck) = true := by
+  simp only [physicalRole2Mutants, List.all_cons, List.all_nil, Bool.and_eq_true, and_true]
+  repeat' apply And.intro
+  all_goals as_aux_lemma => decide
 
 theorem physicalDeploymentsExact : ProjectionDeploymentsExact physicalFamily physicalDeployment :=
   checked_projection_deployments_are_exact _ _ (by decide)

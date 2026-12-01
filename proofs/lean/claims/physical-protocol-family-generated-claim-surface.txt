@@ -17,8 +17,8 @@ physicalCyclicRole2MutationsRejected : (physicalRole2Mutants.all fun d => !d.phy
 physicalCyclicRolesAccepted : List.map (fun x => x.physicalFastCheck) generatedCyclicRollVerifiedProtocol.descriptors =
   [true, true, true]
 physicalDeploymentCorruptRejected : let ds := physicalDeployment[7];
-let im := ds.roleImages[0];
-let entry :=
+have im := ds.roleImages[0];
+have entry :=
   {
     roleImages :=
       ds.roleImages.set 0
@@ -54,5 +54,5 @@ physicalFamilyIdentityOrder : List.map (fun m => (m.choreo, m.certificate)) phys
     (generatedCyclicRollChoreo, generatedCyclicRollVerifiedProtocol)]
 physicalFamilyQualified : ProjectionFamilyRefines physicalFamily
 physicalFamilySourceChecks : physicalFamily.all ProtocolProjectionMember.sourceCheck = true
-physicalOutsideScopeRejected : let d := generatedCyclicRollProjectionRole0Exact;
+physicalOutsideScopeRejected : have d := generatedCyclicRollProjectionRole0Exact;
 { image := d.image, choreo := d.choreo.seq (Choreo.send 1 0 7 0) }.physicalFastCheck = false
