@@ -1473,18 +1473,30 @@ async fn qualify(programs: Programs, scenario: Scenario<'_>) {
             "shape={name} missing source plan={line}"
         );
         if prefix_visits != 0 {
-            let mut key = Vec::new();
+            // A whole-view offer can resolve the other parallel arm before its
+            // first scheduled send. Supply each resolver's next scripted choice
+            // from the start of that visit, retaining its last input after it ends.
             let mut inputs = vec![false; usize::from(resolver_count)];
-            let mut history = Vec::new();
-            for (index, command) in commands.iter().enumerate() {
-                key.push(2 * u16::from(command.message.event) + u16::from(command.receive));
+            for command in &commands {
+                for &(id, right) in command.message.decisions {
+                    inputs[usize::from(id)] = right;
+                }
+            }
+            let mut script_inputs = Vec::with_capacity(commands.len());
+            for &command in commands.iter().rev() {
                 for &(id, right) in command.message.decisions {
                     inputs[usize::from(id)] = right;
                 }
                 let choice = (0..resolver_count)
                     .filter(|&id| inputs[usize::from(id)])
                     .collect::<Vec<_>>();
-                history.push(retained_input(programs.resolver_roles, *command, &choice));
+                script_inputs.push(retained_input(programs.resolver_roles, command, &choice));
+            }
+            let mut key = Vec::new();
+            let mut history = Vec::new();
+            for (index, (command, input)) in commands.iter().zip(script_inputs.into_iter().rev()).enumerate() {
+                key.push(2 * u16::from(command.message.event) + u16::from(command.receive));
+                history.push(input);
                 prefixes
                     .entry((key.clone(), history.clone()))
                     .or_insert_with(|| commands[..=index].to_vec());

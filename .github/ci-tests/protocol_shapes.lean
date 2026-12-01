@@ -1931,16 +1931,22 @@ theorem probe_identity_preserves_the_recorded_input_history
 
 #print axioms probe_identity_preserves_the_recorded_input_history
 
--- Completed scripts name exact source occurrences. Derive their persistent
--- resolver input independently from each enclosing source scope.
+-- Whole-view offer may first visit a resolver in a parallel sibling. Its
+-- callback input is the arm of that resolver's next scripted occurrence, or
+-- its final arm once no occurrence remains. Derive the input from source ranges.
 def shapeWordInputs (source : Source) (word : List Nat) : List (List Nat) :=
-  (word.foldl (fun (state : List Nat × List (List Nat)) command =>
-    let inputs := (shapeResolvers source 0).foldl (fun inputs (scope, id) =>
+  let scopes := shapeResolvers source 0
+  let update := fun (inputs : List Nat) (command : Nat) =>
+    scopes.foldl (fun inputs (scope, id) =>
       if scope.start ≤ command / 2 && command / 2 < scope.stop then
         let without := inputs.filter (· != id)
         if scope.split ≤ command / 2 then (id :: without).mergeSort (· ≤ ·) else without
-      else inputs) state.1
-    (inputs, state.2 ++ [inputs])) ([], [])).2
+      else inputs) inputs
+  let finalInputs := word.foldl update []
+  (word.foldr (fun command (state : List Nat × List (List Nat)) =>
+    let inputs := update state.1 command
+    (inputs, (if shapeRecordsResolverInput source command then inputs else []) :: state.2))
+    (finalInputs, [])).2
 
 private def opaqueControlBeforeDelegatedChoice : Source := .seq
   (.send ⟨⟨0, 0⟩, ⟨0, 1⟩, 0, .endpoint ⟨0, 3⟩⟩)
@@ -2381,7 +2387,7 @@ def shapeCompletedAdvance (prepared : ShapePlan source) (points : List SourcePoi
     | _ => false
 
 def shapeCheckCompleted (source : Source) (name : Nat) (parallelCoverage : Bool)
-    (outputPath : String) : IO (Nat × Nat × List (List Nat)) := do
+    (outputPath : String) : IO (Nat × Nat × List (List Nat × List (List Nat))) := do
   let exhaustiveCount := shapeScriptCount source
   let root := System.FilePath.mk outputPath / ".."
   let scripts ← IO.FS.Handle.mk (root / "scripts" / s!"{name}.jsonl") .read
@@ -2402,7 +2408,7 @@ def shapeCheckCompleted (source : Source) (name : Nat) (parallelCoverage : Bool)
   let mut parallelRows : Std.HashMap (List String) (List (List Bool)) := {}
   let mut previousRank : Option Nat := none
   let mut calls := 0
-  let mut prefixes : Std.HashMap (List Nat) Unit := {}
+  let mut prefixes : Std.HashSet (List Nat × List (List Nat)) := {}
   for index in [:count] do
     let script : Lean.Json ← shapeReadLine scripts
     let (choices, rank, messages, word) ← match shapeScriptKey source script 0 0 0 with
@@ -2412,8 +2418,9 @@ def shapeCheckCompleted (source : Source) (name : Nat) (parallelCoverage : Bool)
         previousRank.all (fun previous => previous < rank) do
       throw (IO.userError s!"shape {name}: missing or duplicate completed script")
     previousRank := some rank
+    let inputs := shapeWordInputs source word
     for cutWord in shapeWordPrefixes word do
-      prefixes := prefixes.insert cutWord ()
+      prefixes := prefixes.insert (cutWord, inputs.take cutWord.length)
     let key := choices.mergeSort (· ≤ ·)
     let some matching := plans.get? key
       | throw (IO.userError s!"shape {name} script {index}: script has no accepted source path; choices={choices}; source={(plans.toList.take 4).map Prod.fst}")
@@ -2464,7 +2471,7 @@ def shapeCheckCompleted (source : Source) (name : Nat) (parallelCoverage : Bool)
           | .error error => throw (IO.userError error)
         unless shapeParallelPairsCovered width rows do
           throw (IO.userError s!"shape {name}: missing parallel pair coverage")
-  pure (2 * count, calls, prefixes.toList.map Prod.fst)
+  pure (2 * count, calls, prefixes.toList)
 
 def shapeCheckGuardedReentry : IO Unit := do
   -- Evaluate the whole bounded plan set natively. The general anchor theorem
@@ -2709,15 +2716,12 @@ def main (args : List String) : IO UInt32 := do
     -- the driver's opaque-input contract, independent of the current visit.
     -- Keep every controller input, even after its choice is already known.
     -- Each resulting history still needs a checked source execution below.
-    let normalizedInputs := plannedPrefixes.map fun word =>
-      (word, (word.zip (shapeWordInputs source word)).map fun (command, input) =>
-        if shapeRecordsResolverInput source command then input else [])
-    unless normalizedInputs.all (fun (word, inputs) =>
+    unless plannedPrefixes.all (fun (word, inputs) =>
         shapeInputsAlreadyCanonical source word inputs) do
       throw (IO.userError "source scripts have noncanonical opaque inputs")
     let shortPrefixes := if shapeRepetitions source == 0 then
       shapeShortPrefixes source (candidates.map ShapePlan.of) choices else []
-    let prefixes := (normalizedInputs ++ shortPrefixes).eraseDups
+    let prefixes := (plannedPrefixes ++ shortPrefixes).eraseDups
     let handle ← IO.FS.Handle.mk (System.FilePath.mk outputPath / s!"{input.name}.jsonl") .read
     let header : ShapeOutputHeader ← match
         (Lean.Json.parse (← handle.getLine) >>= Lean.fromJson? : Except String ShapeOutputHeader) with
