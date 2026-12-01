@@ -101,6 +101,15 @@ fn lean_auditors_fail_closed_on_mutants_and_process_failures() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("lean-stderr-evidence"));
     }
     install(good, 0);
+    // Replacing a reviewed declaration with an equally sized, well-typed
+    // inventory must fail before the recorded Lean output can be accepted.
+    fs::write(&generated, "theorem unreviewed : True := by trivial\n").unwrap();
+    let replaced = run();
+    assert!(!replaced.status.success());
+    assert!(
+        String::from_utf8_lossy(&replaced.stderr)
+            .contains("missing=[\"fixture\"] unexpected=[\"unreviewed\"]")
+    );
     for mutant in [
         "private axiom hidden : False\n",
         "example : True := by trivial\n",
@@ -178,7 +187,11 @@ fn static_inventory_rejects_hidden_claims_and_changed_closures() {
     fs::create_dir_all(root.join("bin")).unwrap();
     fs::create_dir_all(root.join("Hibana")).unwrap();
     let source = root.join("Hibana/Claims.lean");
-    fs::write(&source, "theorem fixture : True := by trivial\n").unwrap();
+    fs::write(
+        &source,
+        "namespace Hibana\ntheorem fixture : True := by trivial\nend Hibana\n",
+    )
+    .unwrap();
     let snapshot = root.join("claims.txt");
     fs::write(&snapshot, "Hibana.fixture : True\n").unwrap();
     let good = "HIBANA_STATIC_CLAIM_SURFACE_BEGIN\nHibana.fixture : True\nHIBANA_STATIC_CLAIM_SURFACE_END\nHIBANA_ENV_THEOREM=Hibana.fixture\nHIBANA_COMPILED_AXIOMS=0\n'Hibana.fixture' does not depend on any axioms\n";
@@ -211,7 +224,7 @@ fn static_inventory_rejects_hidden_claims_and_changed_closures() {
         good.replace("HIBANA_ENV_THEOREM=Hibana.fixture\n", ""),
         good.replace(
             "HIBANA_ENV_THEOREM=Hibana.fixture",
-            "HIBANA_ENV_THEOREM=Hibana.fixture\nHIBANA_ENV_THEOREM=Hibana.hidden",
+            "HIBANA_ENV_THEOREM=Hibana.fixture\nHIBANA_ENV_THEOREM=Hibana.Nested.hidden",
         ),
         good.replace(
             "does not depend on any axioms",
@@ -233,7 +246,7 @@ fn static_inventory_rejects_hidden_claims_and_changed_closures() {
     fs::write(root.join("output"), good).unwrap();
     fs::write(
         &source,
-        "theorem fixture : True := by trivial\ntheorem other : True := by trivial\n",
+        "namespace Hibana\ntheorem fixture : True := by trivial\ntheorem other : True := by trivial\nend Hibana\n",
     )
     .unwrap();
     assert!(

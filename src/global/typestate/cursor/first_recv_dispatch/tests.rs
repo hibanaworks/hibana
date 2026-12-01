@@ -7,7 +7,9 @@ use crate::{
     },
     runtime::program::project,
 };
-use std::{boxed::Box, panic::catch_unwind};
+use std::{panic::catch_unwind, sync::OnceLock};
+
+type MutationInput = OnceLock<[u8; 2048]>;
 
 fn fixture() -> &'static RoleImageRef {
     let global = g::seq(
@@ -29,10 +31,11 @@ fn machine(rows: &'static RoleImageRef) -> EventCursorMachine {
     }
 }
 
-fn rebuild(
+fn assert_rejected_mutation(
+    input: &'static MutationInput,
     original: &'static RoleImageRef,
     edit: impl FnOnce(&mut [u8; 2048]),
-) -> &'static RoleImageRef {
+) {
     let mut bytes = [0u8; 2048];
     assert!(original.columns().blob_len() <= bytes.len());
     for (offset, byte) in bytes
@@ -43,14 +46,19 @@ fn rebuild(
         *byte = original.blob().byte_at(offset);
     }
     edit(&mut bytes);
-    let immutable = Box::leak(Box::new(bytes));
-    Box::leak(Box::new(RoleImageRef::new(
-        original.program(),
-        original.role(),
-        original.facts(),
-        original.columns(),
-        immutable,
-    )))
+    // Each fixed negative case owns one immutable, process-lifetime input.
+    let resident = input.get_or_init(|| bytes);
+    assert_eq!(resident, &bytes);
+    assert!(
+        catch_unwind(|| RoleImageRef::new(
+            original.program(),
+            original.role(),
+            original.facts(),
+            original.columns(),
+            resident,
+        ))
+        .is_err()
+    );
 }
 
 fn write_u16(bytes: &mut [u8; 2048], offset: usize, raw: u16) {
@@ -220,68 +228,60 @@ fn sealed_dispatch_matches_raw_ranges_and_subtree_for_every_decodable_scope() {
 fn invalid_unused_owner_is_rejected_before_dispatch_publication() {
     let original = fixture();
     let last = original.columns().route_scopes.len as usize - 1;
-    assert!(
-        catch_unwind(|| rebuild(original, |bytes| {
-            write_u16(
-                bytes,
-                original.columns().route_scope_conflicts.offset as usize + last * 2,
-                0x8000,
-            );
-        }))
-        .is_err()
-    );
+    static INPUT: MutationInput = OnceLock::new();
+    assert_rejected_mutation(&INPUT, original, |bytes| {
+        write_u16(
+            bytes,
+            original.columns().route_scope_conflicts.offset as usize + last * 2,
+            0x8000,
+        );
+    });
 }
 
 #[test]
 fn backward_edges_and_duplicate_targets_are_rejected_at_construction() {
     let original = fixture();
+    static INPUTS: [MutationInput; 2] = [const { OnceLock::new() }; 2];
     for child in [0u16, 1] {
-        assert!(
-            catch_unwind(|| rebuild(original, |bytes| {
-                // Parent arm0 remains valid. Arm1 is backward or duplicates arm0.
-                write_u16(
-                    bytes,
-                    original.columns().route_arms.offset as usize + 8 + 4,
-                    child,
-                );
-            }))
-            .is_err()
-        );
+        assert_rejected_mutation(&INPUTS[usize::from(child)], original, |bytes| {
+            // Parent arm0 remains valid. Arm1 is backward or duplicates arm0.
+            write_u16(
+                bytes,
+                original.columns().route_arms.offset as usize + 8 + 4,
+                child,
+            );
+        });
     }
 }
 
 #[test]
 fn a_parent_arm_that_does_not_contain_the_child_is_rejected() {
     let original = fixture();
-    assert!(
-        catch_unwind(|| rebuild(original, |bytes| {
-            let offset = original.columns().route_scope_conflicts.offset as usize + 2;
-            let raw = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
-            write_u16(bytes, offset, raw ^ 1);
-        }))
-        .is_err()
-    );
+    static INPUT: MutationInput = OnceLock::new();
+    assert_rejected_mutation(&INPUT, original, |bytes| {
+        let offset = original.columns().route_scope_conflicts.offset as usize + 2;
+        let raw = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+        write_u16(bytes, offset, raw ^ 1);
+    });
 }
 
 #[test]
 fn a_parent_cycle_with_an_outside_child_is_rejected() {
     let original = fixture();
     let child = original.route_scope_by_slot(1).unwrap();
-    assert!(
-        catch_unwind(|| rebuild(original, |bytes| {
-            write_u16(
-                bytes,
-                original.columns().route_arms.offset as usize + 2 * 8 + 4,
-                0,
-            );
-            write_u16(
-                bytes,
-                original.columns().route_scope_conflicts.offset as usize,
-                child.raw() << 1,
-            );
-        }))
-        .is_err()
-    );
+    static INPUT: MutationInput = OnceLock::new();
+    assert_rejected_mutation(&INPUT, original, |bytes| {
+        write_u16(
+            bytes,
+            original.columns().route_arms.offset as usize + 2 * 8 + 4,
+            0,
+        );
+        write_u16(
+            bytes,
+            original.columns().route_scope_conflicts.offset as usize,
+            child.raw() << 1,
+        );
+    });
 }
 
 #[test]
@@ -290,14 +290,12 @@ fn unused_parent_rows_must_still_contain_their_children() {
     let last = original.columns().route_scopes.len as usize - 1;
     let root = original.route_scope_by_slot(0).unwrap();
     let orphan = original.route_scope_by_slot(last).unwrap();
-    assert!(
-        catch_unwind(|| rebuild(original, |bytes| {
-            let start = original.columns().route_scope_conflicts.offset as usize;
-            write_u16(bytes, start, orphan.raw() << 1);
-            write_u16(bytes, start + last * 2, root.raw() << 1);
-        }))
-        .is_err()
-    );
+    static INPUT: MutationInput = OnceLock::new();
+    assert_rejected_mutation(&INPUT, original, |bytes| {
+        let start = original.columns().route_scope_conflicts.offset as usize;
+        write_u16(bytes, start, orphan.raw() << 1);
+        write_u16(bytes, start + last * 2, root.raw() << 1);
+    });
 }
 
 #[test]

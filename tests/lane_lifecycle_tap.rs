@@ -503,3 +503,74 @@ fn new_tap_port_reads_byte_budgeted_runtime_window_after_wrap() {
         );
     };
 }
+
+#[test]
+fn first_acquire_unwind_releases_the_untransferred_claim() {
+    use core::cell::Cell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let sid = SessionId::new(17);
+    let acquires = Cell::new(0);
+    let releases = Cell::new(0);
+    let observer = |event: tap::TapEvent| {
+        if event.arg0() == sid.raw() && decode_rv_lane(event.arg1()).1 == 0 {
+            if event.id() == tap::LANE_ACQUIRE {
+                acquires.set(acquires.get() + 1);
+                if acquires.get() == 1 {
+                    panic!("first acquisition observer");
+                }
+            } else if event.id() == tap::LANE_RELEASE {
+                releases.set(releases.get() + 1);
+            }
+        }
+    };
+    let mut slab = [0; 128 * 1024];
+    let mut storage = SessionKitStorage::uninit();
+    let rv = storage
+        .init()
+        .rendezvous(&mut slab, TestTransport::new())
+        .unwrap();
+    rv.observe(&observer);
+    let program = controller_program();
+    let unwind = catch_unwind(AssertUnwindSafe(|| drop(rv.enter(sid, &program))));
+    assert!(
+        matches!(unwind, Err(p) if p.downcast_ref::<&str>() == Some(&"first acquisition observer"))
+    );
+    let endpoint = rv.enter(sid, &program).unwrap();
+    drop(endpoint);
+    assert_eq!((acquires.get(), releases.get()), (2, 1));
+}
+
+#[test]
+fn release_recorder_unwind_balances_the_cluster_lease_count() {
+    use core::cell::Cell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let interrupted = Cell::new(false);
+    let recorder = |event: tap::TapEvent| {
+        if event.id() == tap::LANE_RELEASE && !interrupted.replace(true) {
+            panic!("injected final lane-release recorder panic");
+        }
+    };
+    let mut slab = [0; 64 * 1024];
+    let mut storage = SessionKitStorage::uninit();
+    {
+        let kit = storage
+            .init()
+            .rendezvous(&mut slab, TestTransport::new())
+            .unwrap();
+        kit.observe(&recorder);
+        let role = controller_program();
+        let endpoint = kit.enter(SessionId::new(770), &role).unwrap();
+        let panic = catch_unwind(AssertUnwindSafe(|| drop(endpoint))).unwrap_err();
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"injected final lane-release recorder panic")
+        );
+        let replacement = kit.enter(SessionId::new(771), &role).unwrap();
+        drop(replacement);
+    }
+    // The cluster checks that every counted lease was discharged when storage
+    // is destroyed. This used to panic long after the original tap unwound.
+    drop(storage);
+}

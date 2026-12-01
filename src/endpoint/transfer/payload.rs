@@ -62,14 +62,10 @@ impl<P: WireEncode + WirePayload> PayloadSpec for P {
     {
         let branch = core::mem::ManuallyDrop::new(branch);
         // SAFETY: the consumed preview transfers its sole borrow to the send.
-        let mut endpoint = unsafe { core::ptr::read(&branch.target) }.with_metadata(());
+        let endpoint = unsafe { core::ptr::read(&branch.target) }.with_metadata(());
         let logical_label = <M as crate::g::Message>::LOGICAL_LABEL;
         let payload_kind = crate::global::payload_kind::<M>();
-        let result = endpoint.begin_public_send_state(logical_label, payload_kind);
-        if let Err(error) = result {
-            return SendFuture::ready_error(error);
-        }
-        SendFuture::pending_armed(endpoint, payload)
+        SendFuture::pending_branch(endpoint, logical_label, payload_kind, payload)
     }
     fn branch_recv<'e, 'r, M, const ROLE: u8>(
         branch: RouteBranch<'e, 'r, ROLE>,

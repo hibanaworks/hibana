@@ -168,6 +168,16 @@ impl EventCursor {
             .is_some_and(|child| self.route_scope_contained_in_roll_scope(route, child))
     }
 
+    pub(crate) fn roll_reentry_clears_route(
+        &self,
+        restarting: ScopeId,
+        route: ScopeId,
+        entry: usize,
+    ) -> bool {
+        self.route_scope_contained_in_roll_scope(route, restarting)
+            && !self.roll_reentry_preserves_route(restarting, route, entry)
+    }
+
     pub(crate) fn roll_reentry_preserves_view(
         &self,
         parent: ScopeId,
@@ -316,34 +326,141 @@ impl EventCursor {
             })
     }
 
-    pub(crate) fn roll_reentry_epochs_available(&self, scope: ScopeId) -> bool {
-        if self
-            .machine()
-            .event_program()
-            .footprint()
-            .borrow_epoch_count
-            == 0
-        {
+    /// A preserved child and its descendants retain their epochs. Check the same
+    /// scope classification here and in the reverse-order completion update.
+    fn preserved_roll_epoch(
+        &self,
+        restarting: ScopeId,
+        candidate: ScopeId,
+        start: usize,
+        entry: Option<usize>,
+    ) -> Option<ScopeId> {
+        if candidate.same(restarting) {
+            return None;
+        }
+        self.roll_reentry_preserved_child(restarting, start, entry)
+            .filter(|ancestor| self.roll_scope_nested_within(candidate, *ancestor))
+    }
+
+    /// The body clears its live entry before route publication. A route reset
+    /// can clear more events, but the entry is marked done only after every row.
+    /// A committed guard that agrees with this event may be cleared or change
+    /// to the same proposed arm, since its sealed path is the event's exact path.
+    pub(crate) fn reset_entry_blocks_route(
+        &self,
+        body: ScopeId,
+        entry: usize,
+        route: ScopeId,
+        old_arm: u8,
+        selected: &mut dyn FnMut(ScopeId) -> Option<u8>,
+    ) -> bool {
+        self.roll_scope_contains_index(body, entry)
+            && self.event_lane_at(entry).is_some()
+            && self.roll_reentry_preserved_child(body, entry, Some(entry)).is_none()
+            && self.route_arm_for_index(route, entry) == Some(old_arm)
+            // With no arm supplied this succeeds only for a static local actor.
+            && self.event_actor_is_local(entry, &mut |_| None) == Some(true)
+            && self.event_conflict_row_allows(
+                self.event_conflict_for_index(entry), ScopeId::none(), None, selected,
+            )
+    }
+
+    fn epoch_contained(
+        restarting: ScopeId,
+        (start, end): (usize, usize),
+        candidate: ScopeId,
+        row: crate::global::event_program::LocalEventRowSet,
+    ) -> bool {
+        start <= row.start()
+            && row.end() <= end
+            && (candidate.same(restarting)
+                || row.start() != start
+                || row.end() != end
+                || restarting.local_ordinal() < candidate.local_ordinal())
+    }
+
+    /// Check the full delta before publication. Route resets use no entry and
+    /// never retain roll children. Any fresh row that still has its old arm can
+    /// add a reset after the body, including in a route-only transaction.
+    pub(crate) fn reentry_epoch_budget(
+        &self,
+        body: Option<(ScopeId, Option<usize>)>,
+        routes: impl Iterator<Item = (ScopeId, u8)> + Clone,
+    ) -> bool {
+        let route_limit = routes
+            .size_hint()
+            .1
+            .unwrap_or_else(|| routes.clone().count());
+        let max_writes = route_limit.saturating_add(usize::from(body.is_some()));
+        if max_writes == 0 || !self.has_borrow_epochs() {
             return true;
         }
-        let Some((start, end)) = self.reentry_scope_event_bounds(scope) else {
-            return false;
+        let body = match body {
+            Some((scope, entry)) => {
+                let Some(bounds) = self.reentry_scope_event_bounds(scope) else {
+                    return false;
+                };
+                Some((scope, entry, bounds))
+            }
+            None => None,
         };
-        let mut slot = 0;
-        while let Some((candidate, row)) = self.machine().roll_scope_row_by_slot(slot) {
-            if start <= row.start()
-                && row.end() <= end
-                && (candidate.same(scope)
-                    || row.start() != start
-                    || row.end() != end
-                    || scope.local_ordinal() < candidate.local_ordinal())
-                && self.roll_reentry_epoch(candidate) == u64::MAX
-            {
+        let count = self.machine().event_program().footprint().roll_scope_count;
+        for slot in 0..count {
+            let (candidate, row) =
+                crate::invariant_some(self.machine().roll_scope_row_by_slot(slot));
+            let room = u64::MAX - self.roll_reentry_epoch(candidate);
+            // The descriptor bounds the count by its u16 route-path length plus one.
+            if room >= max_writes as u64 {
+                continue;
+            }
+            let body_write = body.is_some_and(|(scope, entry, bounds)| {
+                Self::epoch_contained(scope, bounds, candidate, row)
+                    && !self
+                        .preserved_roll_epoch(scope, candidate, row.start(), entry)
+                        .and_then(|ancestor| {
+                            self.machine().event_program().roll_scope_slot(ancestor)
+                        })
+                        // The descending completion loop has not yet consumed this credit.
+                        .is_some_and(|credit_slot| credit_slot <= slot)
+            });
+            let mut writes = u64::from(body_write);
+            let mut previous = None;
+            for (route, old_arm) in routes.clone() {
+                if self
+                    .reentry_scope_event_bounds(route)
+                    .is_some_and(|bounds| Self::epoch_contained(route, bounds, candidate, row))
+                    && !body.is_some_and(|(scope, entry, _)| {
+                        entry.is_some_and(|entry| {
+                            self.roll_reentry_clears_route(scope, route, entry)
+                        })
+                    })
+                {
+                    // A reset removes all old selections in its completed arm.
+                    // On this root-first path, all remaining rows lie in the
+                    // same arm of each earlier scope. Thus an earlier row in
+                    // such a run may reset, or a later one may reset, but only
+                    // one of them can publish. The final row can always count.
+                    if !previous.is_some_and(|(ancestor, arm)| {
+                        self.route_scope_conflict_arm_for_scope(route, ancestor) == Some(arm)
+                    }) {
+                        writes += 1;
+                    }
+                    previous = Some((route, old_arm));
+                }
+            }
+            if writes > room {
                 return false;
             }
-            slot += 1;
         }
         true
+    }
+
+    pub(crate) fn roll_reentry_epochs_available(
+        &self,
+        scope: ScopeId,
+        entry: Option<usize>,
+    ) -> bool {
+        self.reentry_epoch_budget(Some((scope, entry)), core::iter::empty())
     }
 
     /// Copy existing scope completions for qualification without treating a
@@ -405,9 +522,8 @@ impl EventCursor {
         let count = self.machine().event_program().footprint().roll_scope_count;
         for slot in (0..count).rev() {
             let (scope, range) = crate::invariant_some(self.machine().roll_scope_row_by_slot(slot));
-            let preserved = if credits && !scope.same(restarting) {
-                self.roll_reentry_preserved_child(restarting, range.start(), entry)
-                    .filter(|ancestor| self.roll_scope_nested_within(scope, *ancestor))
+            let preserved = if credits {
+                self.preserved_roll_epoch(restarting, scope, range.start(), entry)
             } else {
                 None
             };
@@ -417,12 +533,7 @@ impl EventCursor {
                 }
                 continue;
             }
-            let contained = start <= range.start()
-                && range.end() <= end
-                && (scope.same(restarting)
-                    || range.start() != start
-                    || range.end() != end
-                    || restarting.local_ordinal() < scope.local_ordinal());
+            let contained = Self::epoch_contained(restarting, (start, end), scope, range);
             if contained
                 && self
                     .machine()

@@ -55,6 +55,8 @@ pub(crate) enum RecvFutureLease {
     Faulted = 3,
     BranchRestoreOnDrop = 4,
     BranchFaulted = 5,
+    // The receive committed before the application decoder ran.
+    Decoding = 6,
 }
 
 impl RecvFutureLease {
@@ -110,6 +112,16 @@ impl<'e, 'r, const ROLE: u8> RawRecvFuture<'e, 'r, ROLE> {
     }
 
     #[inline]
+    fn decode_committed<P: WirePayload>(&mut self, payload: Payload<'e>) -> P::Decoded<'e> {
+        // If the application unwinds, subsequent polls observe the already
+        // committed receipt without invoking the kernel or decoder again.
+        *self.endpoint.metadata_mut() = RecvFutureLease::Decoding;
+        let value = P::decode_validated_payload(ReceivedPayload::new(payload));
+        *self.endpoint.metadata_mut() = RecvFutureLease::Completed;
+        value
+    }
+
+    #[inline]
     pub(super) fn poll_raw(
         &mut self,
         logical_label: u8,
@@ -117,8 +129,14 @@ impl<'e, 'r, const ROLE: u8> RawRecvFuture<'e, 'r, ROLE> {
         validate: for<'a> fn(Payload<'a>) -> Result<(), CodecError>,
         cx: &mut Context<'_>,
     ) -> Poll<RecvResult<carrier::RawRecvOutput>> {
+        if self.endpoint.is_interrupted() {
+            return Poll::Ready(Err(crate::endpoint::RecvError::Interrupted));
+        }
         let result = match *self.endpoint.metadata() {
             RecvFutureLease::Completed => crate::invariant(),
+            RecvFutureLease::Decoding => {
+                return Poll::Ready(Err(crate::endpoint::RecvError::Interrupted));
+            }
             RecvFutureLease::Rejected => {
                 *self.endpoint.metadata_mut() = RecvFutureLease::Completed;
                 return Poll::Ready(Err(crate::endpoint::RecvError::PhaseInvariant));
@@ -196,9 +214,7 @@ where
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(payload)) => {
                 let payload: Payload<'e> = /* SAFETY: the endpoint future owns the in-flight kernel borrow until Ready or Drop resolves the operation. */ unsafe { payload.into_payload() };
-                let decoded = <M::Payload as WirePayload>::decode_validated_payload(
-                    ReceivedPayload::new(payload),
-                );
+                let decoded = this.raw.decode_committed::<M::Payload>(payload);
                 Poll::Ready(Ok(decoded))
             }
             Poll::Ready(Err(err)) => Poll::Ready(Err(EndpointError::new(EndpointOp::Recv, err))),
@@ -228,9 +244,7 @@ where
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(payload)) => {
                 let payload: Payload<'e> = /* SAFETY: the endpoint future owns the in-flight kernel borrow until Ready or Drop resolves the operation. */ unsafe { payload.into_payload() };
-                let decoded = <M::Payload as WirePayload>::decode_validated_payload(
-                    ReceivedPayload::new(payload),
-                );
+                let decoded = this.raw.decode_committed::<M::Payload>(payload);
                 Poll::Ready(Ok(decoded))
             }
             Poll::Ready(Err(err)) => Poll::Ready(Err(EndpointError::new(EndpointOp::Recv, err))),
@@ -247,6 +261,7 @@ impl<'e, 'r, const ROLE: u8> Drop for RawRecvFuture<'e, 'r, ROLE> {
             }
             RecvFutureLease::Rejected
             | RecvFutureLease::Completed
+            | RecvFutureLease::Decoding
             | RecvFutureLease::Faulted
             | RecvFutureLease::BranchFaulted => {}
         }

@@ -337,8 +337,9 @@ fn bounded_sequential_predecessors_from_two_preserve_every_queried_action() {
     bounded_predecessors_preserve_every_queried_action::<0>(2);
 }
 
+// The parallel merge also visits all four words of the actor bitmap.
 #[kani::proof]
-#[kani::unwind(3)]
+#[kani::unwind(5)]
 fn bounded_parallel_predecessors_preserve_every_queried_action() {
     bounded_predecessors_preserve_every_queried_action::<1>(usize::from(kani::any::<u8>() % 3));
 }

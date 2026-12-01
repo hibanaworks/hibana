@@ -13,12 +13,16 @@ use std::{
 mod cyclic_roll_certificate;
 #[path = "lean_proof_export/parallel_certificate.rs"]
 mod parallel_certificate;
+#[path = "lean_proof_export/physical_family.rs"]
+mod physical_family;
 #[path = "lean_proof_export/production_kernel_artifact.rs"]
 mod production_kernel_artifact;
 #[path = "lean_proof_export/projection_certificate.rs"]
 mod projection_certificate;
 #[path = "lean_proof_export/protocol_fixtures.rs"]
 mod protocol_fixtures;
+#[path = "lean_proof_export/qualified_production.rs"]
+mod qualified_production;
 use crate::test_support::lean_choreo::LeanChoreo;
 use projection_certificate::{
     progress_certificate_source, projectability_certificate_source, projection_certificate_source,
@@ -878,6 +882,15 @@ fn export_production_trace_for_lean() {
     let output_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/lean-proof");
     fs::create_dir_all(&output_dir).expect("create generated Lean proof artifact directory");
     let output = output_dir.join("Generated.lean");
-    fs::write(&output, generated).expect("write generated Lean proof artifact");
+    let physical = physical_family::source(&generated);
+    let qualified = qualified_production::source(&generated, &physical);
+    fs::write(
+        output_dir.join("PhysicalProtocolFamilyGenerated.lean"),
+        physical,
+    )
+    .expect("write physical projection family");
+    fs::write(output_dir.join("GeneratedStructuralLegacy.lean"), generated)
+        .expect("write historical structural claim artifact");
+    fs::write(&output, qualified).expect("write generated Lean proof artifact");
     println!("lean-proof-artifact path={}", output.display());
 }

@@ -4,6 +4,36 @@ This package models Hibana protocols and their execution. The definitions in
 `Hibana/` are shared by the general theorems, the independent descriptor
 checkers and the generated-input checks.
 
+## Physical protocol family
+
+The ordinary production artifact is regenerated and checked with
+`bash .github/scripts/check_lean_proofs.sh --production`. This narrower entry
+runs the same measured Rust cursor exporter and 491-theorem production audit
+used by the full workflow. The source-ordered roster retains 475 original
+theorem terms verbatim, states the four refuted structural assertions with
+their actual negative polarity, and qualifies the cyclic protocol's physical
+projection against source-derived lane and handoff checks. All eight family
+entries and the final assumption-indexed production theorem are included.
+The exporter writes the structural input beside the qualified theorem family
+as `target/lean-proof/GeneratedStructuralLegacy.lean`. The audit compares the
+475 retained bodies there and checks the qualified statements against the
+committed theorem signatures.
+
+From the repository root, run `bash .github/scripts/check_lean_proofs.sh --physical`
+to regenerate the eight-member protocol family from the Rust exporter and check
+the 21 declarations in `PhysicalProtocolFamilyGenerated.lean`. The
+`--generated` gate also checks this artifact. Each member selects its descriptor
+check explicitly. The cyclic member uses the receive-lane coloring model on its
+admitted source shape.
+The physical-only command compiles the production exporter with the generated-protocol
+test harness. It uses the same cursor and serializer as the library test suite.
+
+The physical family audit compares all printed theorem types with the committed
+claim surface. Seventeen declarations use kernel proofs. Four depend on the
+single native decision owned by `physicalFamilySourceChecks`, which checks the
+source obligations of all eight members. The checker audits the axiom closure
+of each declaration.
+
 ## Protocol and projection
 
 `Syntax`, `GlobalSyntax`, `StaticProjectability` and `DescriptorImage` define
@@ -29,6 +59,22 @@ bounded candidate enumerator includes every legal finite prefix.
 `GlobalSemantics` and `DistributedProgress` also contain a model with a common
 repetition boundary. Results using that boundary have that explicit scope.
 The occurrence model is used for asynchronous, pipelined repetition.
+
+`OccurrenceReplay.checkUnfolding` checks
+an ordered word against every accepted route path in a supplied finite
+unfolding. The caller supplies the observation function. The checker can
+therefore hide the iteration number while preserving the phase and message
+identity. `checkUnfolding_exact` proves equivalence with an actual
+`SourceOccurrenceExecution`. Quantifying over unfoldings gives the exact
+finite-word language of that source model. `OccurrenceBounds.finite_plan_bound`
+bounds the length of runs using any one fixed expansion.
+
+`CarrierOccurrenceLifting.lift_every_carrier_run` reconstructs an elastic
+occurrence history for every finite execution of the FIFO transport model.
+It requires a descriptor encoding for accepted wire labels and recovers each
+received occurrence from the queue. Applying either result to every deployed
+Rust execution still requires a proof that its observed operations, descriptor
+images, runtime states and source unfoldings remain related.
 
 ## Ownership and transport
 
@@ -57,6 +103,15 @@ nonduplication, replay exclusion, session-run isolation and receive continuity
 when the holder changes. Normal close preserves accepted frames until they
 are received. Abort and fencing have separate rules. Neither a deadline nor
 `Offline` proves non-delivery or authorizes ownership recovery.
+
+`OfferDelegation.commit_after_requeues` connects the ordered carrier's
+preview/requeue transitions with affine endpoint receipt. Starting with one
+issued binding, a finite sequence of successful preview/requeue pairs on
+one channel, with no intervening carrier operation, exposes the same head.
+Committing its matching in-flight receipt leaves exactly one usable receiver
+view and no residual receipt for that binding. Applying this to arbitrary Rust
+`RouteBranch` destructors requires proving their actual receipt disposition
+and the provenance of the frame at the implementation boundary.
 
 ## Correspondence with Rust
 

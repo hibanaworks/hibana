@@ -52,7 +52,7 @@ cargo +"$TOOLCHAIN" run --manifest-path "$PROOFS/compiler/Cargo.toml" --locked -
   lake build Hibana.EndpointOwnership
 ) > "$EVIDENCE/lean-model-build.log" 2>&1
 LEAN_PATH="$EVIDENCE:$MODEL_PATH" bash "$ROOT/.github/scripts/lib/supplemental_proofs_tool.sh" module "$PROOFS/Knowledge.lean" "$EVIDENCE/Knowledge.olean" > "$EVIDENCE/lean-knowledge.log" 2>&1
-bash "$ROOT/.github/scripts/lib/supplemental_proofs_tool.sh" lean "$EVIDENCE/lean-knowledge.log" 3
+bash "$ROOT/.github/scripts/lib/supplemental_proofs_tool.sh" guarded-lean "$EVIDENCE/lean-knowledge.log" 3
 LEAN_PATH="$EVIDENCE:$MODEL_PATH" bash "$ROOT/.github/scripts/lib/supplemental_proofs_tool.sh" module "$EVIDENCE/Generated.lean" > "$EVIDENCE/lean-generated.log" 2>&1
-bash "$ROOT/.github/scripts/lib/supplemental_proofs_tool.sh" lean "$EVIDENCE/lean-generated.log" 193
+bash "$ROOT/.github/scripts/lib/supplemental_proofs_tool.sh" guarded-lean "$EVIDENCE/lean-generated.log" 193
 printf 'Endpoint ownership projection: Rust tests passed; 3 imported knowledge theorems; 193 generated claims. Evidence: %s\n' "$EVIDENCE"

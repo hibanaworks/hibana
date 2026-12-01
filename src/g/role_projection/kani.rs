@@ -32,7 +32,8 @@ fn controls(rows: &'static RoleImageRef, raw_scope: u16) -> bool {
         return false;
     };
     let descriptor = RoleDescriptorRef::from_resident(rows);
-    assert_eq!(descriptor.logical_lane_count(), 1);
+    // Both physical actors in this delegation reserve two logical lane slots.
+    assert_eq!(descriptor.logical_lane_count(), 2);
     assert!(descriptor.local_len() <= 6);
     // The cursor delegates to this same production query. Mutable progress
     // initialization cannot affect controller membership and is not fabricated

@@ -298,5 +298,13 @@ name = "overlapping_owner_reentry"
 path = "tests/overlapping_owner_reentry.rs"
 
 [[test]]
+name = "send_observer_retirement"
+path = "tests/send_observer_retirement.rs"
+
+[[test]]
 name = "tap_send_poll"
 path = "tests/tap_send_poll.rs"
+
+[[test]]
+name = "session_role_binding"
+path = "tests/session_role_binding.rs"

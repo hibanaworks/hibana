@@ -19,6 +19,8 @@ pub(super) struct BorrowedEndpoint {
 enum TargetKind<'r, const ROLE: u8, D> {
     Endpoint(*mut Endpoint<'r, ROLE>, D),
     Parallel(*mut BorrowedEndpoint, D),
+    InterruptedEndpoint(*mut Endpoint<'r, ROLE>, D),
+    InterruptedParallel(*mut BorrowedEndpoint, D),
 }
 
 // Public only inside this private module, so the sealed payload dispatch trait
@@ -45,15 +47,44 @@ impl<'e, 'r, const ROLE: u8> OperationTarget<'e, 'r, ROLE> {
 }
 
 impl<'e, 'r, const ROLE: u8, D> OperationTarget<'e, 'r, ROLE, D> {
+    pub(super) fn is_interrupted(&self) -> bool {
+        matches!(
+            self.kind,
+            TargetKind::InterruptedEndpoint(..) | TargetKind::InterruptedParallel(..)
+        )
+    }
+
+    /// Preserve the original lease metadata and target pointer so ordinary Drop
+    /// can retire exactly the same operation after publication interrupted poll.
+    pub(super) fn interrupt(&mut self)
+    where
+        D: Copy,
+    {
+        self.kind = match self.kind {
+            TargetKind::Endpoint(ptr, data) | TargetKind::InterruptedEndpoint(ptr, data) => {
+                TargetKind::InterruptedEndpoint(ptr, data)
+            }
+            TargetKind::Parallel(ptr, data) | TargetKind::InterruptedParallel(ptr, data) => {
+                TargetKind::InterruptedParallel(ptr, data)
+            }
+        };
+    }
+
     pub(super) fn metadata(&self) -> &D {
         match &self.kind {
-            TargetKind::Endpoint(_, value) | TargetKind::Parallel(_, value) => value,
+            TargetKind::Endpoint(_, value)
+            | TargetKind::Parallel(_, value)
+            | TargetKind::InterruptedEndpoint(_, value)
+            | TargetKind::InterruptedParallel(_, value) => value,
         }
     }
 
     pub(super) fn metadata_mut(&mut self) -> &mut D {
         match &mut self.kind {
-            TargetKind::Endpoint(_, value) | TargetKind::Parallel(_, value) => value,
+            TargetKind::Endpoint(_, value)
+            | TargetKind::Parallel(_, value)
+            | TargetKind::InterruptedEndpoint(_, value)
+            | TargetKind::InterruptedParallel(_, value) => value,
         }
     }
 
@@ -61,6 +92,8 @@ impl<'e, 'r, const ROLE: u8, D> OperationTarget<'e, 'r, ROLE, D> {
         let kind = match self.kind {
             TargetKind::Endpoint(ptr, _) => TargetKind::Endpoint(ptr, value),
             TargetKind::Parallel(ptr, _) => TargetKind::Parallel(ptr, value),
+            TargetKind::InterruptedEndpoint(ptr, _) => TargetKind::InterruptedEndpoint(ptr, value),
+            TargetKind::InterruptedParallel(ptr, _) => TargetKind::InterruptedParallel(ptr, value),
         };
         OperationTarget {
             kind,
@@ -74,6 +107,9 @@ impl<'e, 'r, const ROLE: u8, D> OperationTarget<'e, 'r, ROLE, D> {
         let kind = match self.kind {
             TargetKind::Endpoint(ptr, _) => TargetKind::Endpoint(ptr, label),
             TargetKind::Parallel(ptr, _) => TargetKind::Parallel(ptr, label),
+            TargetKind::InterruptedEndpoint(..) | TargetKind::InterruptedParallel(..) => {
+                crate::invariant()
+            }
         };
         OperationTarget {
             kind,
@@ -83,7 +119,7 @@ impl<'e, 'r, const ROLE: u8, D> OperationTarget<'e, 'r, ROLE, D> {
 
     pub(super) fn parts(&self) -> (NonNull<KernelEndpointHeader>, OperationHandle) {
         match self.kind {
-            TargetKind::Endpoint(ptr, _) => {
+            TargetKind::Endpoint(ptr, _) | TargetKind::InterruptedEndpoint(ptr, _) => {
                 // SAFETY: the target retains this Endpoint's unique operation
                 // borrow. Only immutable owner metadata is read here.
                 let endpoint = unsafe { &*ptr };
@@ -96,7 +132,7 @@ impl<'e, 'r, const ROLE: u8, D> OperationTarget<'e, 'r, ROLE, D> {
                     },
                 )
             }
-            TargetKind::Parallel(ptr, _) => {
+            TargetKind::Parallel(ptr, _) | TargetKind::InterruptedParallel(ptr, _) => {
                 // SAFETY: the target retains the exclusive arm borrow, which
                 // cannot outlive its parent Endpoint's exclusive borrow.
                 let arm = unsafe { &*ptr };

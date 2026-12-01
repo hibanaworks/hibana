@@ -1,8 +1,8 @@
 use super::super::metadata::{passive_parent_rows_are_coherent, route_scopes_are_sorted};
 use super::*;
 use std::{
-    boxed::Box,
     panic::{AssertUnwindSafe, catch_unwind},
+    sync::OnceLock,
 };
 
 fn projected_image() -> &'static RoleImageRef {
@@ -67,10 +67,24 @@ fn certified_arm_byte_mutations_match_exact_original_rows() {
     let columns = rows.columns();
     let mut certified = 0;
     let mut rejected = 0;
-    for offset in columns.route_arms.offset as usize
-        ..columns.route_arms.end_offset(ROLE_IMAGE_ROUTE_ARM_STRIDE)
-    {
-        for raw in [0, 1, 7, 0x7f, 0x80, 0xff] {
+    type S<const L: u8> = g::Send<0, 1, Msg<L, ()>>;
+    type Steps =
+        g::Seq<g::Roll<g::Route<g::Route<S<1>, S<2>>, g::Route<S<3>, S<4>>>>, g::Route<S<5>, S<6>>>;
+    const VALUES: [u8; 6] = [0, 1, 7, 0x7f, 0x80, 0xff];
+    const LEN: usize = g::project_image::<1, Steps>()
+        .1
+        .role_image_ref()
+        .columns()
+        .route_arms
+        .len as usize
+        * ROLE_IMAGE_ROUTE_ARM_STRIDE;
+    static CASES: [[OnceLock<[u8; 2048]>; VALUES.len()]; LEN] =
+        [const { [const { OnceLock::new() }; VALUES.len()] }; LEN];
+    let offsets = columns.route_arms.offset as usize
+        ..columns.route_arms.end_offset(ROLE_IMAGE_ROUTE_ARM_STRIDE);
+    assert_eq!(LEN, offsets.len());
+    for (i, offset) in offsets.enumerate() {
+        for (j, raw) in VALUES.into_iter().enumerate() {
             let mut changed = bytes;
             changed[offset] = raw;
             if !route_scopes_are_sorted(&changed, columns.route_scopes)
@@ -80,7 +94,7 @@ fn certified_arm_byte_mutations_match_exact_original_rows() {
                 continue;
             }
             certified += 1;
-            let immutable = Box::leak(Box::new(changed));
+            let immutable = resident_bytes(&CASES[i][j], changed);
             let view = RoleLaneImage::new(
                 rows.lanes().columns,
                 BlobPtr::from_array(immutable, columns.blob_len()),
@@ -103,7 +117,8 @@ fn malformed_prefix_requires_checked_decoding_and_later_damage_keeps_early_succe
     // Corrupt only the reserved byte of row1: row0 must still return normally.
     bytes[start + ROLE_IMAGE_ROUTE_ARM_STRIDE + 7] = 1;
     assert!(!passive_parent_rows_are_coherent(&bytes, *rows.columns()));
-    let immutable = Box::leak(Box::new(bytes));
+    static BYTES: OnceLock<[u8; 2048]> = OnceLock::new();
+    let immutable = resident_bytes(&BYTES, bytes);
     let view = RoleLaneImage::new(
         rows.lanes().columns,
         BlobPtr::from_array(immutable, rows.columns().blob_len()),
@@ -123,7 +138,8 @@ fn constructor_rejects_invalid_owner_while_raw_accessors_remain_checked() {
     let last = original.columns().route_scopes.len as usize - 1;
     let owner = original.columns().route_scope_conflicts.offset as usize + last * 2;
     bytes[owner..owner + 2].copy_from_slice(&0x8000u16.to_le_bytes());
-    let immutable = Box::leak(Box::new(bytes));
+    static BYTES: OnceLock<[u8; 2048]> = OnceLock::new();
+    let immutable = resident_bytes(&BYTES, bytes);
     let view = RoleLaneImage::new(
         original.lanes().columns,
         BlobPtr::from_array(immutable, original.columns().blob_len()),

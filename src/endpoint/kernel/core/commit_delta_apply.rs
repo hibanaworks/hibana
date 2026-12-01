@@ -134,10 +134,7 @@ where
                         .decision_state
                         .clear_lane_route_selections_in_scope(
                             lane_idx,
-                            |candidate| {
-                                cursor.route_scope_contained_in_roll_scope(candidate, scope)
-                                    && !cursor.roll_reentry_preserves_route(scope, candidate, entry)
-                            },
+                            |candidate| cursor.roll_reentry_clears_route(scope, candidate, entry),
                             |candidate| cursor.route_scope_slot(candidate),
                             CommitDeltaApplyPermit::new(),
                         );

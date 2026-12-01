@@ -456,6 +456,9 @@ borrowed transmit and receive handles through `hibana::runtime::transport`.
 | `requeue` | Return the most recently received, uncommitted frame to the same receive handle |
 
 A later send poll supplies the same encoded content, but its address may change.
+Hibana keeps the bytes of a pending frame in the rendezvous slab, including when
+a borrowed payload has interior mutability. If the slab cannot retain the frame,
+Hibana cancels that pending send and reports a capacity error.
 Pending I/O state must therefore belong to the transport, not the temporary
 payload buffer. Dropping a send must not leave bytes that a later send can
 transmit.
@@ -547,11 +550,15 @@ represent it as a message or an explicit choice in the global protocol.
 Restart after a transport error with a fresh session run. The transport must
 drain or isolate accepted frames so they cannot be delivered in the new run.
 
-Dropping a pending send invokes `cancel_send`. The transport must discard
-staged bytes. If some bytes can no longer be withdrawn, it must disable that
-logical send direction for the rest of the run. A local fault cannot notify a
-remote process by itself. Distributed cancellation also requires the transport
-to make closure observable to the peer.
+When the transport's latest send poll returned `Pending`, dropping the send
+invokes `cancel_send`. The transport must discard staged bytes. If some bytes
+can no longer be withdrawn, it must disable that logical send direction for
+the rest of the run. If a send poll unwinds after entering the transport, the
+caller can lose the acceptance result. Hibana faults the local run with
+`TransportClosed` and suppresses automatic retry. A fresh send which unwinds
+in payload encoding before its first transport call has submitted no frame.
+A local fault cannot notify a remote process by itself. Distributed
+cancellation also requires the transport to make closure observable to the peer.
 
 | Where an error occurs | Error type |
 | --- | --- |
@@ -577,6 +584,12 @@ cannot have two live attachments to the same session. The runtime also rejects
 different protocol bytes for a session that already has a protocol bound to it.
 Across machines, the deployment must ensure that peers use the same protocol.
 Hibana does not perform a handshake to establish this agreement.
+Assign each ordinary role to at most one initial issuer per session run across
+all runtimes. Transports can enforce this by sharing a `SessionRoleBinding`
+for each (run, session, role), as the in-memory example does. With the default
+transport hook the deployment supplies this guarantee. An unpublished attach
+failure returns the reservation. After publication, dropping an endpoint or
+starting a second runtime cannot renew a shared binding.
 
 Reusing a `SessionId` requires fresh transport state that cannot expose frames
 from its previous run. Changing the participant set or protocol requires a

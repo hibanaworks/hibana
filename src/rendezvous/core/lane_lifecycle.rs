@@ -106,8 +106,9 @@ where
                 crate::session::cluster::core::ResolverBucket::empty(),
             ));
             core::ptr::addr_of_mut!((*dst).tap).write(TapRing::from_storage(tap_storage));
-            core::ptr::addr_of_mut!((*dst).slab_ptr).write(runtime_slab_ptr);
-            core::ptr::addr_of_mut!((*dst).slab_len).write(runtime_slab_len);
+            core::ptr::addr_of_mut!((*dst).send_storage).write(
+                super::send_storage::SendStorage::new(runtime_slab_ptr, runtime_slab_len),
+            );
             core::ptr::addr_of_mut!((*dst).slab_marker).write(PhantomData);
             core::ptr::addr_of_mut!((*dst).image_frontier).write(Cell::new(image_frontier));
             core::ptr::addr_of_mut!((*dst).endpoint_lease_generation).write(Cell::new(0));
@@ -133,6 +134,16 @@ where
         self.assoc.session_fault(sid)
     }
 
+    /// Record a first fault without executing a user-supplied Waker. Receive
+    /// validation uses this while an application callback is unwinding.
+    pub(crate) fn record_session_fault(
+        &self,
+        sid: SessionId,
+        cause: crate::rendezvous::SessionFaultKind,
+    ) -> crate::rendezvous::SessionFaultKind {
+        self.assoc.poison_session(sid, cause)
+    }
+
     #[inline]
     pub(crate) fn poison_session(
         &self,
@@ -140,7 +151,7 @@ where
         source_role: u8,
         cause: crate::rendezvous::SessionFaultKind,
     ) -> crate::rendezvous::SessionFaultKind {
-        let kind = self.assoc.poison_session(sid, cause);
+        let kind = self.record_session_fault(sid, cause);
         self.wake_session_endpoint_waiters(sid, source_role);
         kind
     }

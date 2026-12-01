@@ -1,16 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+usage() {
+  echo 'usage: check_lean_proofs.sh [--models|--generated|--physical|--production]'
+}
+
 case "$#:${1:-}" in
   0:) selection=all ;;
+  1:--help|1:-h) usage; exit 0 ;;
   1:--models) selection=models ;;
   1:--generated) selection=generated ;;
-  *) echo 'usage: check_lean_proofs.sh [--models|--generated]' >&2; exit 2 ;;
+  1:--physical) selection=physical ;;
+  1:--production) selection=production ;;
+  *) usage >&2; exit 2 ;;
 esac
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PROOF_DIR="${ROOT_DIR}/proofs/lean"
 GENERATED="${ROOT_DIR}/target/lean-proof/Generated.lean"
+PHYSICAL_GENERATED="${ROOT_DIR}/target/lean-proof/PhysicalProtocolFamilyGenerated.lean"
 RUNTIME_GENERATED="${ROOT_DIR}/target/lean-proof/RuntimeGenerated.lean"
 PUBLIC_OPERATION_GENERATED="${ROOT_DIR}/target/lean-proof/PublicOperationGenerated.lean"
 PUBLIC_OPERATION_CUT_GENERATED="${ROOT_DIR}/target/lean-proof/ParallelOperationCutGenerated.lean"
@@ -61,7 +69,7 @@ OCCURRENCE_CHOICE_GENERATED="${ROOT_DIR}/target/lean-proof/OccurrenceChoiceGener
 RECEIPT_REFRESH_GENERATED="${ROOT_DIR}/target/lean-proof/ReceiptRefreshGenerated.lean"
 ACTOR_ROUTE_LEFT_REENTRY_GENERATED="${ROOT_DIR}/target/lean-proof/ActorRouteLeftReentryGenerated.lean"
 ACTOR_ROUTE_RIGHT_REENTRY_GENERATED="${ROOT_DIR}/target/lean-proof/ActorRouteRightReentryGenerated.lean"
-GENERATED_CLAIM_SNAPSHOT="${PROOF_DIR}/claims/generated-claim-surface.txt"
+GENERATED_CLAIM_SNAPSHOT="${PROOF_DIR}/claims/qualified-generated-claim-surface.txt"
 RUNTIME_CLAIM_SNAPSHOT="${PROOF_DIR}/claims/runtime-generated-claim-surface.txt"
 PUBLIC_OPERATION_CLAIM_SNAPSHOT="${PROOF_DIR}/claims/public-operation-generated-claim-surface.txt"
 STATIC_CLAIM_SNAPSHOT="${PROOF_DIR}/claims/all-claim-surface.txt"
@@ -80,8 +88,42 @@ run_audit() {
   fi
 }
 
+check_qualified_family() {
+  local lean_output
+  lean_output="$(run_audit generated-axioms --qualified \
+    "${GENERATED}" "${PROOF_DIR}" "${GENERATED_CLAIM_SNAPSHOT}")"
+  printf '%s\n' "${lean_output}"
+  printf '%s\n' "${lean_output}" | bash "${ROOT_DIR}/.github/scripts/lib/lean_audit_tool.sh" proof-guard markers generated
+}
+
+generate_and_check_production_family() (
+  local exporter=global::event_program_cursor_tests::lean_proof_export::export_production_trace_for_lean
+  if [[ "$selection" == physical || "$selection" == production ]]; then
+    hibana_disable_repo_tests_cfg
+    export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }--cfg hibana_generated_protocols"
+    export HIBANA_GENERATED_PROTOCOL_SHAPES="${ROOT_DIR}/tests/support/lean_proofs.rs"
+    exporter=endpoint::generated_protocol_shapes::cursor::lean_proof_export::export_production_trace_for_lean
+  fi
+  mkdir -p "$(dirname "${PHYSICAL_GENERATED}")"
+  : > "${PHYSICAL_GENERATED}"
+  : > "${GENERATED}"
+  CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1 cargo +"${TOOLCHAIN}" test -p hibana --lib \
+    "${exporter}" -- --ignored --exact
+  if [[ "$selection" == production ]]; then
+    check_qualified_family
+    return
+  fi
+  run_audit generated-axioms --physical "${PHYSICAL_GENERATED}" "${PROOF_DIR}" \
+    "${PROOF_DIR}/claims/physical-protocol-family-generated-claim-surface.txt" 21
+)
+
 bash "${ROOT_DIR}/.github/scripts/lib/lean_audit_tool.sh" proof-guard toolchain "${PROOF_DIR}"
 bash "${ROOT_DIR}/.github/scripts/lib/lean_audit_tool.sh" build-serial "${PROOF_DIR}"
+if [[ "$selection" == physical || "$selection" == production ]]; then
+  source "${ROOT_DIR}/.github/scripts/repo_rustflags.sh"
+  generate_and_check_production_family
+  exit 0
+fi
 if [[ "$selection" != generated ]]; then
 lean_binary="$(ELAN_TOOLCHAIN="$(cat "$PROOF_DIR/lean-toolchain")" elan which lean)"
 LEAN_BIN="$lean_binary" bash "${ROOT_DIR}/.github/scripts/lib/supplemental_proofs_tool.sh" module-self-test
@@ -89,7 +131,7 @@ LEAN_BIN="$lean_binary" bash "${ROOT_DIR}/.github/scripts/lib/supplemental_proof
 bash "${ROOT_DIR}/.github/scripts/check_lean_claim_surface.sh"
 static_audit_output="$(run_audit \
   theorem-inventory \
-  --static "${PROOF_DIR}" "${STATIC_CLAIM_SNAPSHOT}" 1320 800 382 138)"
+  --static "${PROOF_DIR}" "${STATIC_CLAIM_SNAPSHOT}" 1345 820 386 139)"
 printf '%s\n' "${static_audit_output}"
 printf '%s\n' "${static_audit_output}" | bash "${ROOT_DIR}/.github/scripts/lib/lean_audit_tool.sh" proof-guard markers static
 bash "${ROOT_DIR}/.github/scripts/lib/lean_audit_tool.sh" theorem-inventory \
@@ -274,11 +316,7 @@ run_audit generated-axioms --kernel "${OWNED_DROP_GENERATED}" "${PROOF_DIR}" \
   "${PROOF_DIR}/claims/owned-drop-generated-claim-surface.txt" 120
 run_audit generated-axioms --kernel "${COMPLETED_RETIREMENT_GENERATED}" "${PROOF_DIR}" \
   "${PROOF_DIR}/claims/completed-retirement-generated-claim-surface.txt" 29
-CARGO_BUILD_JOBS=1 \
-  RUST_TEST_THREADS=1 \
-cargo +"${TOOLCHAIN}" test -p hibana --lib \
-    global::event_program_cursor_tests::lean_proof_export::export_production_trace_for_lean \
-    -- --ignored --exact
+generate_and_check_production_family
 CARGO_BUILD_JOBS=1 \
   RUST_TEST_THREADS=1 \
   cargo +"${TOOLCHAIN}" test -p hibana --lib \
@@ -319,9 +357,20 @@ run_audit generated-axioms --kernel "${MIXED_SEND_ADMISSION_GENERATED}" "${PROOF
   "${PROOF_DIR}/claims/mixed-send-admission-generated-claim-surface.txt" 22
 run_audit generated-axioms --kernel "${DISTRIBUTED_SOURCE_GENERATED}" "${PROOF_DIR}" \
   "${PROOF_DIR}/claims/distributed-source-generated-claim-surface.txt" 28
-CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1 cargo +"${TOOLCHAIN}" test -p hibana --lib \
-  g::role_projection::tests::native::network::preemption::a_tcp_receiver_returns_the_resource_while_the_send_is_pending_between_polls \
-  -- --exact
+if [[ "$(uname -s)" == Linux ]]; then
+  (
+    hibana_disable_repo_tests_cfg
+    export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }--cfg hibana_generated_protocols"
+    export HIBANA_GENERATED_PROTOCOL_SHAPES="${ROOT_DIR}/tests/support/linux_preemption_proof.rs"
+    CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1 cargo +"${TOOLCHAIN}" test -p hibana --lib \
+      endpoint::generated_protocol_shapes::preemption::a_tcp_receiver_returns_the_resource_while_the_send_is_pending_between_polls \
+      -- --exact
+  )
+else
+  CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1 cargo +"${TOOLCHAIN}" test -p hibana --lib \
+    g::role_projection::tests::native::network::preemption::a_tcp_receiver_returns_the_resource_while_the_send_is_pending_between_polls \
+    -- --exact
+fi
 run_audit generated-axioms --kernel "${ASYNC_SOURCE_GENERATED}" "${PROOF_DIR}" \
   "${PROOF_DIR}/claims/async-source-generated-claim-surface.txt" 9
 run_audit generated-axioms --kernel "${ASYNC_OPERATION_CUT_GENERATED}" "${PROOF_DIR}" \
@@ -377,10 +426,7 @@ causal_output="$(run_audit generated-axioms \
   "${PROOF_DIR}/claims/causal-generated-claim-surface.txt" 36)"
 printf '%s\n' "${causal_output}"
 printf '%s\n' "${causal_output}" | bash "${ROOT_DIR}/.github/scripts/lib/lean_audit_tool.sh" proof-guard markers causal
-lean_output="$(run_audit generated-axioms \
-  "${GENERATED}" "${PROOF_DIR}" "${GENERATED_CLAIM_SNAPSHOT}")"
-printf '%s\n' "${lean_output}"
-printf '%s\n' "${lean_output}" | bash "${ROOT_DIR}/.github/scripts/lib/lean_audit_tool.sh" proof-guard markers generated
+check_qualified_family
 runtime_lean_output="$(run_audit generated-axioms \
   --kernel "${RUNTIME_GENERATED}" "${PROOF_DIR}" "${RUNTIME_CLAIM_SNAPSHOT}" 16)"
 printf '%s\n' "${runtime_lean_output}"

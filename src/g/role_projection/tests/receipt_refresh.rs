@@ -4,7 +4,7 @@ use super::*;
 #[cfg(not(miri))]
 use crate::endpoint::proof_snapshot::ActorSnapshot;
 use crate::{
-    endpoint::proof_snapshot::{actor_admissions, actor_snapshot, view_tag},
+    endpoint::proof_snapshot::{actor_admission_layers, actor_snapshot, view_tag},
     runtime::{SessionKitStorage, ids::SessionId},
     test_support::transport::TestTransport,
 };
@@ -56,7 +56,7 @@ async fn a_reentered_earlier_body_refreshes_the_value_after_a_later_source_recei
                         (async {
                             // SAFETY: OWNER and DB use owner_rv's pinned actor.
                             let initial = unsafe { actor_snapshot(&owner) };
-                            let initial_admitted = unsafe { actor_admissions(&owner) };
+                            let initial_admitted = unsafe { actor_admission_layers(&owner) };
                             owner.send::<Loan>(db).await.unwrap();
                             // SAFETY: every copied cut belongs to owner_rv's pinned actor.
                             let first_send = unsafe { actor_snapshot(&owner) };
@@ -67,11 +67,11 @@ async fn a_reentered_earlier_body_refreshes_the_value_after_a_later_source_recei
                             // SAFETY: OWNER retains this pinned TestTransport actor.
                             let outside_before = unsafe { actor_snapshot(&owner) };
                             let outside_send_wire = network.queued_frame(2);
-                            let outside_before_admitted = unsafe { actor_admissions(&owner) };
+                            let outside_before_admitted = unsafe { actor_admission_layers(&owner) };
                             let db = owner.recv::<OutsideLoan>().await.unwrap();
                             // SAFETY: OWNER retains this pinned TestTransport actor.
                             let later_receipt = unsafe { actor_snapshot(&owner) };
-                            let outside_after_admitted = unsafe { actor_admissions(&owner) };
+                            let outside_after_admitted = unsafe { actor_admission_layers(&owner) };
                             let old_tag = view_tag(&db);
                             assert!(unsafe { old_tag.matches_header() });
 
@@ -79,7 +79,7 @@ async fn a_reentered_earlier_body_refreshes_the_value_after_a_later_source_recei
                             // SAFETY: the same actor remains pinned after the new send.
                             let fresh_before = unsafe { actor_snapshot(&owner) };
                             let fresh_send_wire = network.queued_frame(1);
-                            let fresh_before_admitted = unsafe { actor_admissions(&owner) };
+                            let fresh_before_admitted = unsafe { actor_admission_layers(&owner) };
                             let mut db = owner.recv::<Loan>().await.unwrap();
                             // SAFETY: the same actor remains pinned after the fresh body.
                             let refreshed = unsafe { actor_snapshot(&owner) };
@@ -97,7 +97,7 @@ async fn a_reentered_earlier_body_refreshes_the_value_after_a_later_source_recei
                             );
                             // SAFETY: both observations use the same pinned actor
                             // and its concrete TestTransport without advancing it.
-                            let admitted = unsafe { actor_admissions(&owner) };
+                            let admitted = unsafe { actor_admission_layers(&owner) };
                             let call = unsafe { view_tag(&db).actor_call_cut::<TestTransport>() };
                             assert!(call.lease_available);
                             assert_eq!(call.fault, None);
@@ -196,12 +196,42 @@ async fn a_reentered_earlier_body_refreshes_the_value_after_a_later_source_recei
             .iter()
             .position(|step| matches!(step.action, LocalAction::Send { label: 30, .. }))
             .unwrap();
-        assert!(observed.1[4][read]);
+        assert!(observed.1[4].kernel[read]);
+        // Row zero sends the DB loan along the original roll body. The cursor
+        // permits reentry before the outside receipt; the actor cannot reissue
+        // that row while role 10 is still at the peer.
+        assert!(matches!(
+            observed.0[3].steps[0].action,
+            LocalAction::Send { label: 1, .. }
+        ));
+        for (cut, layers) in [
+            "initial",
+            "outsideBefore",
+            "outsideAfter",
+            "freshBefore",
+            "current",
+        ]
+        .iter()
+        .zip(&observed.1)
+        {
+            std::println!(
+                "receipt refresh {cut}: cursor={:?}, kernel={:?}",
+                layers.cursor,
+                layers.kernel
+            );
+        }
+        let outside = &observed.1[1];
+        assert_eq!(outside.cursor.len(), outside.kernel.len());
+        assert!(outside.cursor[0]);
+        assert!(!outside.kernel[0]);
+        assert_eq!(outside.cursor[1..], outside.kernel[1..]);
+        let returned = &observed.1[2];
+        assert!(returned.cursor[0] && returned.kernel[0]);
         #[cfg(not(miri))]
         write_observations(
             owner_program.role_image_ref(),
             &observed.0,
-            &observed.1,
+            &observed.1.map(|layers| layers.cursor),
             &outside_wire,
             &loop_wires,
             &observed.2,

@@ -30,6 +30,7 @@ enum AttachErrorKind {
     Cluster(ClusterError),
     Rendezvous(crate::rendezvous::error::RendezvousError),
     EndpointBindingUnavailable { role: u8 },
+    SessionRoleUnavailable { role: u8 },
     InitialActorUnavailable { role: u8, actor: u8 },
 }
 
@@ -46,6 +47,13 @@ impl AttachError {
         Self {
             op: AttachOp::Attach,
             kind: AttachErrorKind::InitialActorUnavailable { role, actor },
+        }
+    }
+
+    pub(crate) const fn session_role_unavailable(role: u8) -> Self {
+        Self {
+            op: AttachOp::Attach,
+            kind: AttachErrorKind::SessionRoleUnavailable { role },
         }
     }
 
@@ -83,6 +91,7 @@ impl AttachError {
         match self.kind {
             AttachErrorKind::Cluster(error) => Some(error),
             AttachErrorKind::Rendezvous(_)
+            | AttachErrorKind::SessionRoleUnavailable { .. }
             | AttachErrorKind::EndpointBindingUnavailable { .. }
             | AttachErrorKind::InitialActorUnavailable { .. } => None,
         }

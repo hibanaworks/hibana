@@ -19,6 +19,17 @@ use crate::{
     },
 };
 
+// Each fixed corpus entry has its own process-lifetime backing, as required by BlobPtr.
+// Comparing the whole array on every visit also checks repeat invocations of these tests.
+fn resident_bytes<const N: usize>(
+    slot: &'static std::sync::OnceLock<[u8; N]>,
+    candidate: [u8; N],
+) -> &'static [u8; N] {
+    let bytes = slot.get_or_init(|| candidate);
+    assert_eq!(bytes, &candidate);
+    bytes
+}
+
 mod arm_row_index;
 mod passive_parent;
 mod route_index;

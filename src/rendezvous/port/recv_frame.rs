@@ -50,6 +50,10 @@ struct ReceivedFrameCore<'r> {
     payload: NonNull<[u8]>,
     payload_lifetime: core::marker::PhantomData<&'r [u8]>,
     receipt: PortRecvFrameReceipt,
+    // As for payload, staging an inline Rx marker must avoid a shared
+    // reference protector during the later mutable requeue callback.
+    #[cfg(target_has_atomic = "8")]
+    resolution: Option<NonNull<crate::transport::FrameResolution>>,
     observed_source_label: ObservedSourceLabel,
     source_label: u32,
     lane_wire: u8,
@@ -352,6 +356,8 @@ impl<'r> ReceivedFrameCore<'r> {
             payload: NonNull::from(payload.as_bytes()),
             payload_lifetime: core::marker::PhantomData,
             receipt: port.recv_frame_receipt.issue(Port::port_key(port)),
+            #[cfg(target_has_atomic = "8")]
+            resolution: None,
             observed_source_label,
             source_label: source_label(source_role, label),
             lane_wire: port.lane().as_wire(),
@@ -390,7 +396,7 @@ impl<'r> ReceivedFrameCore<'r> {
 
     #[inline]
     fn into_payload(mut self) -> Payload<'r> {
-        self.consume_receipt();
+        self.consume_receipt(true);
         self.payload()
     }
 
@@ -406,43 +412,57 @@ impl<'r> ReceivedFrameCore<'r> {
 
     #[inline]
     fn discard_uncommitted(mut self) {
-        self.consume_receipt();
+        self.consume_receipt(false);
     }
 
     #[inline]
-    fn requeue_on<T>(mut self, port: &Port<'r, T>) -> Result<(), crate::transport::TransportError>
+    fn requeue_on<T>(
+        mut self,
+        port: &Port<'r, T>,
+        sid: crate::session::types::SessionId,
+    ) -> Result<(), crate::transport::TransportError>
     where
         T: Transport + 'r,
     {
         self.assert_matches_port(port);
         let transport = port.transport();
         let rx_ptr = port.rx_ptr();
-        let result = unsafe {
-            // SAFETY: the frame receipt was issued by this exact port/Rx handle
-            // and `assert_matches_port` above proved the port identity,
-            // receipt-state pointer, and outstanding receipt state before requeueing.
-            transport.requeue(&mut *rx_ptr)
-        };
-        match result {
-            Ok(()) => {
-                self.consume_receipt();
-                Ok(())
-            }
-            Err(err) => {
-                self.discard_after_failed_requeue();
-                Err(err)
+        // Requeue can replace the Rx and its optional marker. From here the
+        // transport owns the terminal action, including failure.
+        #[cfg(target_has_atomic = "8")]
+        {
+            self.resolution = None;
+        }
+        // Keep the outstanding receipt barrier throughout arbitrary transport
+        // code, including wake callbacks. Resolve on every exit, also unwinding,
+        // before ReceivedFrameCore's invariant-checking destructor runs.
+        struct RequeueGuard<'a>(&'a mut PortRecvFrameReceipt);
+        impl Drop for RequeueGuard<'_> {
+            fn drop(&mut self) {
+                self.0.resolve();
             }
         }
+        let _guard = RequeueGuard(&mut self.receipt);
+        port.with_transport_callback(sid, || {
+            // SAFETY: assert_matches_port checked this exact port and Rx; the
+            // guard retains exclusive receipt authority for the whole callback.
+            unsafe { transport.requeue(&mut *rx_ptr) }
+        })
     }
 
     #[inline]
-    fn discard_after_failed_requeue(&mut self) {
-        self.consume_receipt();
-    }
-
-    #[inline]
-    fn consume_receipt(&mut self) {
+    fn consume_receipt(&mut self, commit: bool) {
+        #[cfg(not(target_has_atomic = "8"))]
+        let _ = commit;
         self.receipt.resolve();
+        #[cfg(target_has_atomic = "8")]
+        if let Some(flag) = self.resolution.take() {
+            // SAFETY: the originating Rx lent this atomic for the same receive
+            // lifetime as the payload. Its exact one-shot receipt excludes
+            // another use of this Rx. requeue_on clears the pointer before
+            // the mutable transport call. This passive store runs no user code.
+            unsafe { flag.as_ref() }.finish(commit);
+        }
     }
 
     #[inline]
@@ -469,6 +489,20 @@ impl Drop for ReceivedFrameCore<'_> {
 }
 
 impl<'r> PreambleFrame<'r> {
+    pub(crate) fn with_resolution(self, resolution: crate::transport::RecvResolution<'r>) -> Self {
+        #[cfg(target_has_atomic = "8")]
+        {
+            let mut staged = self;
+            staged.core.resolution = resolution.raw();
+            staged
+        }
+        #[cfg(not(target_has_atomic = "8"))]
+        {
+            let _ = resolution;
+            self
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn from_accepted_payload<T>(
         port: &Port<'r, T>,
@@ -596,11 +630,12 @@ impl<'r> PreambleFrame<'r> {
     pub(crate) fn requeue_on<T>(
         self,
         port: &Port<'r, T>,
+        sid: crate::session::types::SessionId,
     ) -> Result<(), crate::transport::TransportError>
     where
         T: Transport + 'r,
     {
-        self.core.requeue_on(port)
+        self.core.requeue_on(port, sid)
     }
 }
 
@@ -610,6 +645,20 @@ const fn source_label(source_role: u8, label: u16) -> u32 {
 }
 
 impl<'r> ReceivedFrame<'r> {
+    pub(crate) fn with_resolution(self, resolution: crate::transport::RecvResolution<'r>) -> Self {
+        #[cfg(target_has_atomic = "8")]
+        {
+            let mut staged = self;
+            staged.core.resolution = resolution.raw();
+            staged
+        }
+        #[cfg(not(target_has_atomic = "8"))]
+        {
+            let _ = resolution;
+            self
+        }
+    }
+
     #[inline]
     pub(crate) const fn lane_idx(&self) -> usize {
         self.core.lane_idx()
@@ -621,11 +670,12 @@ impl<'r> ReceivedFrame<'r> {
     pub(crate) fn requeue_on<T>(
         self,
         port: &Port<'r, T>,
+        sid: crate::session::types::SessionId,
     ) -> Result<(), crate::transport::TransportError>
     where
         T: Transport + 'r,
     {
-        self.core.requeue_on(port)
+        self.core.requeue_on(port, sid)
     }
 
     #[inline(always)]

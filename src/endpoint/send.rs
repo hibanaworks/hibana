@@ -11,7 +11,11 @@ use core::{
 };
 
 use crate::{
-    endpoint::{EndpointError, EndpointOp, SendError, SendResult, kernel},
+    endpoint::{
+        EndpointError, EndpointOp, SendError, SendResult,
+        carrier::{SendAcquisition, WaiterTransfer},
+        kernel,
+    },
     transport::wire::WireEncode,
 };
 
@@ -81,24 +85,31 @@ impl<'a, 'e, 'r, const ROLE: u8> SendFuture<'a, 'e, 'r, ROLE> {
     }
 
     #[inline]
-    pub(crate) fn pending_armed(
+    pub(crate) fn pending_branch(
         endpoint: super::target::OperationTarget<'e, 'r, ROLE>,
+        logical_label: u8,
+        payload_kind: crate::eff::EventPayload,
         payload: &'a impl WireEncode,
     ) -> Self {
-        Self {
-            raw: RawSendFuture::pending(
-                endpoint,
-                SendFutureState::Armed,
-                Some(kernel::RawSendPayload::from_typed(payload)),
-            ),
+        // The carrier's initialization guard owns the inherited preview until
+        // this eager conversion returns. No RawSendFuture Drop may release it
+        // while a notification is unwinding through the constructor.
+        let mut raw = RawSendFuture::pending(
+            endpoint,
+            SendFutureState::DirectUnarmed {
+                logical_label,
+                payload_kind,
+            },
+            Some(kernel::RawSendPayload::from_typed(payload)),
+        );
+        match raw.acquire(logical_label, payload_kind, true) {
+            Ok(()) => raw.state = SendFutureState::Armed,
+            Err(error) => {
+                raw.state = SendFutureState::ReadyError(error);
+                raw.endpoint = None;
+            }
         }
-    }
-
-    #[inline]
-    pub(crate) fn ready_error(error: SendError) -> Self {
-        Self {
-            raw: RawSendFuture::ready_error(error),
-        }
+        Self { raw }
     }
 }
 
@@ -113,16 +124,6 @@ impl<'a, 'e, 'r, const ROLE: u8> RawSendFuture<'a, 'e, 'r, ROLE> {
             endpoint: Some(endpoint),
             payload,
             state,
-            _payload_borrow: core::marker::PhantomData,
-        }
-    }
-
-    #[inline]
-    fn ready_error(error: SendError) -> Self {
-        Self {
-            endpoint: None,
-            payload: None,
-            state: SendFutureState::ReadyError(error),
             _payload_borrow: core::marker::PhantomData,
         }
     }
@@ -143,39 +144,59 @@ impl<'a, 'e, 'r, const ROLE: u8> RawSendFuture<'a, 'e, 'r, ROLE> {
             } => (logical_label, payload_kind),
             SendFutureState::ReadyError(_) | SendFutureState::Done => crate::invariant(),
         };
-        let result = {
-            let endpoint = crate::invariant_some(self.endpoint.as_mut());
-            endpoint.begin_public_send_state(logical_label, payload_kind)
-        };
-        match result {
-            Ok(()) => {
-                self.state = SendFutureState::Armed;
-                Ok(())
-            }
-            Err(error) => {
-                self.mark_done();
-                Err(error)
-            }
+        let result = self.acquire(logical_label, payload_kind, false);
+        if result.is_err() {
+            self.mark_done();
         }
+        result
+    }
+
+    fn acquire(
+        &mut self,
+        logical_label: u8,
+        payload_kind: crate::eff::EventPayload,
+        eager_branch: bool,
+    ) -> SendResult<()> {
+        let payload = crate::invariant_some(self.payload);
+        let endpoint = crate::invariant_some(self.endpoint.as_mut());
+        endpoint.begin_public_send_state(
+            logical_label,
+            payload_kind,
+            SendAcquisition {
+                input: kernel::lane_port::SendInput::Payload(payload),
+                acquired: &mut || {
+                    self.payload = None;
+                    if !eager_branch {
+                        self.state = SendFutureState::Armed;
+                    }
+                },
+                eager_branch,
+            },
+        )
     }
 
     #[inline]
     fn poll_raw(&mut self, cx: &mut Context<'_>) -> Poll<SendResult<()>> {
+        if self
+            .endpoint
+            .as_ref()
+            .is_some_and(|target| target.is_interrupted())
+        {
+            return Poll::Ready(Err(SendError::Interrupted));
+        }
         if let SendFutureState::ReadyError(error) = self.state {
             self.mark_done();
             return Poll::Ready(Err(error));
         }
+        // Cloning a caller-owned waker may unwind. Keep the unsubmitted input
+        // and this future's current lease state intact until cloning succeeds.
+        let waiters = WaiterTransfer::with_replacement(cx.waker());
         if let Err(error) = self.arm_on_first_poll() {
             return Poll::Ready(Err(error));
         }
         let poll = {
             let endpoint = crate::invariant_some(self.endpoint.as_mut());
-            endpoint.poll_send(
-                cx,
-                self.payload
-                    .take()
-                    .map(kernel::lane_port::SendInput::Payload),
-            )
+            endpoint.poll_send(cx, waiters)
         };
         match poll {
             Poll::Pending => Poll::Pending,
@@ -210,19 +231,25 @@ impl<const ROLE: u8> SendRequest for SendFuture<'_, '_, '_, ROLE> {
     fn poll_admission(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let raw = &mut this.raw;
+        if raw
+            .endpoint
+            .as_ref()
+            .is_some_and(|target| target.is_interrupted())
+        {
+            return Poll::Ready(Err(EndpointError::new(
+                EndpointOp::Send,
+                SendError::Interrupted,
+            )));
+        }
         if let SendFutureState::ReadyError(error) = raw.state {
             raw.mark_done();
             return Poll::Ready(Err(EndpointError::new(EndpointOp::Send, error)));
         }
+        let waiters = WaiterTransfer::with_replacement(cx.waker());
         if let Err(error) = raw.arm_on_first_poll() {
             return Poll::Ready(Err(EndpointError::new(EndpointOp::Send, error)));
         }
-        let poll = crate::invariant_some(raw.endpoint.as_mut()).poll_send_admission(
-            cx,
-            raw.payload
-                .take()
-                .map(kernel::lane_port::SendInput::Payload),
-        );
+        let poll = crate::invariant_some(raw.endpoint.as_mut()).poll_send_admission(waiters);
         if matches!(poll, Poll::Ready(Err(_))) {
             raw.mark_done();
         }

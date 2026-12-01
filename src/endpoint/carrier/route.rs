@@ -13,10 +13,10 @@ where
         unsafe {
             // SAFETY: offer-state initialization owns the carrier endpoint slot
             // selected by `handle` and installs only the public offer state.
-            Self::with_public_endpoint_mut::<'cfg, _>(
+            Self::initialize_public_lease(
                 ptr,
                 handle,
-                crate::endpoint::kernel::PublicOpLease::Rejected,
+                super::recv::LeaseSource::Fresh,
                 |endpoint| endpoint.init_public_offer_state(),
             )
         }
@@ -30,10 +30,10 @@ where
             // SAFETY: branch-recv decode initialization owns the carrier
             // endpoint slot selected by `handle` and arms only public decode
             // state.
-            Self::with_public_endpoint_mut::<'cfg, _>(
+            Self::initialize_public_lease(
                 ptr,
                 handle,
-                crate::endpoint::kernel::PublicOpLease::Rejected,
+                super::recv::LeaseSource::Preview,
                 |kernel| kernel.begin_public_branch_recv_state(),
             )
         }
@@ -46,20 +46,22 @@ where
         out: *mut Poll<crate::endpoint::RecvResult<u8>>,
     ) {
         let mut waiters = WaiterTransfer::with_replacement(cx.waker());
-        let poll = unsafe {
+        unsafe {
             // SAFETY: offer polling owns the carrier endpoint slot selected by
             // `handle`; the route label poll result is copied into the out slot
             // after the callback returns.
-            Self::with_public_endpoint_mut::<'cfg, _>(
+            Self::with_public_endpoint_mut_publish::<'cfg, _, _>(
                 ptr,
                 handle,
                 Poll::Ready(Err(crate::endpoint::RecvError::Transport(
                     crate::transport::TransportError::Failed,
                 ))),
                 |kernel| kernel.poll_public_offer(cx, &mut waiters),
+                |poll| {
+                    OutSlot::new(out).write(poll);
+                },
             )
         };
-        OutSlot::new(out).write(poll);
     }
 
     pub(super) unsafe fn poll_branch_recv_public_endpoint(request: BranchRecvPollRequest<'_, '_>) {
@@ -73,11 +75,11 @@ where
             out,
         } = request;
         let mut waiters = WaiterTransfer::with_replacement(cx.waker());
-        let poll = unsafe {
+        let should_wake = unsafe {
             // SAFETY: branch recv polling owns the carrier endpoint slot
             // selected by `handle`; validation and payload staging stay inside
             // this decode poll callback.
-            Self::with_public_endpoint_mut::<'cfg, _>(
+            Self::with_public_endpoint_mut_publish::<'cfg, _, _>(
                 ptr,
                 handle,
                 Poll::Ready(Err(crate::endpoint::RecvError::Transport(
@@ -96,13 +98,17 @@ where
                     }
                     Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
                 },
+                |poll| {
+                    let should_wake = poll.is_ready();
+                    OutSlot::new(out).write(poll);
+                    should_wake
+                },
             )
         };
-        if poll.is_ready() {
+        if should_wake {
             // SAFETY: branch receive has committed and released its kernel
             // borrow; the consumed branch still retains the carrier Endpoint.
             unsafe { Self::wake_public_actor_waiters(ptr, handle.endpoint) };
         }
-        OutSlot::new(out).write(poll);
     }
 }

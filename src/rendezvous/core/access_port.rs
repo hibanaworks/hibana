@@ -2,6 +2,19 @@ use super::{
     Cell, Lane, LaneGuard, Port, PortInit, Rendezvous, RendezvousError, SessionId, TapRing,
     Transport, emit, events,
 };
+/// Holds the first association claim until the synchronous acquisition event returns.
+struct FirstAttachment<'a> {
+    assoc: &'a crate::rendezvous::association::AssocTable,
+    sid: SessionId,
+    lane: Lane,
+}
+
+impl Drop for FirstAttachment<'_> {
+    fn drop(&mut self) {
+        self.assoc.decrement(self.lane, self.sid);
+    }
+}
+
 impl<'rv, 'cfg, T: Transport> Rendezvous<'rv, 'cfg, T>
 where
     'cfg: 'rv,
@@ -44,10 +57,18 @@ where
         };
 
         if first_attach {
+            let claim = FirstAttachment {
+                assoc: &self.assoc,
+                sid,
+                lane,
+            };
             emit(
                 self.tap(),
                 events::lane_acquire(self.id.raw() as u32, sid.raw(), lane.as_wire() as u16),
             );
+            // Ownership passes to the successful caller. On unwind, the guard
+            // removes this claim without re-entering a failing event recorder.
+            core::mem::forget(claim);
         }
         Ok(())
     }

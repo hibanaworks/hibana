@@ -9,13 +9,62 @@ fn native_module(path: &Path) -> bool {
         Some("DistributedSemanticsExamples.lean" | "StaticProjectabilityExamples.lean")
     )
 }
+/// Resolve the public theorem token at its source namespace. Sections open a
+/// scope without extending the name. The theorem token may span multiple lines.
+fn static_names(source: &str) -> AuditResult<Names> {
+    let code = erase_non_code(source)?;
+    let mut declarations = theorem_declarations(&code)?.into_iter().peekable();
+    let mut scopes = Vec::<(&str, bool)>::new();
+    let mut names = Names::new();
+    let mut end_of_line = 0;
+    for line in code.split_inclusive('\n') {
+        end_of_line += line.len();
+        let mut words = line.split_whitespace();
+        match words.next() {
+            Some("namespace") => {
+                let name = words.next().ok_or("namespace without a name")?;
+                scopes.push((name, true));
+            }
+            Some("section") => scopes.push((words.next().unwrap_or(""), false)),
+            Some("end") => {
+                let (open, _) = scopes.pop().ok_or("unmatched end")?;
+                if let Some(close) = words.next() {
+                    require(open == close, format!("end {close} does not match {open}"))?;
+                }
+            }
+            _ => {}
+        }
+        while declarations
+            .peek()
+            .is_some_and(|(offset, _)| *offset < end_of_line)
+        {
+            let (_, local) = declarations.next().unwrap();
+            let name = scopes
+                .iter()
+                .filter(|(_, namespace)| *namespace)
+                .map(|(name, _)| *name)
+                .chain([local.as_str()])
+                .collect::<Vec<_>>()
+                .join(".");
+            let relative = name
+                .strip_prefix("Hibana.")
+                .ok_or_else(|| format!("static theorem outside Hibana: {name}"))?;
+            require(
+                names.insert(relative.to_owned()),
+                format!("duplicate theorem {name}"),
+            )?;
+        }
+    }
+    require(scopes.is_empty(), "unclosed namespace or section")?;
+    Ok(names)
+}
 fn validate_source(root: &Path) -> AuditResult<Names> {
     let source_root = root.join("Hibana");
     let mut declared = Names::new();
     for path in lean_files(&source_root)? {
         let relative = path.strip_prefix(&source_root).map_err(|e| e.to_string())?;
         let source = read(&path)?;
-        let named = theorem_names(&source)?;
+        let named = static_names(&source)?;
         if native_module(relative) {
             require(
                 named.is_empty(),
@@ -25,16 +74,17 @@ fn validate_source(root: &Path) -> AuditResult<Names> {
                 ),
             )?;
         }
-        declared.extend(named);
+        for name in named {
+            require(
+                declared.insert(name.clone()),
+                format!("duplicate static theorem {name}"),
+            )?;
+        }
     }
     Ok(declared)
 }
 fn validate_environment(output: &str, theorems: &Names) -> AuditResult<()> {
-    let expected = theorems
-        .iter()
-        .filter(|n| !n.contains('.'))
-        .map(|n| format!("Hibana.{n}"))
-        .collect();
+    let expected = theorems.iter().map(|n| format!("Hibana.{n}")).collect();
     let actual = output
         .lines()
         .filter_map(|l| l.strip_prefix("HIBANA_ENV_THEOREM="))
@@ -98,13 +148,17 @@ fn check_static(
         ),
     )?;
     let mut source = format!(
-        "import Hibana.MainTheorems\n\nimport Lean.Elab.Command\n\nopen Lean Elab Command\n\nset_option pp.universes true\nset_option pp.explicit true\n\n#eval IO.println \"{BEGIN}\"\n"
+        "import Hibana\n\nimport Lean.Elab.Command\n\nopen Lean Elab Command\n\nset_option pp.universes true\nset_option pp.explicit true\n\n#eval IO.println \"{BEGIN}\"\n"
     );
     for name in &declared {
         source += &format!("#check @Hibana.{name}\n");
     }
+    // Collect explicit nested declarations too. A Prop field projection or a
+    // derived typeclass instance can be a theorem in Lean's kernel, and it has
+    // a source range, but neither is a named theorem/lemma in the source.
+    // Keep every direct child covered by the original environment audit.
     source += &format!(
-        "#eval IO.println \"{END}\"\nrun_cmd\n  let env ← getEnv\n  for (name, info) in env.constants.toList do\n    if name.getPrefix == `Hibana && info.isTheorem then\n      logInfo m!\"HIBANA_ENV_THEOREM={{name}}\"\n"
+        "#eval IO.println \"{END}\"\nrun_cmd\n  let env ← getEnv\n  for (name, info) in env.constants.toList do\n    if (`Hibana).isPrefixOf name && info.isTheorem then\n      let sourceTheorem := (← findDeclarationRanges? name).isSome && !env.isProjectionFn name && !Meta.isInstanceCore env name\n      if name.getPrefix == `Hibana || sourceTheorem then\n        logInfo m!\"HIBANA_ENV_THEOREM={{name}}\"\n"
     );
     source += &declaration_guard(
         "definingModule.any (fun moduleName => (`Hibana).isPrefixOf moduleName)",
@@ -305,6 +359,12 @@ end Hibana"#;
         "declaration scanner",
         &theorem_names(declarations)?,
         &expected,
+    )?;
+    let scoped = "namespace Hibana\nnamespace Nested\nsection Local\ntheorem same : True := by trivial\nend Local\nend Nested\ntheorem same : True := by trivial\nend Hibana\nnamespace Hibana.Other\nlemma same : True := by trivial\nend Hibana.Other\n";
+    same_inventory(
+        "scoped static scanner",
+        &static_names(scoped)?,
+        &names(&["Nested.same", "Other.same", "same"]),
     )?;
     let env = expected
         .iter()

@@ -7,7 +7,6 @@ use super::{
         OperationKernel, PublicActiveOp, PublicOpEdge, SendCommitOutcome, SendState,
         kernel_branch_recv, kernel_prepare_send, kernel_recv, kernel_send,
     },
-    lane_port,
     offer::OfferState,
 };
 use crate::{
@@ -17,6 +16,48 @@ use crate::{
         wire::{CodecError, Payload},
     },
 };
+
+/// A callback may unwind while the resident send state is detached to poll it.
+/// Preserve an unsubmitted input or a transport's prior Pending obligation.
+struct DetachedSend<'a, 'op, 'r, T: Transport + 'r> {
+    kernel: &'a mut OperationKernel<'op, 'r, T>,
+    state: SendState<'r>,
+}
+
+impl<'r, T: Transport + 'r> Drop for DetachedSend<'_, '_, 'r, T> {
+    fn drop(&mut self) {
+        let restore = match &mut self.state {
+            // Preparation still owns the original input. It has not crossed
+            // the take that supplies the send-initialization or transport path.
+            SendState::Preparing { input, .. } => input.is_some(),
+            SendState::Sending { pending } => {
+                if pending.transport.acceptance_may_be_unpublished() {
+                    // An interrupted transport call may already have emitted the
+                    // frame. Fail closed before this actor can retry the event.
+                    // Wakers and transport cleanup belong to ordinary entry.
+                    self.kernel.operation.public_active_op =
+                        self.kernel.operation.public_active_op.fault();
+                    self.kernel
+                        .context
+                        .session
+                        .rendezvous()
+                        .record_session_fault(
+                            self.kernel.context.sid,
+                            crate::rendezvous::SessionFaultKind::TransportClosed,
+                        );
+                }
+                pending.transport.restore_after_unwind()
+            }
+            SendState::Done => false,
+        };
+        if restore {
+            core::mem::swap(
+                &mut self.kernel.operation.public_send_state,
+                &mut self.state,
+            );
+        }
+    }
+}
 
 impl<'r, T> OperationKernel<'_, 'r, T>
 where
@@ -275,20 +316,31 @@ where
         }
     }
 
+    fn with_detached_send<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self, &mut SendState<'r>) -> R,
+    ) -> (R, SendState<'r>) {
+        let state = core::mem::replace(&mut self.operation.public_send_state, SendState::Done);
+        let mut detached = DetachedSend {
+            kernel: self,
+            state,
+        };
+        let result = f(detached.kernel, &mut detached.state);
+        (
+            result,
+            core::mem::replace(&mut detached.state, SendState::Done),
+        )
+    }
+
     /// Retain the same prepared send and input as ordinary polling, without
     /// invoking the transport or publishing a send commit.
     pub(in crate::endpoint) fn poll_public_send_admission(
         &mut self,
-        payload: Option<lane_port::SendInput>,
         waiters: &mut WaiterTransfer,
     ) -> Poll<SendResult<()>> {
         let branch_send = self.begin_public_send_poll(waiters)?;
-        let mut state = core::mem::replace(&mut self.operation.public_send_state, SendState::Done);
-        let mut payload = payload;
-        let poll = kernel_prepare_send(self, &mut state, &mut payload);
-        if payload.is_some() {
-            crate::invariant();
-        }
+        let (poll, state) =
+            self.with_detached_send(|kernel, state| kernel_prepare_send(kernel, state, &mut None));
         self.operation.public_send_state = state;
         match poll {
             Poll::Pending => Poll::Pending,
@@ -306,19 +358,13 @@ where
     pub(in crate::endpoint) fn poll_public_send(
         &mut self,
         cx: &mut core::task::Context<'_>,
-        payload: Option<lane_port::SendInput>,
         waiters: &mut WaiterTransfer,
     ) -> Poll<SendResult<SendCommitOutcome<'r>>> {
         let branch_send = self.begin_public_send_poll(waiters)?;
-        let mut send_state =
-            core::mem::replace(&mut self.operation.public_send_state, SendState::Done);
-        let mut payload = payload;
-        let poll = kernel_send(self, &mut send_state, &mut payload, cx);
+        let (poll, send_state) =
+            self.with_detached_send(|kernel, state| kernel_send(kernel, state, &mut None, cx));
         match poll {
             Poll::Pending => {
-                if payload.is_some() {
-                    crate::invariant();
-                }
                 self.operation.public_send_state = send_state;
                 Poll::Pending
             }

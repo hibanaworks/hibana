@@ -45,6 +45,12 @@ impl EndpointError {
         matches!(self.kind, EndpointErrorKind::Unavailable)
     }
 
+    /// A terminal kernel poll was published before a notification or payload decoder unwound.
+    /// The frame or transferred right may already have been committed.
+    pub const fn is_interrupted(&self) -> bool {
+        matches!(self.kind, EndpointErrorKind::Interrupted)
+    }
+
     #[inline]
     pub(super) fn new<E>(op: EndpointOp, error: E) -> Self
     where
@@ -71,6 +77,7 @@ impl EndpointError {
 #[derive(Clone, Copy)]
 pub(super) enum EndpointErrorKind {
     Unavailable,
+    Interrupted,
     Codec(CodecError),
     Transport(TransportError),
     OutOfOrder,
@@ -93,6 +100,7 @@ impl fmt::Debug for EndpointErrorKind {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unavailable => formatter.write_str("Unavailable"),
+            Self::Interrupted => formatter.write_str("Interrupted"),
             Self::Codec(error) => formatter.debug_tuple("Codec").field(error).finish(),
             Self::Transport(error) => formatter.debug_tuple("Transport").field(error).finish(),
             Self::PhaseInvariant => formatter.write_str("PhaseInvariant"),
@@ -122,6 +130,7 @@ impl From<SendError> for EndpointErrorKind {
         match error {
             SendError::Codec(error) => Self::Codec(error),
             SendError::Unavailable => Self::Unavailable,
+            SendError::Interrupted => Self::Interrupted,
             SendError::Transport(error) => Self::Transport(error),
             SendError::PhaseInvariant => Self::PhaseInvariant,
             SendError::OutOfOrder => Self::OutOfOrder,
@@ -142,6 +151,7 @@ impl From<RecvError> for EndpointErrorKind {
     fn from(error: RecvError) -> Self {
         match error {
             RecvError::Unavailable => Self::Unavailable,
+            RecvError::Interrupted => Self::Interrupted,
             RecvError::Transport(error) => Self::Transport(error),
             RecvError::Codec(error) => Self::Codec(error),
             RecvError::PhaseInvariant => Self::PhaseInvariant,
@@ -163,6 +173,7 @@ impl From<RecvError> for EndpointErrorKind {
 pub(crate) enum SendError {
     /// A completed borrowed-payload contract was rejected before I/O.
     Unavailable,
+    Interrupted,
     /// Payload encoding failed.
     Codec(CodecError),
     /// Transport returned an error while transmitting the frame.
@@ -172,14 +183,19 @@ pub(crate) enum SendError {
     /// Endpoint typestate or descriptor facts did not permit this send.
     PhaseInvariant,
     /// Attempted to send a message whose label does not match the typestate step.
-    LabelMismatch { expected: u8, actual: u8 },
+    LabelMismatch {
+        expected: u8,
+        actual: u8,
+    },
     /// Attempted to send a payload schema that differs from the choreography.
     PayloadMismatch {
         expected: crate::eff::EventPayload,
         actual: crate::eff::EventPayload,
     },
     /// Resolver rejected the send operation.
-    ResolverReject { resolver_id: u16 },
+    ResolverReject {
+        resolver_id: u16,
+    },
     /// Current session generation has terminal fault evidence.
     SessionFault(crate::rendezvous::SessionFaultKind),
 }
@@ -189,6 +205,7 @@ pub(crate) enum SendError {
 pub(crate) enum RecvError {
     /// A declared receive was rejected before any transport was polled.
     Unavailable,
+    Interrupted,
     /// Transport returned an error while awaiting the next frame.
     Transport(TransportError),
     /// Payload decoding failed.
@@ -198,14 +215,19 @@ pub(crate) enum RecvError {
     /// Endpoint typestate or descriptor facts did not permit this receive.
     PhaseInvariant,
     /// Choreography logical label did not match the projected typestate step.
-    LabelMismatch { expected: u8, actual: u8 },
+    LabelMismatch {
+        expected: u8,
+        actual: u8,
+    },
     /// Requested payload schema differed from the projected choreography.
     PayloadMismatch {
         expected: crate::eff::EventPayload,
         actual: crate::eff::EventPayload,
     },
     /// Resolver rejected the receive operation.
-    ResolverReject { resolver_id: u16 },
+    ResolverReject {
+        resolver_id: u16,
+    },
     /// Current session generation has terminal fault evidence.
     SessionFault(crate::rendezvous::SessionFaultKind),
 }

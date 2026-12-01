@@ -15,7 +15,7 @@ mod reentrant;
 fn the_immutable_lane_reference_keeps_parallel_handles_and_futures_compact() {
     use crate::endpoint::carrier::{OperationHandle, OperationRegion};
     use core::mem::size_of;
-    assert_eq!(size_of::<OperationRegion>(), 24);
+    assert_eq!(size_of::<OperationRegion>(), 18);
     assert_eq!(size_of::<OperationHandle>(), 48);
     assert_eq!(
         size_of::<crate::EndpointBorrow<'static, 'static, 0>>(),

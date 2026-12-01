@@ -460,6 +460,22 @@ where
     }
 }
 
+/// An unwinding callback can interrupt one view while sibling views are still
+/// live. Finish the interrupted view before its record leaves the retirement
+/// queue for good. Each external owner is taken from its cell before callback.
+struct FinishViewIo<'a, 'op, 'r, T: Transport> {
+    kernel: &'a mut OperationKernel<'op, 'r, T>,
+    finished: bool,
+}
+
+impl<T: Transport> Drop for FinishViewIo<'_, '_, '_, T> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.kernel.finish_view_io();
+        }
+    }
+}
+
 impl<'r, T> OperationKernel<'_, 'r, T>
 where
     T: Transport + 'r,
@@ -479,13 +495,19 @@ where
     }
 
     pub(in crate::endpoint) fn retire_view(&mut self) {
-        if self.context.public_generation.get() != 0
-            && (self.operation.public_active_op != PublicActiveOp::Idle
-                || !self.projection_complete())
+        let mut cleanup = FinishViewIo {
+            kernel: self,
+            finished: false,
+        };
+        let kernel = &mut *cleanup.kernel;
+        if kernel.context.public_generation.get() != 0
+            && (kernel.operation.public_active_op != PublicActiveOp::Idle
+                || !kernel.projection_complete())
         {
-            self.poison_session(SessionFaultKind::EndpointDropped);
+            kernel.poison_session(SessionFaultKind::EndpointDropped);
         }
-        self.finish_view_io();
+        kernel.finish_view_io();
+        cleanup.finished = true;
     }
 
     pub(in crate::endpoint) fn finish_view_io(&mut self) {
@@ -496,8 +518,7 @@ where
         // An abandoned arm/future can leave another operation slot armed.
         // Cancel every such owner before destroying any shared view port.
         // This reborrows the same cursor; it never creates a second cursor.
-        for slot in self.operations.iter() {
-            let operation = crate::invariant_some(slot.as_ref());
+        for operation in self.operations {
             if core::ptr::eq(operation.state.get(), self.operation) {
                 continue;
             }

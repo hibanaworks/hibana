@@ -416,13 +416,19 @@ fn root_sequence_certificate() -> std::string::String {
     }
     let reference = original.columns().events.offset as usize + row * ROLE_IMAGE_EVENT_STRIDE + 2;
     bytes[reference..reference + 2].copy_from_slice(&u16::MAX.to_le_bytes());
-    let missing = std::boxed::Box::leak(std::boxed::Box::new(RoleImageRef::new(
+    // This exporter has one fixed corrupted descriptor; both references are required to be static.
+    static BYTES: std::sync::OnceLock<[u8; N]> = std::sync::OnceLock::new();
+    static MISSING: std::sync::OnceLock<RoleImageRef> = std::sync::OnceLock::new();
+    let resident = BYTES.get_or_init(|| bytes);
+    assert_eq!(resident, &bytes);
+    let checked = RoleImageRef::new(
         original.program(),
         original.role(),
         original.facts(),
         original.columns(),
-        std::boxed::Box::leak(std::boxed::Box::new(bytes)),
-    )));
+        resident,
+    );
+    let missing = MISSING.get_or_init(|| checked);
     assert!(!crate::g::role_projection::source_order::check::<Steps, 8>(
         missing
     ));

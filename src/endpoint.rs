@@ -12,8 +12,8 @@
 //! and poison the current session generation; they do not authorize hidden
 //! alternate progress.
 //! Successful sends, receives, and route branch first-step operations consume
-//! progress. Dropped unpolled sends do not publish runtime progress; dropped
-//! in-flight sends and route previews restore their resident endpoint state.
+//! progress. An unpolled send publishes no progress. Dropping a transport-pending send
+//! cancels its staging. An interrupted send with uncertain acceptance faults the local run.
 //!
 //! # Unsafe Owner Contract
 //!
@@ -51,6 +51,8 @@ mod tests;
 // existing passive borrow/slot observations. No production observer API.
 #[cfg(all(test, hibana_generated_protocols))]
 mod generated_protocol_shapes {
+    // Each generated fixture uses a different subset of this common prelude.
+    #[allow(unused_imports)]
     use std::{
         borrow::ToOwned,
         boxed::Box,

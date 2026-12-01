@@ -164,8 +164,9 @@ def elasticExpandedNormalization : Hibana.EndpointDelegation.Normalization :=
 def elasticPlan : Hibana.SourceOccurrenceCut elasticSource := {{
   original := elasticOriginalNormalization, originalAccepted := by rfl
   expanded := elasticExpanded
-  unfolding := .resumeAlongsideContinuation .hole .hole (.rollOnce (.oneCopy elasticBody))
-    (.rollOnce (.oneCopy elasticBody)) (.oneCopy elasticContinuation)
+  unfolding := .resumeAlongsideContinuation .hole (.seqRight elasticBody .hole)
+    (.seq (.rollOnce (.oneCopy elasticBody)) (.oneCopy elasticContinuation))
+    (.rollOnce (.oneCopy elasticBody))
   normalized := elasticExpandedNormalization, accepted := by rfl
   sameIssuance := by rfl
   path := elasticExpandedNormalization.paths[2]'(by decide), selected := by decide
@@ -263,9 +264,11 @@ async fn a_queued_old_branch_does_not_skip_the_fresh_body_receive()
                 // SAFETY: a owns this pinned TestTransport actor; no poll
                 // occurs between the two copied admission observations.
                 let before = unsafe { crate::endpoint::proof_snapshot::actor_snapshot(&a) };
-                let admitted = unsafe { crate::endpoint::proof_snapshot::actor_admissions(&a) };
+                let admitted =
+                    unsafe { crate::endpoint::proof_snapshot::actor_admission_layers(&a) };
+                assert_eq!(admitted.cursor, admitted.kernel);
                 assert_eq!(before.retained_rolls, [0]);
-                assert!(admitted[2] && admitted[3]);
+                assert!(admitted.cursor[2] && admitted.cursor[3]);
                 #[cfg(not(miri))]
                 let wire = network.accepted_frame(0, 0);
                 let branch = a.offer().await.unwrap();
@@ -286,7 +289,7 @@ async fn a_queued_old_branch_does_not_skip_the_fresh_body_receive()
                     write_retained_admission(
                         a_program.role_image_ref(),
                         &before,
-                        &admitted,
+                        &admitted.cursor,
                         &after,
                         &wire,
                     );

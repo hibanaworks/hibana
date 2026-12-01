@@ -26,7 +26,9 @@ use crate::transport::Transport;
 
 use super::ActorStorageLayout;
 use super::ResidentActor;
-use super::core::{ActorProgress, ActorViews, EndpointIo, ResidentOperation, ResidentView};
+use super::core::{
+    ActorProgress, ActorViews, EndpointIo, ResidentArray, ResidentOperation, ResidentView,
+};
 use super::evidence_store::ScopeEvidenceSlot;
 use super::layout::EndpointArenaSection;
 use super::layout::LeasedState;
@@ -163,18 +165,15 @@ where
                     .add(lane_offset),
                 logical_lane_count,
             );
-            super::lane_slots::LaneSlotArray::init_from_parts(
-                ::core::ptr::addr_of_mut!((*view).operations),
-                storage_base
-                    .add(storage_layout.operation_slots_offset())
-                    .cast::<Option<ResidentOperation<'r>>>()
-                    .add(lane_offset),
-                logical_lane_count,
-            );
-            for operation in 0..logical_lane_count {
-                *crate::invariant_some((*view).operations.get_mut(operation)) =
-                    Some(ResidentOperation::new());
+            let operations = storage_base
+                .add(storage_layout.operation_slots_offset())
+                .cast::<ResidentOperation<'r>>()
+                .add(lane_offset);
+            for lane in 0..logical_lane_count {
+                operations.add(lane).write(ResidentOperation::new());
             }
+            ::core::ptr::addr_of_mut!((*view).operations)
+                .write(ResidentArray::from_parts(operations, logical_lane_count));
             ::core::ptr::addr_of_mut!((*view).public_header).write(
                 crate::endpoint::carrier::KernelEndpointHeader::new(
                     actor_header,
@@ -204,6 +203,7 @@ where
         ::core::ptr::addr_of_mut!((*context).public_generation)
             .write(core::cell::Cell::new(public_generation));
         ::core::ptr::addr_of_mut!((*context).view_generation).write(core::cell::Cell::new(1));
+        ::core::ptr::addr_of_mut!((*context).closing_views).write(core::cell::Cell::new(false));
         ::core::ptr::addr_of_mut!((*context).live_views).write(core::cell::Cell::new(1));
         ::core::ptr::addr_of_mut!((*context).retired_views).write(core::cell::Cell::new(None));
         ::core::ptr::addr_of_mut!((*context).retired_operations).write(core::cell::Cell::new(None));

@@ -215,7 +215,7 @@ fn assert_requeue_callback_revalidates_generation(accept_before_requeue: bool) {
                     .accept_parts(sid.raw(), 1, 0, u16::from(REQUEUE_LABEL))
                     .expect("accept the exact frame before restoring it");
                 let lane = frame.lane_idx();
-                let requeue = frame.requeue_on(kernel.port_for_lane(lane));
+                let requeue = frame.requeue_on(kernel.port_for_lane(lane), kernel.context.sid);
                 kernel.reconcile_retirements();
                 if let Some(kind) = kernel.session_fault() {
                     Err(crate::endpoint::RecvError::SessionFault(kind))

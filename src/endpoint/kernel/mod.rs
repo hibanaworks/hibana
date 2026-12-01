@@ -121,15 +121,13 @@ mod lane_slots {
 
     impl<T> Drop for LaneSlotArray<T> {
         fn drop(&mut self) {
-            let mut idx = 0usize;
-            while idx < self.len() {
-                /* SAFETY: `idx < self.len` selects an initialized lane slot in
-                this array, and Drop owns the array so no slot borrow remains. */
-                unsafe {
-                    core::ptr::drop_in_place(self.ptr.add(idx));
-                }
-                idx += 1;
+            if self.len == 0 {
+                return;
             }
+            let slots = core::ptr::slice_from_raw_parts_mut(self.ptr, self.len());
+            // SAFETY: the initialized array owns every slot until Drop. Slice
+            // drop glue visits the remaining elements if one destructor unwinds.
+            unsafe { core::ptr::drop_in_place(slots) };
         }
     }
 
@@ -137,6 +135,44 @@ mod lane_slots {
     mod tests {
         use super::LaneSlotArray;
         use core::mem::MaybeUninit;
+
+        #[test]
+        fn lane_array_drops_the_suffix_after_one_destructor_unwinds() {
+            use core::cell::Cell;
+            struct Counted<'a> {
+                index: usize,
+                counts: &'a [Cell<u8>; 3],
+            }
+            impl Drop for Counted<'_> {
+                fn drop(&mut self) {
+                    self.counts[self.index].set(self.counts[self.index].get() + 1);
+                    if self.index == 1 {
+                        panic!("one interrupted destructor");
+                    }
+                }
+            }
+
+            let counts = core::array::from_fn(|_| Cell::new(0));
+            let mut slots: [MaybeUninit<Option<Counted<'_>>>; 3] =
+                core::array::from_fn(|_| MaybeUninit::uninit());
+            let mut array = MaybeUninit::<LaneSlotArray<Counted<'_>>>::uninit();
+            // SAFETY: slots is uninitialized storage for these three elements.
+            // The array owns their destruction and is dropped before storage.
+            let mut array = unsafe {
+                LaneSlotArray::init_from_parts(array.as_mut_ptr(), slots.as_mut_ptr().cast(), 3);
+                array.assume_init()
+            };
+            for index in 0..3 {
+                array[index] = Some(Counted {
+                    index,
+                    counts: &counts,
+                });
+            }
+            let interrupted =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(array)));
+            assert!(interrupted.is_err());
+            assert_eq!(counts.each_ref().map(Cell::get), [1, 1, 1]);
+        }
 
         #[test]
         fn lane_slot_array_accepts_full_u8_lane_domain() {

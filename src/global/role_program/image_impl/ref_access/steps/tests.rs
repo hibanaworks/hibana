@@ -7,7 +7,7 @@ use crate::{
     },
     runtime::program::project,
 };
-use std::{boxed::Box, panic::catch_unwind};
+use std::{panic::catch_unwind, sync::OnceLock};
 
 fn compare(rows: &'static RoleImageRef) {
     let events = LocalEventProgram::from_rows(rows);
@@ -127,7 +127,11 @@ fn sealed_step_fields_preserve_owned_payloads_and_distinct_co_resident_facets() 
     compare(project::<1>(&global).role_image_ref());
 }
 
-fn rejects_mutation(rows: &RoleImageRef, mutate: impl FnOnce(&mut [u8])) {
+fn rejects_mutation(
+    input: &'static OnceLock<[u8; 2048]>,
+    rows: &RoleImageRef,
+    mutate: impl FnOnce(&mut [u8]),
+) {
     let mut bytes = [0; 2048];
     let len = rows.columns().blob_len();
     assert!(len <= bytes.len());
@@ -135,7 +139,8 @@ fn rejects_mutation(rows: &RoleImageRef, mutate: impl FnOnce(&mut [u8])) {
         *byte = rows.blob().byte_at(offset);
     }
     mutate(&mut bytes[..len]);
-    let bytes = Box::leak(Box::new(bytes));
+    let resident = input.get_or_init(|| bytes);
+    assert_eq!(resident, &bytes);
     assert!(
         catch_unwind(|| {
             RoleImageRef::new(
@@ -143,7 +148,7 @@ fn rejects_mutation(rows: &RoleImageRef, mutate: impl FnOnce(&mut [u8])) {
                 rows.role(),
                 rows.facts(),
                 rows.columns(),
-                bytes,
+                resident,
             )
         })
         .is_err()
@@ -160,15 +165,18 @@ fn raw_constructor_rejects_event_and_dependency_corruption_before_sealed_reads()
         g::send::<0, 3, g::Msg<3, ()>>(),
     );
     let rows = project::<0>(&global).role_image_ref();
-    rejects_mutation(rows, |bytes| {
+    static EVENT_FLAGS: OnceLock<[u8; 2048]> = OnceLock::new();
+    rejects_mutation(&EVENT_FLAGS, rows, |bytes| {
         bytes[rows.columns().events.offset as usize + 8] |= 0x80;
     });
-    rejects_mutation(rows, |bytes| {
+    static DEPENDENCY_INDEX: OnceLock<[u8; 2048]> = OnceLock::new();
+    rejects_mutation(&DEPENDENCY_INDEX, rows, |bytes| {
         let offset = rows.columns().events.offset as usize + 2;
         bytes[offset..offset + 2].copy_from_slice(&(u16::MAX - 1).to_le_bytes());
     });
     assert!(rows.columns().dependencies.len != 0);
-    rejects_mutation(rows, |bytes| {
+    static DEPENDENCY_FLAGS: OnceLock<[u8; 2048]> = OnceLock::new();
+    rejects_mutation(&DEPENDENCY_FLAGS, rows, |bytes| {
         bytes[rows.columns().dependencies.offset as usize + 7] |= 0x80;
     });
 }

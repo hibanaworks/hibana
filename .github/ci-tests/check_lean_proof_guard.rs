@@ -20,15 +20,15 @@ fn markers(kind: &str) -> AuditResult<&'static [(&'static str, &'static str)]> {
         )]),
         "generated" => Ok(&[
             (
-                "hibana Lean generated certificate check passed traces=14 frames=66 projections=22 exact-descriptors=22 progress=4 projectability=8 distributed-progress=8 verified-protocols=8",
+                "hibana Lean generated certificate check passed traces=14 frames=66 projections=22 structural-descriptors=19 physical-descriptors=3 progress=4 projectability=8 distributed-progress=8 verified-protocols=8",
                 "generated certificate",
             ),
             (
-                "hibana Lean production artifact passed transitions=7 operations=6 owners=8 kernel-refinement=external-premise owner-evidence=external-premise codecs=3 family=8 deployments=8 deployment-rejections=3 capabilities=6 agreement=static-exact-family profile=closing",
+                "hibana Lean production artifact passed transitions=7 operations=6 owners=8 kernel-refinement=external-premise owner-evidence=external-premise codecs=3 family=8 deployments=8 deployment-rejections=3 capabilities=6 structural-protocols=7 physical-protocols=1 agreement=branch-indexed-family profile=closing",
                 "production evidence",
             ),
             (
-                "Generated Lean axiom audit passed theorems=484 kernel=444 native=40 contracts=48 obligations=436 native-decisions=16 claims=484",
+                "Generated Lean qualified production audit passed theorems=491 kernel=450 native=41 retained=475 replacement-claims=15 production-refinement=1 native-decisions=16 claims=491",
                 "generated axiom boundary",
             ),
         ]),

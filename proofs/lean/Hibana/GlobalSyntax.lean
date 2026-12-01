@@ -692,4 +692,100 @@ theorem global_event_receive_contract_unique
   cases actionEq
   exact ⟨rfl, rfl, rfl⟩
 
+namespace SenderColoring
+
+
+abbrev Row := CompiledOccurrence
+
+/-- Logical senders with nonlocal receives at a common destination interfere
+within one structural color. The logical graph is formed before readback. -/
+def neighbors (rows : List Row) (lane a b : Nat) : Bool :=
+  a != b && rows.any fun x =>
+    x.lane == lane && x.sender == a && x.receiver != a &&
+      rows.any fun y => y.lane == lane && y.sender == b &&
+        y.receiver != b && x.receiver == y.receiver
+
+def mixed (rows : List Row) : Bool :=
+  rows.any fun x => rows.any fun y =>
+    x.sender != x.receiver && y.sender != y.receiver && x.lane == y.lane &&
+      x.receiver == y.receiver && x.sender != y.sender
+
+structure Entry where
+  original : Nat
+  sender : Nat
+  color : Nat
+  deriving Repr, DecidableEq
+
+private def insertSorted (n : Nat) : List Nat → List Nat
+  | [] => [n]
+  | x :: xs => if n < x then n :: x :: xs else if n == x then x :: xs else x :: insertSorted n xs
+
+def sorted (xs : List Nat) : List Nat := xs.foldr insertSorted []
+
+/-- First free color in the remaining byte domain. A failed search returns no
+proposal. Entries of an earlier original lane live below the cumulative base. -/
+def firstFree? (base : Nat) (forbidden : List Nat) : Option Nat :=
+  (List.range' base (min (256 - base) (forbidden.length + 1))).find? fun color => !forbidden.contains color
+
+theorem firstFree_safe {base color : Nat} {forbidden : List Nat}
+    (found : firstFree? base forbidden = some color) :
+    base ≤ color ∧ color < 256 ∧ color ∉ forbidden := by
+  have atRange := List.mem_of_find?_eq_some found
+  have free := List.find?_some found
+  obtain ⟨index, hIndex, atColor⟩ := List.mem_range'.mp atRange
+  have notMember : color ∉ forbidden := by
+    simpa using free
+  exact ⟨by omega, by omega, notMember⟩
+
+private def paintLane (rows : List Row) (lane base : Nat) (seen : List Entry) :
+    List Nat → Option (List Entry)
+  | [] => some seen
+  | sender :: rest => do
+    let forbidden := (seen.filter fun e =>
+      e.original == lane && neighbors rows lane sender e.sender).map Entry.color
+    let color ← firstFree? base forbidden
+    paintLane rows lane base (⟨lane, sender, color⟩ :: seen) rest
+
+private def paint (rows : List Row) (seen : List Entry) (base : Nat) :
+    List Nat → Option (List Entry)
+  | [] => some seen
+  | lane :: rest => do
+    let senders := sorted ((rows.filter (fun x => x.lane == lane)).map (·.sender))
+    let updated ← paintLane rows lane base seen senders
+    let next := updated.foldl (fun n e => max n (e.color + 1)) base
+    paint rows updated next rest
+
+def proposal (rows : List Row) : Option (List Entry) :=
+  if mixed rows then paint rows [] 0 (sorted (rows.map (·.lane))) else some []
+
+def colorOf (entries : List Entry) (row : Row) : Nat :=
+  ((entries.find? fun e => e.original == row.lane && e.sender == row.sender).map Entry.color).getD row.lane
+
+def applyProposal (entries : List Entry) (rows : List Row) : List Row :=
+  rows.map fun row => {row with lane := colorOf entries row}
+
+def signature (row : Row) : Nat × Nat × Nat × Nat :=
+  (row.sender, row.receiver, row.label, row.schema)
+
+theorem every_proposal_preserves_source_word (entries : List Entry) (rows : List Row) :
+    (applyProposal entries rows).map signature = rows.map signature := by
+  simp only [applyProposal, List.map_map]
+  rfl
+
+theorem every_proposal_preserves_global_ordinals (entries : List Entry) (rows : List Row) :
+    (applyProposal entries rows).length = rows.length := by simp [applyProposal]
+
+theorem equal_sender_lane_classes_stay_together (entries : List Entry) (x y : Row)
+    (old : x.lane = y.lane) (sender : x.sender = y.sender) :
+    colorOf entries x = colorOf entries y := by simp [colorOf, old, sender]
+
+/-- The concrete producer query uses all rows; there is no descriptor argument. -/
+def orderedFastRows? (rows : List Row) : Option (List Row) :=
+  (proposal rows).map fun assignments => applyProposal assignments rows
+
+def fastRows? (choreo : Choreo) : Option (List Row) :=
+  orderedFastRows? choreo.compiledOccurrences.occurrences
+
+end SenderColoring
+
 end Hibana

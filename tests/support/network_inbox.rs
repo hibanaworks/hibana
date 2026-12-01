@@ -8,8 +8,13 @@ use hibana::runtime::{
     },
     wire::Payload,
 };
-pub use hibana_runtime::host::Process;
-use hibana_runtime::host::{Io, deadline as timeout, sleep};
+#[cfg(target_os = "macos")]
+use hibana_runtime::host as platform;
+#[cfg(target_os = "linux")]
+#[path = "network_linux.rs"]
+pub(crate) mod platform;
+pub use platform::Process;
+use platform::{Io, deadline as timeout, sleep};
 use std::{
     collections::{BTreeMap, VecDeque},
     future::Future,

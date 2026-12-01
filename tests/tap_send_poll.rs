@@ -569,3 +569,6 @@ fn a_received_resource_can_be_used_before_the_loan_sender_publishes() {
     );
     assert_eq!(tap.checkpoint(), Some(captured.len() as u32));
 }
+
+#[path = "support/send_transport_unwind.rs"]
+mod send_transport_unwind;

@@ -43,7 +43,9 @@ pub mod wire {
 /// Implement asynchronous I/O, frame buffers and resource bindings.
 pub mod transport {
     pub use crate::transport::{
-        EndpointBinding, FrameHeader, FrameLabel, Outgoing, PortOpen, ReceivedFrame, Transport,
-        TransportError,
+        EndpointBinding, FrameHeader, FrameLabel, Outgoing, PortOpen, ReceivedFrame,
+        SessionRoleBinding, Transport, TransportError,
     };
+    #[cfg(target_has_atomic = "8")]
+    pub use crate::transport::{FrameDisposition, FrameResolution};
 }

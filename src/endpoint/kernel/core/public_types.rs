@@ -36,7 +36,7 @@ pub(crate) struct ResidentView<'r, T: Transport + 'r> {
     pub(in crate::endpoint::kernel) primary_lane: usize,
     pub(crate) retired_next: core::cell::Cell<Option<core::ptr::NonNull<ResidentView<'r, T>>>>,
     pub(crate) io: core::cell::UnsafeCell<EndpointIo<'r, T>>,
-    pub(in crate::endpoint::kernel) operations: LaneSlotArray<ResidentOperation<'r>>,
+    pub(in crate::endpoint::kernel) operations: ResidentArray<ResidentOperation<'r>>,
 }
 
 /// Resident I/O for one independently borrowed operation region. Protocol
@@ -55,6 +55,9 @@ pub(super) struct RetiredOperation {
     pub(super) role: u8,
     pub(super) region: crate::endpoint::carrier::OperationRegion,
     pub(super) kind: OperationRetirement,
+    /// The release uses its own region (including its mask and roll epoch).
+    /// When both destructors target this slot, the fragment ends afterwards.
+    pub(super) finish_after_release: Option<crate::endpoint::carrier::OperationRegion>,
 }
 
 /// Deferred RAII work, independent of the canonical operation phase.
@@ -84,13 +87,11 @@ impl<'r> ResidentOperation<'r> {
 
 impl<'r, T: Transport + 'r> ResidentView<'r, T> {
     pub(crate) fn operation(&self, lane: usize) -> Option<&ResidentOperation<'r>> {
-        self.operations.get(lane).and_then(Option::as_ref)
+        self.operations.as_slice().get(lane)
     }
 
     pub(crate) fn operations(&self) -> impl Iterator<Item = &ResidentOperation<'r>> {
-        self.operations
-            .iter()
-            .map(|slot| crate::invariant_some(slot.as_ref()))
+        self.operations.as_slice().iter()
     }
 
     pub(crate) fn primary_operation(&self) -> &ResidentOperation<'r> {
@@ -98,26 +99,32 @@ impl<'r, T: Transport + 'r> ResidentView<'r, T> {
     }
 }
 
-/// Sparse view records carved from the actor's caller-provided allocation.
-pub(crate) struct ActorViews<'r, T: Transport + 'r> {
-    ptr: core::ptr::NonNull<ResidentView<'r, T>>,
+/// The initialized records of one section of the pinned actor allocation.
+/// Its owner destroys the records; the enclosing slab owns the memory.
+pub(crate) struct ResidentArray<T> {
+    ptr: core::ptr::NonNull<T>,
     len: u16,
 }
 
-impl<'r, T: Transport + 'r> ActorViews<'r, T> {
-    pub(crate) unsafe fn from_parts(ptr: *mut ResidentView<'r, T>, len: usize) -> Self {
+impl<T> ResidentArray<T> {
+    // The caller initializes the complete range before publication or Drop.
+    pub(crate) unsafe fn from_parts(ptr: *mut T, len: usize) -> Self {
         Self {
             ptr: crate::invariant_some(core::ptr::NonNull::new(ptr)),
             len: crate::invariant_some(u16::try_from(len).ok()),
         }
     }
 
-    pub(crate) fn as_slice(&self) -> &[ResidentView<'r, T>] {
+    pub(crate) fn as_slice(&self) -> &[T] {
         // SAFETY: initialization fills every record before publication. The
         // allocation stays pinned until all issued views have been destroyed.
         unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len as usize) }
     }
+}
 
+pub(crate) type ActorViews<'r, T> = ResidentArray<ResidentView<'r, T>>;
+
+impl<'r, T: Transport + 'r> ActorViews<'r, T> {
     pub(crate) fn get(&self, role: u8) -> Option<&ResidentView<'r, T>> {
         let views = self.as_slice();
         views
@@ -135,6 +142,7 @@ pub(crate) struct ActorContext<'r, T: Transport + 'r> {
     pub(crate) public_slot: EndpointLeaseId,
     pub(crate) public_generation: core::cell::Cell<u32>,
     pub(crate) view_generation: core::cell::Cell<u32>,
+    pub(crate) closing_views: core::cell::Cell<bool>,
     pub(crate) live_views: core::cell::Cell<u16>,
     pub(crate) retired_views: core::cell::Cell<Option<core::ptr::NonNull<ResidentView<'r, T>>>>,
     pub(in crate::endpoint::kernel) retired_operations:
@@ -213,7 +221,7 @@ pub(crate) struct OperationKernel<'op, 'r, T: Transport + 'r> {
     pub(crate) progress: &'op mut ActorProgress,
     pub(crate) io: &'op mut EndpointIo<'r, T>,
     pub(crate) operation: &'op mut OperationIo<'r>,
-    pub(in crate::endpoint::kernel) operations: &'op LaneSlotArray<ResidentOperation<'r>>,
+    pub(in crate::endpoint::kernel) operations: &'op [ResidentOperation<'r>],
     pub(in crate::endpoint::kernel) views: &'op ActorViews<'r, T>,
     pub(crate) region: crate::endpoint::carrier::OperationRegion,
     pub(crate) held: Option<crate::endpoint::peers::HeldViews>,
@@ -271,21 +279,6 @@ impl<'r, T: Transport + 'r> ResidentActor<'r, T> {
         ));
     }
 
-    pub(crate) fn finish_all_view_io(&self) {
-        for view in self.views.as_slice() {
-            let mut waiters = crate::endpoint::carrier::WaiterTransfer::empty();
-            crate::invariant_some(self.try_with_kernel(
-                view,
-                crate::endpoint::carrier::OperationRegion::WHOLE,
-                |kernel| {
-                    kernel.clear_endpoint_waiter(&mut waiters);
-                    kernel.finish_view_io();
-                },
-            ));
-            drop(waiters);
-        }
-    }
-
     /// The unique lease is borrowed for exactly one synchronous kernel entry.
     pub(crate) fn with_kernel<R>(
         &self,
@@ -297,6 +290,12 @@ impl<'r, T: Transport + 'r> ResidentActor<'r, T> {
         if !self.context.is_protected_by(lease)
             || view.public_header.actor() != core::ptr::NonNull::from(&self.public_header)
         {
+            crate::invariant();
+        }
+        // An unwinding callback can skip the previous entry's post-drain.
+        // Finish deferred releases under the acquired lease before this entry
+        // can reuse a slot. The drain itself uses try_with_kernel directly.
+        if !self.drain_retirements() {
             crate::invariant();
         }
         crate::invariant_some(self.try_with_kernel(view, region, f))
@@ -331,7 +330,7 @@ impl<'r, T: Transport + 'r> ResidentActor<'r, T> {
             // SAFETY: the same actor progress borrow excludes another kernel
             // entry while this operation state's mutable borrow is active.
             operation: unsafe { &mut *operation.state.get() },
-            operations: &view.operations,
+            operations: view.operations.as_slice(),
             views: &self.views,
             region,
             held: None,
@@ -340,36 +339,65 @@ impl<'r, T: Transport + 'r> ResidentActor<'r, T> {
     }
 }
 
+/// Keeps the initialized views alive while user callbacks suspend or unwind a
+/// terminal operation. A transport handle is taken from its slot before Drop.
+struct RetiringViews<'a, 'r, T: Transport + 'r> {
+    actor: &'a ResidentActor<'r, T>,
+    waiters_done: bool,
+    next: usize,
+}
+
+impl<T: Transport> RetiringViews<'_, '_, T> {
+    fn finish(&mut self) {
+        let views = self.actor.views.as_slice();
+        if !self.waiters_done {
+            for view in views {
+                for operation in view.operations() {
+                    drop(operation.waiter.take());
+                }
+            }
+            self.waiters_done = true;
+        }
+        while let Some(view) = views.get(self.next) {
+            crate::invariant_some(self.actor.try_with_kernel(
+                view,
+                crate::endpoint::carrier::OperationRegion::WHOLE,
+                |kernel| kernel.retire_actor(),
+            ));
+            self.next += 1;
+        }
+    }
+}
+
+impl<T: Transport> Drop for RetiringViews<'_, '_, T> {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 impl<'r, T: Transport + 'r> Drop for ResidentActor<'r, T> {
     fn drop(&mut self) {
         for view in self.views.as_slice() {
             view.public_header.retire_generation();
         }
-        // All headers are fenced before any arbitrary Waker destructor runs.
-        // Forgotten parallel futures must not retain wake owners in the slab.
-        for view in self.views.as_slice() {
-            for operation in view.operations() {
-                drop(operation.waiter.take());
-            }
-        }
-        let len = self.views.len as usize;
-        let mut index = 0;
-        while index < len {
-            // SAFETY: this record has not yet been destroyed; earlier records
-            // are not reborrowed while later I/O owners are retired.
-            let view = unsafe { &*self.views.ptr.as_ptr().add(index) };
-            crate::invariant_some(self.try_with_kernel(
-                view,
-                crate::endpoint::carrier::OperationRegion::WHOLE,
-                |kernel| kernel.retire_actor(),
-            ));
-            // SAFETY: terminal retirement has removed callbacks and pending
-            // frames. This is the unique final destruction of this I/O owner.
-            unsafe {
-                core::ptr::drop_in_place(self.views.ptr.as_ptr().add(index));
-            }
-            index += 1;
-        }
+        // Fence every header before arbitrary waker or transport destructors.
+        // If a callback unwinds, the guard resumes at the interrupted view
+        // after its progress borrow has been released. All records stay live.
+        let mut retiring = RetiringViews {
+            actor: self,
+            waiters_done: false,
+            next: 0,
+        };
+        retiring.finish();
+    }
+}
+
+impl<T> Drop for ResidentArray<T> {
+    fn drop(&mut self) {
+        let records = core::ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), usize::from(self.len));
+        // SAFETY: the entire range is initialized and exclusively owned for drop.
+        // Slice glue drops remaining elements if one destructor unwinds.
+        unsafe { core::ptr::drop_in_place(records) };
     }
 }
 

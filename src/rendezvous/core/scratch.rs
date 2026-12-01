@@ -29,15 +29,59 @@ impl<'rv, 'cfg: 'rv, T: Transport> Rendezvous<'rv, 'cfg, T> {
         }
     }
 
+    // Endpoint allocations and parked frames share the high end of the slab.
+    pub(super) fn last_occupied_range(&self, end: usize) -> Option<core::ops::Range<usize>> {
+        let actors = (0..self.endpoint_lease_slot_count()).filter_map(|index| {
+            let slot = crate::invariant_some(self.endpoint_lease_slot_by_index(index));
+            if !slot.is_occupied() || slot.len == 0 {
+                return None;
+            }
+            let start = slot.offset as usize;
+            Some(start..start + slot.len as usize)
+        });
+        actors
+            .chain(self.send_storage.ranges())
+            .filter(|span| span.start < end)
+            .max_by_key(|span| span.start)
+    }
+
+    fn scratch_range(&self) -> core::ops::Range<usize> {
+        let floor = self.image_frontier.get() as usize;
+        if self.send_storage.is_empty() {
+            return floor..self.endpoint_storage_floor();
+        }
+        let mut end = self.send_storage.len;
+        let mut best = floor..floor;
+        loop {
+            let previous = self.last_occupied_range(end);
+            let start = previous.as_ref().map_or(floor, |span| span.end);
+            if end - start >= best.len() {
+                best = start..end;
+            }
+            let Some(previous) = previous else {
+                return best;
+            };
+            end = previous.start;
+        }
+    }
+
     pub(crate) fn scratch<'lease>(&self, lease: &'lease mut ScratchLease<'_>) -> &'lease mut [u8] {
         self.require_scratch_lease(lease);
-        let start = self.image_frontier.get() as usize;
-        let end = self.endpoint_storage_floor();
-        if start > end {
-            crate::invariant();
+        let span = self.scratch_range();
+        // SAFETY: the exclusive scratch lease covers a free gap outside all
+        // live sidecars, endpoint storage, and parked send frames.
+        unsafe {
+            core::slice::from_raw_parts_mut(self.send_storage.base.add(span.start), span.len())
         }
-        // SAFETY: this is the unique scratch-lease borrow. The checked range
-        // lies between the current image frontier and live actor allocations.
-        unsafe { core::slice::from_raw_parts_mut(self.slab_ptr.add(start), end - start) }
+    }
+
+    pub(crate) fn send_scratch<'r, 'lease>(
+        &'r self,
+        lease: &'lease mut ScratchLease<'_>,
+    ) -> super::send_storage::SendScratch<'r, 'lease> {
+        super::send_storage::SendScratch {
+            store: &self.send_storage,
+            bytes: self.scratch(lease),
+        }
     }
 }

@@ -540,3 +540,146 @@ fn retained_ranges_skip_only_covered_predecessors_for_both_admission_scans() {
         }
     });
 }
+
+#[test]
+fn saturated_epoch_is_usable_only_for_a_preserved_parallel_child() {
+    let branches = g::par(
+        g::seq(
+            g::send::<0, 1, g::Msg<0, ()>>(),
+            g::send::<1, 0, g::Msg<1, ()>>(),
+        ),
+        g::seq(
+            g::send::<0, 1, g::Msg<2, ()>>(),
+            g::send::<1, 0, g::Msg<3, ()>>(),
+        )
+        .roll(),
+    );
+    let plain = branches.roll();
+    let routed = g::route(branches, g::send::<0, 1, g::Msg<4, ()>>()).roll();
+    let retained = g::route(plain, g::send::<0, 1, g::Msg<4, ()>>()).roll();
+    for (image, parent_slot, parent_end) in [
+        (project::<1>(&plain).role_image_ref(), 0, 4),
+        (project::<1>(&routed).role_image_ref(), 0, 5),
+        (project::<1>(&retained).role_image_ref(), 1, 4),
+    ] {
+        with_rows(image, |cursor| {
+            let child_slot = parent_slot + 1;
+            let (parent, parent_row) = cursor
+                .machine()
+                .roll_scope_row_by_slot(parent_slot)
+                .unwrap();
+            let (child, child_row) = cursor.machine().roll_scope_row_by_slot(child_slot).unwrap();
+            assert_eq!((parent_row.start(), parent_row.end()), (0, parent_end));
+            assert_eq!((child_row.start(), child_row.end()), (2, 4));
+            for index in 0..4 {
+                cursor.mark_local_event_done(index);
+            }
+            // Only the epoch is seeded. A real child reset establishes the credit.
+            let word = cursor.roll_epoch_word_start() + 2 * child_slot;
+            super::write_word_pair(
+                cursor.completed_event_words_mut()[word..]
+                    .first_chunk_mut()
+                    .unwrap(),
+                u64::MAX - 1,
+            );
+            let reset = cursor.prepare_roll_reset(child, Some(2), &mut |_| Some(0));
+            cursor.clear_reentry_scope_events(reset);
+            cursor.mark_local_event_done(2);
+            assert_eq!(cursor.roll_reentry_epoch(child), u64::MAX);
+            assert_eq!(cursor.completed_roll_credits(child), 1);
+
+            assert!(cursor.roll_reentry_epochs_available(parent, Some(0)));
+            if parent_slot != 0 {
+                let route = image.route_scope_by_slot(0).unwrap();
+                // No body plus one candidate route reset checks the route-only path.
+                assert!(!cursor.reentry_epoch_budget(None, [(route, 0)].into_iter()));
+                // The body retains the child, but a fresh enclosing route would reset it.
+                assert!(
+                    !cursor
+                        .reentry_epoch_budget(Some((parent, Some(0))), [(route, 0)].into_iter(),)
+                );
+                // A body entry inside the child plus a fresh enclosing route
+                // would write this counter twice, even one below saturation.
+                let word = cursor.roll_epoch_word_start() + 2 * child_slot;
+                super::write_word_pair(
+                    cursor.completed_event_words_mut()[word..]
+                        .first_chunk_mut()
+                        .unwrap(),
+                    u64::MAX - 1,
+                );
+                assert!(cursor.reentry_epoch_budget(None, [(route, 0)].into_iter()));
+                assert!(
+                    !cursor
+                        .reentry_epoch_budget(Some((parent, Some(2))), [(route, 0)].into_iter(),)
+                );
+                super::write_word_pair(
+                    cursor.completed_event_words_mut()[word..]
+                        .first_chunk_mut()
+                        .unwrap(),
+                    u64::MAX,
+                );
+            }
+            assert!(!cursor.roll_reentry_epochs_available(parent, None));
+            assert!(!cursor.roll_reentry_epochs_available(parent, Some(2)));
+            assert!(!cursor.roll_reentry_epochs_available(child, Some(2)));
+            let parent_reset = cursor.prepare_roll_reset(parent, Some(0), &mut |_| Some(0));
+            cursor.clear_reentry_scope_events(parent_reset);
+            assert_eq!(cursor.roll_reentry_epoch(parent), 1);
+            assert_eq!(cursor.roll_reentry_epoch(child), u64::MAX);
+            assert_eq!(cursor.completed_roll_credits(child), 0);
+            assert!(cursor.local_event_done(2));
+            assert!(!cursor.roll_reentry_epochs_available(parent, Some(0)));
+        });
+    }
+}
+
+#[test]
+fn nested_epoch_resets_follow_the_completed_arm_and_pending_entry() {
+    let parallel = g::par(
+        g::seq(
+            g::send::<0, 1, g::Msg<0, ()>>(),
+            g::send::<1, 0, g::Msg<1, ()>>(),
+        ),
+        g::seq(
+            g::send::<0, 1, g::Msg<2, ()>>(),
+            g::send::<1, 0, g::Msg<3, ()>>(),
+        )
+        .roll(),
+    );
+    let global = g::route(
+        g::route(parallel, g::send::<0, 1, g::Msg<4, ()>>()),
+        g::send::<0, 1, g::Msg<5, ()>>(),
+    )
+    .roll();
+    let image = project::<1>(&global).role_image_ref();
+    with_rows(image, |cursor| {
+        let outer = image.route_scope_by_slot(0).unwrap();
+        let inner = image.route_scope_by_slot(1).unwrap();
+        let (body, _) = cursor.machine().roll_scope_row_by_slot(0).unwrap();
+        assert_eq!(
+            cursor.route_scope_conflict_arm_for_scope(inner, outer),
+            Some(0)
+        );
+        let word = cursor.roll_epoch_word_start() + 2;
+        super::write_word_pair(
+            cursor.completed_event_words_mut()[word..]
+                .first_chunk_mut()
+                .unwrap(),
+            u64::MAX - 1,
+        );
+        // Resetting the outer left arm clears the inner choice. An outer right
+        // reset leaves the left subtree's old choices available for another reset.
+        assert!(cursor.reentry_epoch_budget(None, [(outer, 0), (inner, 0)].into_iter()));
+        assert!(!cursor.reentry_epoch_budget(None, [(outer, 1), (inner, 0)].into_iter()));
+        // Entry 4 lies in the outer left and inner right arms. The pending
+        // entry blocks a completed old outer arm only when its guards agree.
+        assert!(cursor.reset_entry_blocks_route(body, 4, outer, 0, &mut |_| None));
+        assert!(!cursor.reset_entry_blocks_route(body, 4, outer, 1, &mut |_| None));
+        assert!(!cursor.reset_entry_blocks_route(body, 4, outer, 0, &mut |_| Some(0)));
+        assert!(
+            cursor.reset_entry_blocks_route(body, 4, outer, 0, &mut |scope| {
+                Some(u8::from(scope == inner))
+            })
+        );
+    });
+}

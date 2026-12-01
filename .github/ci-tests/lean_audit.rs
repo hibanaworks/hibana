@@ -37,9 +37,9 @@ run_cmd
     unless nativeModule name do return false
     match name with
     | .str (.str (.str owner "_native") "native_decide") suffix =>
+      let parts := (suffix.drop 3).toString.splitOn "_"
       unless suffix.startsWith "ax_" &&
-          !(suffix.drop 3).isEmpty &&
-          (suffix.drop 3).toString.toList.all (fun c => c.isDigit || c == '_') do
+          parts.all (fun part => !part.isEmpty && part.toList.all Char.isDigit) do
         return false
       unless (env.find? owner).any (·.isTheorem) do return false
       return (← Lean.collectAxioms owner).contains name
@@ -194,9 +194,16 @@ pub const GENERATOR_TOKENS: &[&str] = &[
 ];
 pub fn theorem_names(source: &str) -> AuditResult<Names> {
     let code = erase_non_code(source)?;
-    let mut result = Names::new();
+    Ok(theorem_declarations(&code)?
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect())
+}
+/// Offsets refer to the original source because erase_non_code preserves bytes.
+pub fn theorem_declarations(code: &str) -> AuditResult<Vec<(usize, String)>> {
+    let mut result = Vec::new();
     for token in ["theorem", "lemma"] {
-        for i in token_positions(&code, token) {
+        for i in token_positions(code, token) {
             let suffix = &code[i + token.len()..];
             if !suffix.chars().next().is_some_and(char::is_whitespace) {
                 continue;
@@ -216,9 +223,10 @@ pub fn theorem_names(source: &str) -> AuditResult<Names> {
                 !name.starts_with('«'),
                 format!("escaped theorem names are not inventory-safe: {name}"),
             )?;
-            result.insert(name.to_owned());
+            result.push((i, name.to_owned()));
         }
     }
+    result.sort_by_key(|(offset, _)| *offset);
     Ok(result)
 }
 pub fn lean_files(root: &Path) -> AuditResult<Vec<PathBuf>> {
@@ -338,8 +346,9 @@ fn parse_axiom_blocks(output: &str, keep_empty: bool) -> AuditResult<BTreeMap<St
 pub fn native_owner(axiom: &str) -> Option<&str> {
     let (owner, suffix) = axiom.rsplit_once("._native.native_decide.ax_")?;
     (!owner.is_empty()
-        && !suffix.is_empty()
-        && suffix.bytes().all(|c| c.is_ascii_digit() || c == b'_'))
+        && suffix
+            .split('_')
+            .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit())))
     .then_some(owner)
 }
 pub fn allowed_axiom(axiom: &str) -> Option<&str> {

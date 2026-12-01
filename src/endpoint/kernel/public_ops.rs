@@ -34,7 +34,11 @@ where
                 self.clear_endpoint_waiter(waiters);
                 self.finish_operation_io();
             }
-            PublicActiveOp::Idle | PublicActiveOp::SendPayload => crate::invariant(),
+            // A ready poll completes its resident operation before waking peers
+            // and dropping displaced wakers. If either callback unwinds, the
+            // polling future still owns its drop obligation for this idle slot.
+            PublicActiveOp::Idle => {}
+            PublicActiveOp::SendPayload => crate::invariant(),
         }
     }
 
@@ -97,8 +101,10 @@ where
             let branch = crate::invariant_some(self.operation.public_route_branch.take());
             let frame = crate::invariant_some(branch.offered_frame);
             let lane = frame.lane() as usize;
-            let result = frame.into_frame().requeue_on(self.port_for_lane(lane));
-            self.reconcile_retirements();
+            let result = frame
+                .into_frame()
+                .requeue_on(self.port_for_lane(lane), self.context.sid);
+            // The outer retirement loop drains callback work after releasing the sibling kernel.
             if result.is_err() {
                 self.fail_session(SessionFaultKind::TransportClosed);
             }
@@ -129,7 +135,7 @@ where
         .flatten()
         {
             let port = self.port_for_lane(payload.lane_idx());
-            if payload.requeue_on(port).is_err() {
+            if payload.requeue_on(port, self.context.sid).is_err() {
                 requeue_failed = true;
             }
         }
@@ -229,6 +235,7 @@ where
         &mut self,
         logical_label: u8,
         payload_kind: crate::eff::EventPayload,
+        acquisition: crate::endpoint::carrier::SendAcquisition<'_>,
     ) -> crate::endpoint::SendResult<()> {
         if let Some(kind) = self.session_fault() {
             return Err(crate::endpoint::SendError::SessionFault(kind));
@@ -290,8 +297,9 @@ where
         self.operation.public_send_state = SendState::Preparing {
             logical_label,
             payload_kind,
-            input: None,
+            input: Some(acquisition.input),
         };
+        (acquisition.acquired)();
         Ok(())
     }
 
@@ -331,7 +339,7 @@ where
             let lane_idx = pending.lane_idx();
             pending.commit_plan = None;
             let port = self.port_for_lane(lane_idx);
-            lane_port::cancel_send_outgoing(&mut pending.transport, port);
+            lane_port::cancel_send_outgoing(&mut pending.transport, port, self.context.sid);
         }
     }
 
@@ -519,7 +527,7 @@ where
         error: &RecvError,
     ) -> SessionFaultKind {
         let cause = match error {
-            RecvError::Unavailable => crate::invariant(),
+            RecvError::Unavailable | RecvError::Interrupted => crate::invariant(),
             RecvError::Transport(_) => SessionFaultKind::TransportClosed,
             RecvError::SessionFault(kind) => *kind,
             RecvError::Codec(_) => SessionFaultKind::DecodeFailed,
@@ -539,7 +547,7 @@ where
     ) -> SessionFaultKind {
         let cause = match error {
             SendError::Transport(_) => SessionFaultKind::TransportClosed,
-            SendError::Unavailable => crate::invariant(),
+            SendError::Unavailable | SendError::Interrupted => crate::invariant(),
             SendError::SessionFault(kind) => *kind,
             SendError::Codec(_)
             | SendError::OutOfOrder

@@ -13,6 +13,9 @@ source masks share the exact bit-membership proof in
 [Scan.lean](checks/runtime/pending-events/Scan.lean). There is no solver-specific
 model or generated solver input in the source tree.
 
+The [receive-trace proofs](refinement/receive/README.md) cover parked payloads,
+interrupted cleanup and the actor destruction gate in freshly compiled MIR.
+
 Standalone checks compile the actual declarations and audit every local theorem's
 transitive axiom dependencies, including private declarations and theorems that
 have no printed report. Only Lean's standard logical axioms are accepted

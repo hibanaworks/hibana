@@ -8,7 +8,9 @@ pub(crate) struct OperationRegion {
     lane: u16,
     mask: u16,
     reentry: crate::global::const_dsl::ScopeId,
-    reentry_epoch: u64,
+    // A resident retirement may hold two regions. Byte storage preserves all
+    // epoch bits without imposing eight-byte alignment on each 18-byte region.
+    reentry_epoch: [u8; 8],
 }
 
 impl OperationRegion {
@@ -18,7 +20,7 @@ impl OperationRegion {
         lane: 256,
         mask: u16::MAX,
         reentry: crate::global::const_dsl::ScopeId::none(),
-        reentry_epoch: 0,
+        reentry_epoch: [0; 8],
     };
 
     pub(crate) fn parallel(start: usize, end: usize, lane: usize) -> Option<Self> {
@@ -31,7 +33,7 @@ impl OperationRegion {
             lane: lane as u16,
             mask: u16::MAX,
             reentry: crate::global::const_dsl::ScopeId::none(),
-            reentry_epoch: 0,
+            reentry_epoch: [0; 8],
         })
     }
 
@@ -41,12 +43,12 @@ impl OperationRegion {
     ) {
         if let Some((scope, epoch)) = origin {
             self.reentry = scope;
-            self.reentry_epoch = epoch;
+            self.reentry_epoch = epoch.to_ne_bytes();
         }
     }
 
     pub(crate) fn reentry(self) -> Option<(crate::global::const_dsl::ScopeId, u64)> {
-        (!self.reentry.is_none()).then_some((self.reentry, self.reentry_epoch))
+        (!self.reentry.is_none()).then_some((self.reentry, u64::from_ne_bytes(self.reentry_epoch)))
     }
 
     pub(crate) fn bind_mask(&mut self, mask: u16) {

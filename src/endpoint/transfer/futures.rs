@@ -1,6 +1,8 @@
 use crate::endpoint::{
-    Endpoint, EndpointError, EndpointOp, RouteBranch, carrier::RawRecvOutput,
-    futures::RawRecvFuture, kernel::lane_port::SendInput,
+    Endpoint, EndpointError, EndpointOp, RouteBranch,
+    carrier::{RawRecvOutput, SendAcquisition, WaiterTransfer},
+    futures::RawRecvFuture,
+    kernel::lane_port::SendInput,
 };
 use crate::{
     eff::EventPayload,
@@ -26,23 +28,30 @@ pub(super) struct OwnedSendFuture<'e, 'r, const ROLE: u8, const RESOURCE: u8> {
 }
 
 impl<'e, 'r, const ROLE: u8, const RESOURCE: u8> OwnedSendFuture<'e, 'r, ROLE, RESOURCE> {
-    fn arm(&mut self) -> crate::endpoint::SendResult<Option<SendInput>> {
-        match self.phase {
-            OwnedSendPhase::Direct(label) | OwnedSendPhase::Branch(label) => {
-                if let Err(error) = self
-                    .endpoint
-                    .begin_public_send_state(label, EventPayload::Endpoint(RESOURCE))
-                {
-                    self.phase = OwnedSendPhase::Done;
-                    return Err(error);
-                }
-                Ok(Some(SendInput::Endpoint(
-                    super::EndpointTransfer::borrowed(&self.payload.owner),
-                )))
-            }
-            OwnedSendPhase::Pending => Ok(None),
+    fn arm(&mut self) -> crate::endpoint::SendResult<()> {
+        let (label, inherited_preview) = match self.phase {
+            OwnedSendPhase::Direct(label) => (label, false),
+            OwnedSendPhase::Branch(label) => (label, true),
+            OwnedSendPhase::Pending => return Ok(()),
             OwnedSendPhase::Done => crate::invariant(),
+        };
+        let transfer = super::EndpointTransfer::borrowed(&self.payload.owner);
+        let result = self.endpoint.begin_public_send_state(
+            label,
+            EventPayload::Endpoint(RESOURCE),
+            SendAcquisition {
+                input: SendInput::Endpoint(transfer),
+                acquired: &mut || self.phase = OwnedSendPhase::Pending,
+                eager_branch: false,
+            },
+        );
+        if result.is_err() {
+            self.phase = OwnedSendPhase::Done;
+            if inherited_preview {
+                self.endpoint.release_public_operation();
+            }
         }
+        result
     }
 
     pub(super) fn direct(
@@ -91,23 +100,21 @@ impl<'e, 'r, const ROLE: u8, const RESOURCE: u8> Future
     type Output = Result<(), EndpointError>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let input = match this.arm() {
-            Ok(input) => input,
-            Err(error) => {
-                let result = Poll::Ready(Err(EndpointError::new(EndpointOp::Send, error)));
-                #[cfg(all(test, hibana_repo_tests))]
-                crate::endpoint::proof_snapshot::owned_future::record_poll(
-                    &this.payload.owner,
-                    result,
-                );
-                return result;
-            }
-        };
-        let result = match this.endpoint.poll_send(cx, input) {
-            Poll::Pending => {
-                this.phase = OwnedSendPhase::Pending;
-                Poll::Pending
-            }
+        if this.endpoint.is_interrupted() {
+            return Poll::Ready(Err(EndpointError::new(
+                EndpointOp::Send,
+                crate::endpoint::SendError::Interrupted,
+            )));
+        }
+        let waiters = WaiterTransfer::with_replacement(cx.waker());
+        if let Err(error) = this.arm() {
+            let result = Poll::Ready(Err(EndpointError::new(EndpointOp::Send, error)));
+            #[cfg(all(test, hibana_repo_tests))]
+            crate::endpoint::proof_snapshot::owned_future::record_poll(&this.payload.owner, result);
+            return result;
+        }
+        let result = match this.endpoint.poll_send(cx, waiters) {
+            Poll::Pending => Poll::Pending,
             Poll::Ready(result) => {
                 this.phase = OwnedSendPhase::Done;
                 Poll::Ready(
@@ -133,14 +140,19 @@ impl<const ROLE: u8, const RESOURCE: u8> crate::SendRequest
 {
     fn poll_admission(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let input = this
-            .arm()
+        if this.endpoint.is_interrupted() {
+            return Poll::Ready(Err(EndpointError::new(
+                EndpointOp::Send,
+                crate::endpoint::SendError::Interrupted,
+            )));
+        }
+        let waiters = WaiterTransfer::with_replacement(cx.waker());
+        this.arm()
             .map_err(|error| EndpointError::new(EndpointOp::Send, error))?;
-        let poll = this.endpoint.poll_send_admission(cx, input);
-        this.phase = match poll {
-            Poll::Ready(Err(_)) => OwnedSendPhase::Done,
-            Poll::Pending | Poll::Ready(Ok(())) => OwnedSendPhase::Pending,
-        };
+        let poll = this.endpoint.poll_send_admission(waiters);
+        if matches!(poll, Poll::Ready(Err(_))) {
+            this.phase = OwnedSendPhase::Done;
+        }
         poll.map_err(|error| EndpointError::new(EndpointOp::Send, error))
     }
 }

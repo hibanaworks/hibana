@@ -732,13 +732,65 @@ unsafe fn snapshot_from_handle<T: crate::transport::Transport>(
     )
 }
 
-/// Observe the production cursor's admission for every descriptor row without
-/// choosing a route, polling I/O, or advancing progress. These queries describe
-/// descriptor readiness, not ownership of a Rust value or transport readiness.
+/// Observe kernel admission after the cursor and actor view checks.
 ///
 /// # Safety
 /// The Endpoint must belong to a pinned actor created with `TestTransport`.
 pub(crate) unsafe fn actor_admissions<const ROLE: u8>(endpoint: &Endpoint<'_, ROLE>) -> Vec<bool> {
+    // SAFETY: the caller retains the actor and fixes its transport.
+    unsafe { observe_admission_rows(endpoint, kernel_admits) }
+}
+
+pub(crate) struct AdmissionLayers {
+    pub(crate) cursor: Vec<bool>,
+    pub(crate) kernel: Vec<bool>,
+}
+
+/// Observe both admission layers under one lease, with the same selected arms.
+///
+/// # Safety
+/// The Endpoint must belong to a pinned actor created with `TestTransport`.
+pub(crate) unsafe fn actor_admission_layers<const ROLE: u8>(
+    endpoint: &Endpoint<'_, ROLE>,
+) -> AdmissionLayers {
+    // SAFETY: the caller retains the actor and fixes its transport.
+    let rows = unsafe {
+        observe_admission_rows(endpoint, |kernel, index, meta| {
+            let cursor = kernel
+                .progress
+                .cursor
+                .event_enabled(index, meta, &mut |scope, _| {
+                    kernel.selected_arm_for_scope(scope)
+                });
+            (cursor.is_ok(), kernel_admits(kernel, index, meta))
+        })
+    };
+    let (cursor, kernel) = rows.into_iter().unzip();
+    AdmissionLayers { cursor, kernel }
+}
+
+fn kernel_admits(
+    kernel: &super::kernel::OperationKernel<'_, '_, TestTransport>,
+    index: usize,
+    meta: crate::global::typestate::EventCommitMeta,
+) -> bool {
+    kernel
+        .event_enabled(index, meta, &mut |scope, _| {
+            kernel.selected_arm_for_scope(scope)
+        })
+        .is_ok()
+}
+
+/// # Safety
+/// The Endpoint must belong to a pinned actor created with `TestTransport`.
+unsafe fn observe_admission_rows<const ROLE: u8, Row>(
+    endpoint: &Endpoint<'_, ROLE>,
+    mut observe: impl FnMut(
+        &super::kernel::OperationKernel<'_, '_, TestTransport>,
+        usize,
+        crate::global::typestate::EventCommitMeta,
+    ) -> Row,
+) -> Vec<Row> {
     // SAFETY: the caller fixes the erased transport and retains the actor.
     let actor = unsafe {
         let header = endpoint.owner.ptr.as_ref();
@@ -776,11 +828,7 @@ pub(crate) unsafe fn actor_admissions<const ROLE: u8>(endpoint: &Endpoint<'_, RO
                         }
                         LocalAction::Terminate => crate::invariant(),
                     };
-                    kernel
-                        .event_enabled(index, meta, &mut |scope, _| {
-                            kernel.selected_arm_for_scope(scope)
-                        })
-                        .is_ok()
+                    observe(kernel, index, meta)
                 })
                 .collect()
         },

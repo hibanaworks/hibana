@@ -200,9 +200,18 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         &mut BufWriter::new(io::stdout().lock()),
     );
     if let Err(error) = result {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error.into());
+        // EOF can be the last observable effect of a failing solver. Keep its
+        // real status, and distinguish cleanup we requested from a natural exit.
+        if let Some(status) = child.try_wait()? {
+            return Err(format!("{error} (CBMC child {status})").into());
+        }
+        let stop = child.kill();
+        let status = child.wait()?;
+        let cleanup = match stop {
+            Ok(()) => "normalizer requested termination".to_owned(),
+            Err(reason) => format!("normalizer could not request termination: {reason}"),
+        };
+        return Err(format!("{error} (CBMC child {status}, {cleanup})").into());
     }
     let counts = result?;
     eprintln!(

@@ -9,6 +9,15 @@ pub(super) struct OfferStagedIngress<'a> {
     transport_payload: Option<lane_port::PreambleFrame<'a>>,
 }
 
+impl Drop for OfferStagedIngress<'_> {
+    fn drop(&mut self) {
+        // Another lane's transport can unwind while this owner retains the
+        // first frame. Resolve its receipt while the originating port is live.
+        // Successful commit, cancellation and transfers take the frame first.
+        self.discard_terminal();
+    }
+}
+
 impl<'a> OfferStagedIngress<'a> {
     #[inline]
     pub(super) const fn empty() -> Self {

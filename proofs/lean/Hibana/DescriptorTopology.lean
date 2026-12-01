@@ -692,7 +692,7 @@ structure ParallelBorrowMask where
   lanes : List Nat
   deriving Repr, DecidableEq
 
-private def ParallelBorrowMask.bytes (row : ParallelBorrowMask) : List Nat :=
+def ParallelBorrowMask.bytes (row : ParallelBorrowMask) : List Nat :=
   let len := match row.lanes.getLast? with
     | none => 0
     | some lane => (lane + 8) / 8
@@ -718,7 +718,7 @@ private def parallelBorrowRanges?
     else pure []
   pure ranges.flatten
 
-private def parallelBorrowMasksFor
+def parallelBorrowMasksFor
     (ranges : List (Nat × Nat)) (events : List (Nat × Nat × Nat)) :
     List ParallelBorrowMask :=
   ranges.flatMap fun (start, stop) =>
@@ -1597,7 +1597,7 @@ def RustDescriptorImage.parallelBorrowMasks?
     pure (view, eff, lane)
   pure (parallelBorrowMasksFor ranges events)
 
-private def RustDescriptorImage.parallelMaskStart?
+def RustDescriptorImage.parallelMaskStart?
     (image : RustDescriptorImage) : Option Nat := do
   let arms ← image.decodeRouteArmLaneRows?
   let offers ← image.decodeRouteOfferLaneRows?
@@ -2403,5 +2403,309 @@ theorem checked_roll_head_link_advances
     target + 1 ≤ limit ∧ limit - (target + 1) < limit - position := by
   exact ⟨Nat.succ_le_of_lt inside,
     Nat.sub_lt_sub_left (Nat.lt_of_le_of_lt forward inside) (Nat.lt_succ_of_le forward)⟩
+
+namespace FlatPrefix
+
+
+/-- A physical lane switch inside a sequential arm requires its preceding
+role-local prefix. Local FIFO covers an unchanged lane. Each sibling starts a
+new prefix, even if its first event is on a different physical lane. -/
+def armRows (scope floor step : Nat) (previous : Option Nat) :
+    List Nat → List (Option DecodedDependencyRow)
+  | [] => []
+  | lane :: rest =>
+      (if floor < step && (previous.any (· != lane)) then
+        some { start := floor, stop := step, scope, conflict := 0 }
+       else none) :: armRows scope floor (step + 1) (some lane) rest
+
+private def branchLayout? (source : CanonicalProgramSource)
+    (enterLeft exitLeft enterRight exitRight : DecodedScopeMarker) : Option (Nat × Nat) := do
+  let scope := enterLeft.scope
+  let split := exitLeft.offset
+  guard (source.resolvers.map (·.scope) == [scope] && scope < 8192)
+  guard (enterLeft.offset == 0 && 0 < split && split < source.atoms.length &&
+    enterRight.offset == split && exitRight.offset == source.atoms.length)
+  guard ((enterLeft.tag == 0 || enterLeft.tag == 4) && enterRight.tag == enterLeft.tag &&
+    exitLeft.tag == 2 && exitRight.tag == 2 && exitLeft.scope == scope &&
+    enterRight.scope == scope && exitRight.scope == scope)
+  return (scope, split)
+
+/-- One full-source, two-arm route, optionally inside a single roll. There are
+no parallel or nested composition boundaries, owned actions, or self sends.
+The caller supplies the source-derived physical lanes. No image row is read. -/
+def rows? (source : CanonicalProgramSource) (role : Nat) :
+    Option (List (Option DecodedDependencyRow)) := do
+  guard (source.atoms.length ≤ 65535 && source.atoms.all (fun a =>
+    a.sender != a.receiver && a.sender < 256 && a.receiver < 256 &&
+    a.schema < 4294967296 && a.origin == 0 && a.lane < 256))
+  let (scope, split) ← match source.markers with
+    | [a,b,c,d] => branchLayout? source a b c d
+    | [outer,a,b,c,d,stop] => do
+      guard (outer.scope / 8192 == 1 && stop.scope == outer.scope &&
+        outer.offset == 0 && outer.tag == 0 && stop.offset == source.atoms.length && stop.tag == 2)
+      branchLayout? source a b c d
+    | _ => none
+  let lanes := fun (arm : List ProgramAtomBody) =>
+    (arm.filter (fun a => a.sender == role || a.receiver == role)).map (·.lane)
+  let left := lanes (source.atoms.take split)
+  let right := lanes (source.atoms.drop split)
+  return armRows scope 0 0 none left ++ armRows scope left.length left.length none right
+
+end FlatPrefix
+
+private def Choreo.physicalCanonicalRoleDependenciesByEvent
+    (choreo : Choreo) (role : Nat) : List (Option DecodedDependencyRow) :=
+  let source := physicalCanonicalProgramSource choreo
+  (FlatPrefix.rows? source role).getD (choreo.canonicalRoleDependenciesByEvent role)
+
+def Choreo.physicalCanonicalRoleEventDependencyRows
+    (choreo : Choreo) (role : Nat) : List Nat :=
+  compactConflictReferences 0 (choreo.physicalCanonicalRoleDependenciesByEvent role)
+
+def Choreo.physicalCanonicalRoleDependencies
+    (choreo : Choreo) (role : Nat) : List DecodedDependencyRow :=
+  (choreo.physicalCanonicalRoleDependenciesByEvent role).filterMap id
+
+private def Choreo.physicalCanonicalRoleRouteSeeds
+    (choreo : Choreo) (role : Nat) : List Nat :=
+  let source := physicalCanonicalProgramSource choreo
+  let atoms := canonicalRoleAtoms source role
+  let dependencies := choreo.physicalCanonicalRoleDependencies role
+  (source.resolvers.filter fun resolver =>
+    let nonempty := match routeArmRanges? source.markers resolver.scope with
+      | none => false
+      | some (left, right) =>
+          (canonicalLocalEventRange atoms left.1 left.2).2 != 0 ||
+            (canonicalLocalEventRange atoms right.1 right.2).2 != 0
+    let authority := resolver.controller == some role ||
+      resolver.leftParticipants.contains role || resolver.rightParticipants.contains role
+    let dependency := dependencies.any fun row =>
+      2 ≤ row.conflict % 4 && row.conflict / 4 == resolver.scope
+    nonempty || authority || dependency).map DecodedRouteResolver.scope
+
+private def Choreo.physicalCanonicalRoleRetainedResolvers
+    (choreo : Choreo) (role : Nat) : List DecodedRouteResolver :=
+  let source := physicalCanonicalProgramSource choreo
+  let retained := (List.range (source.resolvers.length + 1)).foldl
+    (fun retained _ => closeRetainedRouteStep source retained)
+    (choreo.physicalCanonicalRoleRouteSeeds role)
+  source.resolvers.filter fun resolver => retained.contains resolver.scope
+
+def Choreo.physicalCanonicalRetainedRoleRouteScopes
+    (choreo : Choreo) (role : Nat) : List Nat :=
+  (choreo.physicalCanonicalRoleRetainedResolvers role).map DecodedRouteResolver.scope
+
+def Choreo.physicalCanonicalRetainedRoleRouteScopeConflicts
+    (choreo : Choreo) (role : Nat) : List Nat :=
+  let source := physicalCanonicalProgramSource choreo
+  (choreo.physicalCanonicalRoleRetainedResolvers role).map fun resolver =>
+    canonicalRouteScopeConflict source resolver.scope
+
+private def Choreo.physicalCanonicalRoleRouteArmColumns
+    (choreo : Choreo) (role : Nat) : CanonicalRouteArmColumns :=
+  let source := physicalCanonicalProgramSource choreo
+  let atoms := canonicalRoleAtoms source role
+  let specs := canonicalRouteArmSpecsFrom source atoms source.resolvers source.resolvers 0
+  compileCanonicalRouteArmColumns atoms specs 0
+
+def Choreo.physicalCanonicalRoleRouteArms
+    (choreo : Choreo) (role : Nat) : List DecodedRouteArmRow :=
+  (choreo.physicalCanonicalRoleRouteArmColumns role).rows
+
+def Choreo.physicalCanonicalRoleRouteArmLaneSteps
+    (choreo : Choreo) (role : Nat) : List DecodedRouteArmLaneStep :=
+  (choreo.physicalCanonicalRoleRouteArmColumns role).laneSteps
+
+private def Choreo.physicalCanonicalRetainedRoleRouteArmColumns
+    (choreo : Choreo) (role : Nat) : CanonicalRouteArmColumns :=
+  let source := physicalCanonicalProgramSource choreo
+  let atoms := canonicalRoleAtoms source role
+  let retained := choreo.physicalCanonicalRoleRetainedResolvers role
+  let specs := canonicalRouteArmSpecsFrom source atoms retained retained 0
+  compileCanonicalRouteArmColumns atoms specs 0
+
+def Choreo.physicalCanonicalRetainedRoleRouteArms
+    (choreo : Choreo) (role : Nat) : List DecodedRouteArmRow :=
+  (choreo.physicalCanonicalRetainedRoleRouteArmColumns role).rows
+
+def Choreo.physicalCanonicalRetainedRoleRouteArmLaneSteps
+    (choreo : Choreo) (role : Nat) : List DecodedRouteArmLaneStep :=
+  (choreo.physicalCanonicalRetainedRoleRouteArmColumns role).laneSteps
+
+private def Choreo.physicalCanonicalRoleMetadata
+    (choreo : Choreo) (role : Nat) : CanonicalRoleMetadata :=
+  let source := physicalCanonicalProgramSource choreo
+  let roleCount := (enumerateProgramAtoms 0 source.atoms).foldl (fun count atom =>
+    max count (max atom.sender atom.receiver + 1)) 0
+  let atoms := canonicalRoleAtoms source role
+  let activeLanes := (atoms.map DecodedProgramAtom.lane).eraseDups
+  let activeLaneCount := activeLanes.length
+  let endpointLaneSlotCount := activeLanes.foldl
+    (fun count lane => max count (lane + 1)) 1
+  let logicalLaneCount := endpointLaneSlotCount
+  let firstActiveLane := match activeLanes with
+    | [] => packedU16Absent
+    | first :: rest => rest.foldl min first
+  {
+    roleCount
+    activeLaneCount
+    endpointLaneSlotCount
+    logicalLaneCount
+    maxRouteCommitCount := canonicalMaxRouteCommitCount source
+    firstActiveLane
+    activeLaneStart := 0
+    activeLaneLength := (laneBytesForLanes activeLanes).length
+  }
+
+def Choreo.physicalCanonicalRoleCount (choreo : Choreo) (role : Nat) : Nat :=
+  (choreo.physicalCanonicalRoleMetadata role).roleCount
+
+def Choreo.physicalCanonicalActiveLaneCount (choreo : Choreo) (role : Nat) : Nat :=
+  (choreo.physicalCanonicalRoleMetadata role).activeLaneCount
+
+def Choreo.physicalCanonicalEndpointLaneSlotCount (choreo : Choreo) (role : Nat) : Nat :=
+  (choreo.physicalCanonicalRoleMetadata role).endpointLaneSlotCount
+
+def Choreo.physicalCanonicalLogicalLaneCount (choreo : Choreo) (role : Nat) : Nat :=
+  (choreo.physicalCanonicalRoleMetadata role).logicalLaneCount
+
+def Choreo.physicalCanonicalRoleMaxRouteCommitCount (choreo : Choreo) (role : Nat) : Nat :=
+  (choreo.physicalCanonicalRoleMetadata role).maxRouteCommitCount
+
+def Choreo.physicalCanonicalFirstActiveLane (choreo : Choreo) (role : Nat) : Nat :=
+  (choreo.physicalCanonicalRoleMetadata role).firstActiveLane
+
+def Choreo.physicalCanonicalActiveLaneRange (choreo : Choreo) (role : Nat) : Nat × Nat :=
+  let metadata := choreo.physicalCanonicalRoleMetadata role
+  (metadata.activeLaneStart, metadata.activeLaneLength)
+
+private def Choreo.physicalCanonicalRoleLaneColumns
+    (choreo : Choreo) (role : Nat) : CanonicalRoleLaneColumns :=
+  let source := physicalCanonicalProgramSource choreo
+  let atoms := canonicalRoleAtoms source role
+  let residentRanges := canonicalResidentRanges source atoms
+  let activeBits := laneBytesForLocalRange atoms (0, atoms.length)
+  let routes := compileCanonicalRouteLaneColumns
+    source atoms source.resolvers activeBits
+  {
+    residentBoundaries := canonicalResidentBoundariesFromRanges residentRanges
+    laneBits := routes.laneBits
+    routeArmLaneRows := routes.armRows
+    routeOfferLaneRows := routes.offerRows
+  }
+
+def Choreo.physicalCanonicalRoleResidentBoundaries
+    (choreo : Choreo) (role : Nat) : List Nat :=
+  (choreo.physicalCanonicalRoleLaneColumns role).residentBoundaries
+
+def Choreo.physicalCanonicalRoleLaneBits
+    (choreo : Choreo) (role : Nat) : List Nat :=
+  (choreo.physicalCanonicalRoleLaneColumns role).laneBits
+
+def Choreo.physicalCanonicalRoleRouteArmLaneRows
+    (choreo : Choreo) (role : Nat) : List (Nat × Nat) :=
+  (choreo.physicalCanonicalRoleLaneColumns role).routeArmLaneRows
+
+def Choreo.physicalCanonicalRoleRouteOfferLaneRows
+    (choreo : Choreo) (role : Nat) : List (Nat × Nat) :=
+  (choreo.physicalCanonicalRoleLaneColumns role).routeOfferLaneRows
+
+private def Choreo.physicalCanonicalRetainedRoleLaneColumns
+    (choreo : Choreo) (role : Nat) : CanonicalRoleLaneColumns :=
+  let source := physicalCanonicalProgramSource choreo
+  let atoms := canonicalRoleAtoms source role
+  let residentRanges := canonicalResidentRanges source atoms
+  let activeBits := laneBytesForLocalRange atoms (0, atoms.length)
+  let routes := compileCanonicalRouteLaneColumns
+    source atoms (choreo.physicalCanonicalRoleRetainedResolvers role) activeBits
+  {
+    residentBoundaries := canonicalResidentBoundariesFromRanges residentRanges
+    laneBits := routes.laneBits
+    routeArmLaneRows := routes.armRows
+    routeOfferLaneRows := routes.offerRows
+  }
+
+def Choreo.physicalCanonicalRetainedRoleLaneBits
+    (choreo : Choreo) (role : Nat) : List Nat :=
+  let source := physicalCanonicalProgramSource choreo
+  let atoms := canonicalRoleAtoms source role
+  let ranges := (parallelBorrowRanges? source.markers source.atoms.length).getD []
+  let events := atoms.map fun atom => (role, atom.effIndex, atom.lane)
+  (choreo.physicalCanonicalRetainedRoleLaneColumns role).laneBits ++
+    (parallelBorrowMasksFor ranges events).flatMap ParallelBorrowMask.bytes
+
+def Choreo.physicalCanonicalRetainedRoleRouteArmLaneRows
+    (choreo : Choreo) (role : Nat) : List (Nat × Nat) :=
+  (choreo.physicalCanonicalRetainedRoleLaneColumns role).routeArmLaneRows
+
+def Choreo.physicalCanonicalRetainedRoleRouteOfferLaneRows
+    (choreo : Choreo) (role : Nat) : List (Nat × Nat) :=
+  (choreo.physicalCanonicalRetainedRoleLaneColumns role).routeOfferLaneRows
+
+private def Choreo.physicalCanonicalRoleRouteCommitColumns
+    (choreo : Choreo) : CanonicalRouteCommitColumns :=
+  let source := physicalCanonicalProgramSource choreo
+  compileCanonicalRouteCommitColumns source source.resolvers 0
+
+def Choreo.physicalCanonicalRoleRouteCommitRanges
+    (choreo : Choreo) : List (Nat × Nat) :=
+  choreo.physicalCanonicalRoleRouteCommitColumns.ranges
+
+def Choreo.physicalCanonicalRoleRouteCommitRows
+    (choreo : Choreo) : List Nat :=
+  choreo.physicalCanonicalRoleRouteCommitColumns.rows
+
+private def Choreo.physicalCanonicalRetainedRoleRouteCommitColumns
+    (choreo : Choreo) (role : Nat) : CanonicalRouteCommitColumns :=
+  let source := physicalCanonicalProgramSource choreo
+  compileCanonicalRouteCommitColumns source (choreo.physicalCanonicalRoleRetainedResolvers role) 0
+
+def Choreo.physicalCanonicalRetainedRoleRouteCommitRanges
+    (choreo : Choreo) (role : Nat) : List (Nat × Nat) :=
+  (choreo.physicalCanonicalRetainedRoleRouteCommitColumns role).ranges
+
+def Choreo.physicalCanonicalRetainedRoleRouteCommitRows
+    (choreo : Choreo) (role : Nat) : List Nat :=
+  (choreo.physicalCanonicalRetainedRoleRouteCommitColumns role).rows
+
+def Choreo.physicalCanonicalRetainedRoleMaxRouteCommitCount
+    (choreo : Choreo) (role : Nat) : Nat :=
+  (choreo.physicalCanonicalRetainedRoleRouteCommitRanges role).foldl
+    (fun largest range => max largest range.2) 0
+
+def Choreo.physicalCanonicalRoleRollRows
+    (choreo : Choreo) (role : Nat) : List DecodedRollRow :=
+  let source := physicalCanonicalProgramSource choreo
+  let atoms := canonicalRoleAtoms source role
+  (List.range source.markers.length).filterMap fun index => do
+    let marker ← source.markers[index]?
+    if marker.scope / 8192 = 1 && firstCanonicalEnterForScope source.markers index marker then
+      let stop := scopeSegmentEnd source.markers index source.atoms.length marker
+      let range := canonicalLocalEventRange atoms marker.offset stop
+      if 0 < range.2 then
+        some {
+          scope := marker.scope % 8192
+          eventStart := range.1
+          eventLength := range.2
+        }
+      else
+        none
+    else
+      none
+
+/-- In either flat sequential arm, every receive at a mixed destination is an
+active continuation if the same non-delegated actor acted earlier in that arm.
+Without a repeated choice the passive-stage scan exits immediately. -/
+def FlatPrefix.passiveStable (source : CanonicalProgramSource) : Bool :=
+  if !source.markers.any (fun m => m.scope / 8192 == 1) then true else
+  match source.markers.find? (fun m => m.scope < 8192 && m.tag == 2) with
+  | none => false
+  | some split =>
+    let armOK := fun (arm : List ProgramAtomBody) =>
+      arm.zipIdx.all fun (row,i) =>
+        !(source.atoms.any fun other => other.receiver == row.receiver &&
+           other.sender != row.sender && other.sender != other.receiver) ||
+        (arm.take i).any fun prior => prior.sender == row.receiver || prior.receiver == row.receiver
+    armOK (source.atoms.take split.offset) && armOK (source.atoms.drop split.offset)
 
 end Hibana

@@ -8,7 +8,7 @@ use core::cell::Cell;
 use core::marker::PhantomData;
 
 use crate::{
-    rendezvous::core::{LaneRelease, Rendezvous},
+    rendezvous::core::{ActiveLaneRelease, LaneRelease, Rendezvous},
     session::types::{Lane, SessionId},
     transport::Transport,
 };
@@ -51,6 +51,7 @@ where
     T: Transport,
 {
     fn drop(&mut self) {
+        let _active = ActiveLaneRelease(self.active_leases);
         let sid = self.sid;
         let lane = self.lane;
         if !self.rendezvous.is_null() {
@@ -65,11 +66,5 @@ where
                 }
             }
         }
-
-        let current = self.active_leases.get();
-        if current == 0 {
-            crate::invariant();
-        }
-        self.active_leases.set(current - 1);
     }
 }

@@ -491,4 +491,162 @@ theorem descriptor_cursor_rejection_preserves_commit_state
     applyDescriptorCursorStep image graph state eventId = state := by
   simp [applyDescriptorCursorStep, rejected]
 
+private def ExactDescriptorCertificate.PhysicalResidentMetadataMatches
+    (certificate : ExactDescriptorCertificate) : Prop :=
+  certificate.image.roleCount =
+      certificate.choreo.physicalCanonicalRoleCount certificate.image.role ∧
+    certificate.image.activeLaneCount =
+      certificate.choreo.physicalCanonicalActiveLaneCount certificate.image.role ∧
+    certificate.image.endpointLaneSlotCount =
+      certificate.choreo.physicalCanonicalEndpointLaneSlotCount certificate.image.role ∧
+    certificate.image.logicalLaneCount =
+      certificate.choreo.physicalCanonicalLogicalLaneCount certificate.image.role ∧
+    certificate.image.maxRouteCommitCount =
+      certificate.choreo.physicalCanonicalRetainedRoleMaxRouteCommitCount certificate.image.role ∧
+    certificate.image.firstActiveLane =
+      certificate.choreo.physicalCanonicalFirstActiveLane certificate.image.role ∧
+    (certificate.image.activeLaneStart, certificate.image.activeLaneLength) =
+      certificate.choreo.physicalCanonicalActiveLaneRange certificate.image.role
+
+private def ExactDescriptorCertificate.PhysicalProgramImageMatches
+    (certificate : ExactDescriptorCertificate) : Prop :=
+  certificate.image.decodeGlobalEvents? = some certificate.choreo.physicalGlobalEvents ∧
+    certificate.image.decodeAtoms? = some certificate.choreo.physicalCanonicalProgramAtoms ∧
+    certificate.image.decodeRouteResolvers? =
+      some certificate.choreo.physicalCanonicalRouteResolvers ∧
+    certificate.image.decodeScopeMarkers? =
+      some certificate.choreo.physicalCanonicalScopeMarkers ∧
+    (certificate.choreo.hasOwnedPayload = true →
+      certificate.image.actorOrderCheck certificate.choreo = true ∧
+      certificate.image.actorRouteCheck certificate.choreo = true ∧
+      certificate.image.actorControllerCheck certificate.choreo = true ∧
+      certificate.image.actorRollCheck certificate.choreo = true)
+
+private def ExactDescriptorCertificate.PhysicalRoleEventImageMatches
+    (certificate : ExactDescriptorCertificate) : Prop :=
+  certificate.image.decodeEventEffIndices? =
+      some (certificate.choreo.physicalCanonicalRoleEffIndices certificate.image.role) ∧
+    certificate.image.decodeEventFrameLabels? =
+      some (certificate.choreo.physicalCanonicalRoleFrameLabels certificate.image.role) ∧
+    certificate.image.decodeEventScopes? =
+      some (certificate.choreo.physicalCanonicalRoleEventScopes certificate.image.role) ∧
+    certificate.image.decodeEventFlags? =
+      some (certificate.choreo.physicalCanonicalRoleEventFlags certificate.image.role) ∧
+    certificate.image.decodeEventDependencyRows? =
+      some (certificate.choreo.physicalCanonicalRoleEventDependencyRows certificate.image.role) ∧
+    certificate.image.decodeDependencyRows? =
+      some (certificate.choreo.physicalCanonicalRoleDependencies certificate.image.role) ∧
+    certificate.image.decodeEventConflictRows? =
+      some (certificate.choreo.physicalCanonicalRoleEventConflictRows certificate.image.role) ∧
+    certificate.image.decodeConflictRows? =
+      some (certificate.choreo.physicalCanonicalRoleConflicts certificate.image.role)
+
+private def ExactDescriptorCertificate.PhysicalRoleRouteImageMatches
+    (certificate : ExactDescriptorCertificate) : Prop :=
+  let graph := projectGraph certificate.image.role certificate.choreo
+  certificate.image.decodeRouteScopeRows? =
+      some (certificate.choreo.physicalCanonicalRetainedRoleRouteScopes certificate.image.role) ∧
+    certificate.image.decodeRouteScopeConflictRows? =
+      some (certificate.choreo.physicalCanonicalRetainedRoleRouteScopeConflicts certificate.image.role) ∧
+    certificate.image.decodeRouteArmRows? =
+      some (certificate.choreo.physicalCanonicalRetainedRoleRouteArms certificate.image.role) ∧
+    certificate.image.decodeRouteArmLaneSteps? =
+      some (certificate.choreo.physicalCanonicalRetainedRoleRouteArmLaneSteps certificate.image.role) ∧
+    certificate.image.decodeResidentBoundaries? =
+      some (certificate.choreo.physicalCanonicalRoleResidentBoundaries certificate.image.role) ∧
+    certificate.image.decodeLaneBits? =
+      some (certificate.choreo.physicalCanonicalRetainedRoleLaneBits certificate.image.role) ∧
+    certificate.image.decodeRouteArmLaneRows? =
+      some (certificate.choreo.physicalCanonicalRetainedRoleRouteArmLaneRows certificate.image.role) ∧
+    certificate.image.decodeRouteOfferLaneRows? =
+      some (certificate.choreo.physicalCanonicalRetainedRoleRouteOfferLaneRows certificate.image.role) ∧
+    certificate.image.decodeRouteCommitRanges? =
+      some (certificate.choreo.physicalCanonicalRetainedRoleRouteCommitRanges certificate.image.role) ∧
+    certificate.image.decodeRouteCommitRows? =
+      some (certificate.choreo.physicalCanonicalRetainedRoleRouteCommitRows certificate.image.role) ∧
+    certificate.image.decodeRollRows? =
+      some (certificate.choreo.physicalCanonicalRoleRollRows certificate.image.role) ∧
+    certificate.image.decodeRouteAuthorities? =
+      some graph.routeAuthoritiesByConflict
+
+instance (certificate : ExactDescriptorCertificate) :
+    Decidable certificate.PhysicalResidentMetadataMatches := by
+  unfold ExactDescriptorCertificate.PhysicalResidentMetadataMatches
+  infer_instance
+
+instance (certificate : ExactDescriptorCertificate) :
+    Decidable certificate.PhysicalProgramImageMatches := by
+  unfold ExactDescriptorCertificate.PhysicalProgramImageMatches
+  infer_instance
+
+instance (certificate : ExactDescriptorCertificate) :
+    Decidable certificate.PhysicalRoleEventImageMatches := by
+  unfold ExactDescriptorCertificate.PhysicalRoleEventImageMatches
+  infer_instance
+
+instance (certificate : ExactDescriptorCertificate) :
+    Decidable certificate.PhysicalRoleRouteImageMatches := by
+  unfold ExactDescriptorCertificate.PhysicalRoleRouteImageMatches
+  infer_instance
+
+def ExactDescriptorCertificate.PhysicalMatches
+    (certificate : ExactDescriptorCertificate) : Prop :=
+  let graph := projectGraph certificate.image.role certificate.choreo
+  certificate.image.decodeProjectionShape? = some graph.projectionShape ∧
+    certificate.PhysicalResidentMetadataMatches ∧
+    certificate.PhysicalProgramImageMatches ∧
+    certificate.PhysicalRoleEventImageMatches ∧
+    certificate.PhysicalRoleRouteImageMatches
+
+instance (certificate : ExactDescriptorCertificate) :
+    Decidable certificate.PhysicalMatches := by
+  unfold ExactDescriptorCertificate.PhysicalMatches
+  infer_instance
+
+def ExactDescriptorCertificate.physicalCoreCheck
+    (certificate : ExactDescriptorCertificate) : Bool :=
+  let graph := projectGraph certificate.image.role certificate.choreo
+  certificate.image.check && graph.check && decide certificate.PhysicalMatches
+
+def ExactDescriptorCertificate.PhysicalRefines
+    (certificate : ExactDescriptorCertificate) : Prop :=
+  let graph := projectGraph certificate.image.role certificate.choreo
+  certificate.image.check = true ∧
+    certificate.PhysicalMatches ∧
+    graph.WellFormed
+
+
+/-- This separate predicate is defined only on the candidate's verified
+linear-arm domain. The established exact certificate remains unchanged. -/
+def ExactDescriptorCertificate.physicalFastDomain (d : ExactDescriptorCertificate) : Bool :=
+  let source := physicalCanonicalProgramSource d.choreo
+  (SenderColoring.proposal d.choreo.compiledOccurrences.occurrences).isSome &&
+    (FlatPrefix.rows? source d.image.role).isSome && FlatPrefix.passiveStable source
+
+/-- Flat physical projections contain no endpoint transfer. Their producer leaves
+the optional retirement word of every roll row at the absent u32 sentinel. -/
+def RustDescriptorImage.plainRollHandoffsCheck (im : RustDescriptorImage) : Bool :=
+  (List.range im.rollScopeCount).all fun slot =>
+    let atByte := im.roleRollScopeOffset + slot * productionRoleRollScopeStride + 6
+    readU32LE? im.roleBytes atByte == some 4294967295
+
+def RustDescriptorImage.PlainRollHandoffsExact (im : RustDescriptorImage) : Prop :=
+  ∀ slot < im.rollScopeCount,
+    readU32LE? im.roleBytes (im.roleRollScopeOffset + slot * productionRoleRollScopeStride + 6) =
+      some 4294967295
+
+def ExactDescriptorCertificate.physicalFastCheck (d : ExactDescriptorCertificate) : Bool :=
+  d.physicalFastDomain && d.image.plainRollHandoffsCheck && d.physicalCoreCheck
+
+theorem physical_fast_certificate_sound {d : ExactDescriptorCertificate}
+    (h : d.physicalFastCheck = true) : d.physicalFastDomain = true ∧ d.PhysicalRefines := by
+  simp [ExactDescriptorCertificate.physicalFastCheck, ExactDescriptorCertificate.physicalCoreCheck] at h
+  exact ⟨h.1.1, h.2.1.1, h.2.2, artifact_checker_sound h.2.1.2⟩
+
+theorem physical_fast_certificate_handoffs_sound {d : ExactDescriptorCertificate}
+    (h : d.physicalFastCheck = true) : d.image.PlainRollHandoffsExact := by
+  have words := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp h).1).2
+  simpa [RustDescriptorImage.plainRollHandoffsCheck, RustDescriptorImage.PlainRollHandoffsExact,
+    List.all_eq_true] using words
+
 end Hibana

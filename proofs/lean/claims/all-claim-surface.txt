@@ -6,6 +6,21 @@
 @Hibana.CancellationReachable.trans : ∀ {start middle finish : Hibana.GlobalConfig},
   Hibana.CancellationReachable start middle →
     Hibana.CancellationReachable middle finish → Hibana.CancellationReachable start finish
+@Hibana.CarrierOccurrenceLifting.lift_every_carrier_run : ∀
+  {enc : Nat → Fin (@OfNat.ofNat.{0} Nat (nat_lit 65536) (instOfNatNat (nat_lit 65536)))}
+  {initial : Hibana.ElasticAdmissionHistory} {start finish : Hibana.TransportState}
+  {word : List.{0} Hibana.CarrierOccurrenceLifting.Event},
+  Hibana.ElasticAdmissionHistory.ErasesToTransport enc initial start →
+    Hibana.CarrierOccurrenceLifting.CarrierRun start word finish →
+      (∀ (label : Fin (@OfNat.ofNat.{0} Nat (nat_lit 65536) (instOfNatNat (nat_lit 65536)))),
+          @Membership.mem.{0, 0} Hibana.CarrierOccurrenceLifting.Event (List.{0} Hibana.CarrierOccurrenceLifting.Event)
+              (@List.instMembership.{0} Hibana.CarrierOccurrenceLifting.Event) word
+              (Hibana.CarrierOccurrenceLifting.Event.accept label) →
+            @Exists.{1} Nat fun site =>
+              @Eq.{1} (Fin (@OfNat.ofNat.{0} Nat (nat_lit 65536) (instOfNatNat (nat_lit 65536)))) (enc site) label) →
+        @Exists.{1} Hibana.ElasticAdmissionHistory fun last =>
+          And (Hibana.CarrierOccurrenceLifting.Occurrences enc initial word last)
+            (Hibana.ElasticAdmissionHistory.ErasesToTransport enc last finish)
 Hibana.Choreo.canonical_logical_lane_count_is_exact_endpoint_span : ∀ (choreo : Hibana.Choreo) (role : Nat),
   @Eq.{1} Nat (choreo.canonicalLogicalLaneCount role) (choreo.canonicalEndpointLaneSlotCount role)
 Hibana.Choreo.routeAuthorities_length : ∀ (choreo : Hibana.Choreo),
@@ -356,6 +371,134 @@ Hibana.IndependentParallelVisits.unequal_visits_keep_the_original_source_and_res
             (@OfNat.ofNat.{0} Nat (nat_lit 1) (instOfNatNat (nat_lit 1))))
         (@Hibana.SourceOccurrenceCut.path Hibana.source✝ Hibana.plan✝).bindings))
     (@some.{0} Nat (@OfNat.ofNat.{0} Nat (nat_lit 1) (instOfNatNat (nat_lit 1)))))
+@Hibana.OccurrenceBounds.execution_points : ∀ {source : Hibana.EndpointDelegation.Source}
+  {initial last : Hibana.SourceOccurrenceCut source} {points : List.{0} Hibana.SourcePoint},
+  @Hibana.SourceOccurrenceExecution source initial last points →
+    And
+      (@Eq.{1} Hibana.EndpointDelegation.NormalizedPath (@Hibana.SourceOccurrenceCut.path source last)
+        (@Hibana.SourceOccurrenceCut.path source initial))
+      (And (@List.Nodup.{0} Hibana.SourcePoint points)
+        (∀ (q : Hibana.SourcePoint),
+          @Membership.mem.{0, 0} Hibana.SourcePoint (List.{0} Hibana.SourcePoint)
+              (@List.instMembership.{0} Hibana.SourcePoint) points q →
+            And
+              (@Membership.mem.{0, 0} Hibana.SourcePoint (List.{0} Hibana.SourcePoint)
+                (@List.instMembership.{0} Hibana.SourcePoint)
+                (Hibana.sourceVisitPoints (@Hibana.SourceOccurrenceCut.path source initial).bindings) q)
+              (@Eq.{1} Bool (@Hibana.SourceOccurrenceCut.observed source last q) true)))
+@Hibana.OccurrenceBounds.finite_plan_bound : ∀ {source : Hibana.EndpointDelegation.Source}
+  {initial last : Hibana.SourceOccurrenceCut source} {points : List.{0} Hibana.SourcePoint},
+  @Hibana.SourceOccurrenceExecution source initial last points →
+    And (@List.Nodup.{0} Hibana.SourcePoint points)
+      (@LE.le.{0} Nat instLENat (@List.length.{0} Hibana.SourcePoint points)
+        (@List.length.{0} Hibana.SourcePoint
+          (Hibana.sourceVisitPoints (@Hibana.SourceOccurrenceCut.path source initial).bindings)))
+@Hibana.OccurrenceBounds.no_fixed_plan_for_all_lengths : ∀ {source : Hibana.EndpointDelegation.Source}
+  (plan : Hibana.SourceOccurrenceCut source),
+  Not
+    (∀ (n : Nat),
+      @Exists.{1} (List.{0} Hibana.SourcePoint) fun points =>
+        @Exists.{1} (Hibana.SourceOccurrenceCut source) fun last =>
+          And
+            (@Hibana.SourceOccurrenceExecution source
+              (@Hibana.occurrenceCut source plan (@List.nil.{0} Hibana.SourcePoint)) last points)
+            (@LE.le.{0} Nat instLENat n (@List.length.{0} Hibana.SourcePoint points)))
+@Hibana.OccurrenceReplay.checkUnfolding_exact : ∀ {L : Type} [inst : DecidableEq.{1} L]
+  {s e : Hibana.EndpointDelegation.Source} (u : Hibana.SourceUnfolding s e)
+  (view : Hibana.EndpointDelegation.NormalizedPath → Hibana.SourcePoint → L) (word : List.{0} L),
+  Iff (@Eq.{1} Bool (@Hibana.OccurrenceReplay.checkUnfolding L inst s e u view word) true)
+    (@Hibana.OccurrenceReplay.IsSourceWord L s e u view word)
+@Hibana.OccurrenceReplay.recognises_iff_original_execution : ∀ {s : Hibana.EndpointDelegation.Source} {L : Type}
+  [inst : DecidableEq.{1} L] (plan : Hibana.SourceOccurrenceCut s) (view : Hibana.SourcePoint → L)
+  (history : List.{0} Hibana.SourcePoint) (word : List.{0} L),
+  Iff (@Eq.{1} Bool (@Hibana.OccurrenceReplay.recognises s L inst plan view history word) true)
+    (@Exists.{1} (List.{0} Hibana.SourcePoint) fun ps =>
+      @Exists.{1} (Hibana.SourceOccurrenceCut s) fun final =>
+        And (@Eq.{1} (List.{0} L) (@List.map.{0, 0} Hibana.SourcePoint L view ps) word)
+          (@Hibana.SourceOccurrenceExecution s (@Hibana.occurrenceCut s plan history) final ps))
+@Hibana.OccurrenceReplay.some_unfolding_iff_original : ∀ {L : Type} [inst : DecidableEq.{1} L]
+  (s : Hibana.EndpointDelegation.Source) (view : Hibana.EndpointDelegation.NormalizedPath → Hibana.SourcePoint → L)
+  (word : List.{0} L),
+  Iff
+    (@Exists.{1} Hibana.EndpointDelegation.Source fun e =>
+      @Exists.{1} (Hibana.SourceUnfolding s e) fun u =>
+        @Eq.{1} Bool (@Hibana.OccurrenceReplay.checkUnfolding L inst s e u view word) true)
+    (@Exists.{1} (Hibana.SourceOccurrenceCut s) fun p =>
+      @Exists.{1} (List.{0} Hibana.SourcePoint) fun points =>
+        @Exists.{1} (Hibana.SourceOccurrenceCut s) fun final =>
+          And
+            (@Eq.{1} (List.{0} L)
+              (@List.map.{0, 0} Hibana.SourcePoint L (view (@Hibana.SourceOccurrenceCut.path s p)) points) word)
+            (@Hibana.SourceOccurrenceExecution s (@Hibana.occurrenceCut s p (@List.nil.{0} Hibana.SourcePoint)) final
+              points))
+@Hibana.OfferDelegation.commit_after_requeues : ∀ {V : Type} {c : Hibana.CarrierSemantics}
+  {abs : c.State → Hibana.TransportBoundaryState} {fair : Prop},
+  Hibana.CarrierProfile.ordered.Holds c abs fair →
+    ∀ {start last offered committed : c.State} {frames : List.{0} Hibana.TransportFrame} {f : Hibana.TransportFrame}
+      {before : Hibana.TransportState} {s : Hibana.EndpointTransfer.Observation V Hibana.TransportFrame}
+      {remaining : List.{0} Hibana.TransportFrame} (initialView receiver : V),
+      @Hibana.EndpointTransfer.Execution V Hibana.TransportFrame
+          (@Hibana.EndpointTransfer.initial V Hibana.TransportFrame initialView) s →
+        @Eq.{1} Hibana.TransportBoundaryState (abs start) (Hibana.TransportBoundaryState.idle before) →
+          before.WellFormed →
+            Hibana.OfferDelegation.Requeues c start frames last →
+              @Eq.{1} (Hibana.CarrierPoll c.State) (c.pollReceive last)
+                  (@Hibana.CarrierPoll.delivered c.State f offered) →
+                @Eq.{1} (Option.{0} c.State) (c.resolve offered Hibana.ReceiptResolution.commit)
+                    (@some.{0} c.State committed) →
+                  @Eq.{1} (List.{0} Hibana.TransportFrame)
+                      (@Hibana.EndpointTransfer.Observation.inFlight V Hibana.TransportFrame s)
+                      (@List.cons.{0} Hibana.TransportFrame f remaining) →
+                    And
+                      (∀ (previous : Hibana.TransportFrame),
+                        @Membership.mem.{0, 0} Hibana.TransportFrame (List.{0} Hibana.TransportFrame)
+                            (@List.instMembership.{0} Hibana.TransportFrame) frames previous →
+                          @Eq.{1} Hibana.TransportFrame previous f)
+                      (And
+                        (@Eq.{1} (List.{0} V) (@Hibana.EndpointTransfer.Observation.usable V Hibana.TransportFrame s)
+                          (@List.nil.{0} V))
+                        (@Exists.{1} (Hibana.EndpointTransfer.Observation V Hibana.TransportFrame) fun next =>
+                          @Exists.{1} Hibana.TransportState fun after =>
+                            And
+                              (@Hibana.EndpointTransfer.Step V Hibana.TransportFrame
+                                Hibana.EndpointTransfer.Action.receive s next)
+                              (And
+                                (@Eq.{1} (List.{0} V)
+                                  (@Hibana.EndpointTransfer.Observation.usable V Hibana.TransportFrame next)
+                                  (@List.cons.{0} V receiver (@List.nil.{0} V)))
+                                (And
+                                  (@Eq.{1} (List.{0} Hibana.TransportFrame)
+                                    (@Hibana.EndpointTransfer.Observation.inFlight V Hibana.TransportFrame next)
+                                    (@List.nil.{0} Hibana.TransportFrame))
+                                  (And
+                                    (@Eq.{1} Hibana.TransportBoundaryState (abs committed)
+                                      (Hibana.TransportBoundaryState.idle after))
+                                    (And (@LT.lt.{0} Nat instLTNat before.delivered after.delivered)
+                                      (And (@Eq.{1} Hibana.TransportChannel f.channel before.channel)
+                                        (And (@Eq.{1} Nat f.sequence before.delivered)
+                                          (∀ (transport : Hibana.TransportState) (another : V),
+                                            @Eq.{1}
+                                              (Option.{0}
+                                                (Prod.{0, 0}
+                                                  (Hibana.EndpointTransfer.Observation V Hibana.TransportFrame)
+                                                  Hibana.TransportState))
+                                              (@Hibana.EndpointTransfer.observeReceive? V next transport another)
+                                              (@none.{0}
+                                                (Prod.{0, 0}
+                                                  (Hibana.EndpointTransfer.Observation V Hibana.TransportFrame)
+                                                  Hibana.TransportState)))))))))))
+@Hibana.OfferDelegation.requeues_restore_and_expose_one_head : ∀ {c : Hibana.CarrierSemantics}
+  {abs : c.State → Hibana.TransportBoundaryState} {fair : Prop},
+  Hibana.CarrierProfile.ordered.Holds c abs fair →
+    ∀ {start last : c.State} {frames : List.{0} Hibana.TransportFrame},
+      Hibana.OfferDelegation.Requeues c start frames last →
+        And (@Eq.{1} Hibana.TransportBoundaryState (abs last) (abs start))
+          (∀ (f : Hibana.TransportFrame),
+            @Membership.mem.{0, 0} Hibana.TransportFrame (List.{0} Hibana.TransportFrame)
+                (@List.instMembership.{0} Hibana.TransportFrame) frames f →
+              @Exists.{1} Hibana.TransportBoundaryState fun borrowed =>
+                @Eq.{1} (Hibana.CarrierPoll Hibana.TransportBoundaryState) (abs last).pollReceive
+                  (@Hibana.CarrierPoll.delivered Hibana.TransportBoundaryState f borrowed))
 @Hibana.OwnedFutureInventory.a_complete_future_history_covers_every_private_payload : ∀ {View Frame Borrow : Type}
   {initialValue : View} {state : Hibana.EndpointTransfer.Observation View Frame}
   {requests : List.{0} (Hibana.OwnedFutureInventory.Request View Borrow)},
@@ -537,6 +680,27 @@ Hibana.RollContext.eventCount_plug_add : ∀ (context : Hibana.RollContext)
           (@List.instMembership.{0} Hibana.EndpointDelegation.EndpointKey) extra key)
         (@Membership.mem.{0, 0} Hibana.EndpointDelegation.EndpointKey (List.{0} Hibana.EndpointDelegation.EndpointKey)
           (@List.instMembership.{0} Hibana.EndpointDelegation.EndpointKey) (context.plug second).resources key))
+Hibana.SenderColoring.equal_sender_lane_classes_stay_together : ∀ (entries : List.{0} Hibana.SenderColoring.Entry)
+  (x y : Hibana.SenderColoring.Row),
+  @Eq.{1} Nat x.lane y.lane →
+    @Eq.{1} Nat x.sender y.sender →
+      @Eq.{1} Nat (Hibana.SenderColoring.colorOf entries x) (Hibana.SenderColoring.colorOf entries y)
+Hibana.SenderColoring.every_proposal_preserves_global_ordinals : ∀ (entries : List.{0} Hibana.SenderColoring.Entry)
+  (rows : List.{0} Hibana.SenderColoring.Row),
+  @Eq.{1} Nat (@List.length.{0} Hibana.SenderColoring.Row (Hibana.SenderColoring.applyProposal entries rows))
+    (@List.length.{0} Hibana.SenderColoring.Row rows)
+Hibana.SenderColoring.every_proposal_preserves_source_word : ∀ (entries : List.{0} Hibana.SenderColoring.Entry)
+  (rows : List.{0} Hibana.SenderColoring.Row),
+  @Eq.{1} (List.{0} (Prod.{0, 0} Nat (Prod.{0, 0} Nat (Prod.{0, 0} Nat Nat))))
+    (@List.map.{0, 0} Hibana.SenderColoring.Row (Prod.{0, 0} Nat (Prod.{0, 0} Nat (Prod.{0, 0} Nat Nat)))
+      Hibana.SenderColoring.signature (Hibana.SenderColoring.applyProposal entries rows))
+    (@List.map.{0, 0} Hibana.SenderColoring.Row (Prod.{0, 0} Nat (Prod.{0, 0} Nat (Prod.{0, 0} Nat Nat)))
+      Hibana.SenderColoring.signature rows)
+@Hibana.SenderColoring.firstFree_safe : ∀ {base color : Nat} {forbidden : List.{0} Nat},
+  @Eq.{1} (Option.{0} Nat) (Hibana.SenderColoring.firstFree? base forbidden) (@some.{0} Nat color) →
+    And (@LE.le.{0} Nat instLENat base color)
+      (And (@LT.lt.{0} Nat instLTNat color (@OfNat.ofNat.{0} Nat (nat_lit 256) (instOfNatNat (nat_lit 256))))
+        (Not (@Membership.mem.{0, 0} Nat (List.{0} Nat) (@List.instMembership.{0} Nat) forbidden color)))
 @Hibana.a_binding_in_the_source_prefix_has_an_earlier_occurrence : ∀ {source : Hibana.EndpointDelegation.Source}
   {resources : List.{0} Hibana.EndpointDelegation.EndpointKey} {owners : Hibana.EndpointDelegation.OwnerMap}
   {path : List.{0} Hibana.EndpointDelegation.Selection} {start : Nat} {run : Hibana.EndpointDelegation.Elaboration}
@@ -882,6 +1046,13 @@ Hibana.RollContext.eventCount_plug_add : ∀ (context : Hibana.RollContext)
           And (@LT.lt.{0} Nat instLTNat row image.eventCount)
             (And (@Eq.{1} (Option.{0} Nat) (image.eventView? row) (@some.{0} Nat slot.view))
               (@Eq.{1} (Option.{0} Nat) (image.eventEffIndex? row) (@some.{0} Nat source)))
+@Hibana.a_checked_projection_family_refines : ∀ {family : List.{0} Hibana.ProtocolProjectionMember},
+  @Eq.{1} Bool (@List.all.{0} Hibana.ProtocolProjectionMember family Hibana.ProtocolProjectionMember.sourceCheck) true →
+    @Eq.{1} Bool (@List.all.{0} Hibana.ProtocolProjectionMember family Hibana.ProtocolProjectionMember.descriptorCheck)
+        true →
+      Hibana.ProjectionFamilyRefines family
+Hibana.a_checked_projection_member_has_its_qualified_guarantees : ∀ (m : Hibana.ProtocolProjectionMember),
+  @Eq.{1} Bool m.sourceCheck true → @Eq.{1} Bool m.descriptorCheck true → m.Guarantees
 @Hibana.a_checked_receipt_retains_its_value_until_a_measured_source_boundary : ∀
   {sample : Hibana.ActorCommitObservation} {image : Hibana.RustDescriptorImage} {choreo : Hibana.Choreo}
   {wire : Hibana.OwnedWireObservation} {session : Nat} {facts : Hibana.OwnedCommitFacts},
@@ -8000,6 +8171,8 @@ Hibana.active_offer_key_mem_iff_owned : ∀ (target : Hibana.ActiveOfferKey) (la
       @Eq.{1} Hibana.AdmissionResult
         (Hibana.admitOperation graph state { eventId := eventId, action := Hibana.LocalAction.send peer label schema })
         Hibana.AdmissionResult.rejected
+Hibana.admitted_cursor_sends_refine_the_matching_elastic_history : ∀ (d : Hibana.ExactDescriptorCertificate),
+  Hibana.ExactDescriptorPipelinedSendRefinement d
 @Hibana.affine_carrier_refinement_establishes_mediated_contract : ∀ {carrier : Hibana.CarrierSemantics}
   {abstraction : carrier.State → Hibana.TransportBoundaryState},
   Hibana.AffineCarrierRefinement carrier abstraction → Hibana.MediatedCarrierContract carrier
@@ -8889,6 +9062,27 @@ Hibana.an_unrecorded_mutation_interval_is_rejected : ∀ (image : Hibana.RustDes
           profile.Holds deployment.carrier deployment.abstraction Fairness →
             Hibana.AssumptionIndexedEndToEndRefinement profile Fairness certificate session roleCount choreo deployment
               kernel
+@Hibana.assumption_indexed_qualified_production_refinement : ∀
+  {OwnerVerified : Hibana.ProductionKernelOwner → Hibana.PreparedKernelSemantics → Prop}
+  {profile : Hibana.CarrierProfile} {Fairness : Prop} {primary : Hibana.VerifiedProtocolMember}
+  {family : List.{1} Hibana.VerifiedProjectionMember} {deployment : Hibana.DeploymentEvidence}
+  {artifact : Hibana.ProductionKernelArtifact} {kernel : Hibana.PreparedKernelSemantics}
+  {entries : List.{0} Hibana.StaticDeploymentEntry},
+  @Membership.mem.{1, 1} Hibana.VerifiedProjectionMember (List.{1} Hibana.VerifiedProjectionMember)
+      (@List.instMembership.{1} Hibana.VerifiedProjectionMember) family primary.asStructural →
+    Hibana.ProjectionFamilyCapabilityCoverage family →
+      Hibana.ProjectionDeploymentsExact
+          (@List.map.{1, 0} Hibana.VerifiedProjectionMember Hibana.ProtocolProjectionMember (fun x => x.projection)
+            family)
+          entries →
+        @Eq.{1} Bool (Hibana.checkRoleImages primary.certificate deployment.roleImages) true →
+          @Eq.{2} (List.{1} Hibana.VerifiedCodec) deployment.codecs primary.codecs →
+            @Eq.{1} Bool (artifact.check primary.session primary.roleCount primary.choreo) true →
+              Hibana.PreparedKernelRefinement kernel primary.session primary.roleCount primary.choreo →
+                Hibana.ProductionOwnerEvidence OwnerVerified artifact kernel →
+                  profile.Holds deployment.carrier deployment.abstraction Fairness →
+                    Hibana.AssumptionIndexedProjectionProductionRefinement OwnerVerified profile Fairness primary family
+                      deployment artifact kernel entries
 @Hibana.assumption_indexed_static_cross_tool_production_refinement : ∀
   {OwnerVerified : Hibana.ProductionKernelOwner → Hibana.PreparedKernelSemantics → Prop}
   {profile : Hibana.CarrierProfile} {Fairness : Prop} {primary : Hibana.VerifiedProtocolMember}
@@ -9654,6 +9848,12 @@ Hibana.causal_scope_masks_cancel_for_nonparticipants : ∀ (facts leftSeed right
     state.PrefixClosed expected (expected event) →
       Iff (@Eq.{1} Bool (@List.all.{0} Nat actual state.done) true)
         (@Eq.{1} Bool (@List.all.{0} Nat (expected event) state.done) true)
+Hibana.checked_projection_deployments_are_exact : ∀ (members : List.{0} Hibana.ProtocolProjectionMember)
+  (entries : List.{0} Hibana.StaticDeploymentEntry),
+  @Eq.{1} Bool (Hibana.checkProjectionDeployments members entries) true →
+    Hibana.ProjectionDeploymentsExact members entries
+@Hibana.checked_projection_family_covers_capabilities : ∀ {family : List.{1} Hibana.VerifiedProjectionMember},
+  @Eq.{1} Bool (Hibana.checkProjectionFamilyCapabilities family) true → Hibana.ProjectionFamilyCapabilityCoverage family
 @Hibana.checked_ready_owned_send_and_acceptance_name_the_same_action : ∀ {image : Hibana.RustDescriptorImage}
   {choreo : Hibana.Choreo} {data : Hibana.DecodedActorOrder} {path : Hibana.EndpointDelegation.NormalizedPath}
   {transfer target : Hibana.DecodedActorRow} {loan intended : Hibana.EndpointDelegation.Binding}
@@ -13335,6 +13535,15 @@ Hibana.parallel_join_remains_required_after_ancestors : ∀ (regions : List.{0} 
 @Hibana.peer_close_is_observable_after_fifo_drain : ∀ {state : Hibana.TransportState},
   @Eq.{1} Nat state.delivered (@List.length.{0} Hibana.TransportFrame state.frames) →
     @Eq.{1} Hibana.TransportPoll state.closePeer.pollReceive Hibana.TransportPoll.peerClosed
+Hibana.peer_decoding_exact_iff_encodings_agree : ∀ (sender receiver : Hibana.VerifiedCodec)
+  (translate : sender.Payload → receiver.Payload),
+  Iff
+    (∀ (value : sender.Payload),
+      @Eq.{1} (Option.{0} receiver.Payload)
+        (@Hibana.CodecImplementation.decode receiver.Payload receiver.implementation
+          (@Hibana.CodecImplementation.encode sender.Payload sender.implementation value))
+        (@some.{0} receiver.Payload (translate value)))
+    (Hibana.PeerEncodingsAgree sender receiver translate)
 @Hibana.pending_source_use_prevents_live_view_retirement : ∀ {sample : Hibana.ViewRetirementObservation}
   {image : Hibana.RustDescriptorImage} {choreo : Hibana.Choreo} {data : Hibana.DecodedActorOrder}
   {path : Hibana.EndpointDelegation.NormalizedPath} {row : Hibana.DecodedActorRow}
@@ -13359,6 +13568,13 @@ Hibana.parallel_join_remains_required_after_ancestors : ∀ (regions : List.{0} 
               @Eq.{1} Bool (Hibana.sourceActionRequiresView sample.view binding row.actionId.side) true →
                 @Eq.{1} Bool (sample.before.doneState.done row.eventId) false →
                   @Ne.{1} (Option.{0} Hibana.SessionFault) sample.after.fault (@none.{0} Hibana.SessionFault)
+@Hibana.physical_fast_certificate_handoffs_sound : ∀ {d : Hibana.ExactDescriptorCertificate},
+  @Eq.{1} Bool d.physicalFastCheck true → d.image.PlainRollHandoffsExact
+@Hibana.physical_fast_certificate_sound : ∀ {d : Hibana.ExactDescriptorCertificate},
+  @Eq.{1} Bool d.physicalFastCheck true → And (@Eq.{1} Bool d.physicalFastDomain true) d.PhysicalRefines
+@Hibana.physical_verified_protocol_all_roles : ∀ {s n : Nat} {ch : Hibana.Choreo}
+  {c : Hibana.VerifiedProtocolCertificate},
+  @Eq.{1} Bool (c.physicalFastCheck s n ch) true → c.PhysicalAllRolesRefine s n ch
 Hibana.poisoned_callback_reentry_cannot_publish : ∀ (cause : Hibana.SessionFault),
   @Eq.{1} Bool (Hibana.SessionGenerationState.poisoned cause).publicationPermitted false
 @Hibana.poisoned_generation_aborts_lease_publication : ∀ {state : Hibana.LeaseAllocatorState}
@@ -15347,6 +15563,28 @@ Hibana.route_join_one_sided_handoff_rejected : @Eq.{1} Bool
             (@List.nil.{0} Hibana.ConflictArm))
           selected)
         (@none.{0} (Nat → Option.{0} Hibana.RouteArm))
+Hibana.route_visit_exclusion_preserves_assignments : ∀ (source : Hibana.CanonicalProgramSource) (scope arm : Nat)
+  (selected : Nat → Option.{0} Nat),
+  have excluded := fun row =>
+    @Option.any.{0} Nat
+      (fun choice =>
+        @bne.{0} Nat (@instBEqOfDecidableEq.{0} Nat instDecidableEqNat) choice
+          (@HMod.hMod.{0, 0, 0} Nat Nat Nat (@instHMod.{0} Nat Nat.instMod) row
+            (@OfNat.ofNat.{0} Nat (nat_lit 2) (instOfNatNat (nat_lit 2)))))
+      (selected
+        (@HDiv.hDiv.{0, 0, 0} Nat Nat Nat (@instHDiv.{0} Nat Nat.instDiv) row
+          (@OfNat.ofNat.{0} Nat (nat_lit 2) (instOfNatNat (nat_lit 2)))));
+  @Eq.{1} Bool (@List.any.{0} Nat (Hibana.canonicalRouteCommitChain✝ source scope arm) excluded)
+    (@List.any.{0} Nat
+      (Hibana.canonicalRouteCommitChainFrom✝ source
+        (@HAdd.hAdd.{0, 0, 0} Nat Nat Nat (@instHAdd.{0} Nat instAddNat)
+          (@List.length.{0} Hibana.DecodedRouteResolver source.resolvers)
+          (@OfNat.ofNat.{0} Nat (nat_lit 1) (instOfNatNat (nat_lit 1))))
+        (@HAdd.hAdd.{0, 0, 0} Nat Nat Nat (@instHAdd.{0} Nat instAddNat)
+          (@HMul.hMul.{0, 0, 0} Nat Nat Nat (@instHMul.{0} Nat instMulNat) scope
+            (@OfNat.ofNat.{0} Nat (nat_lit 2) (instOfNatNat (nat_lit 2))))
+          arm))
+      excluded)
 @Hibana.runtime_ambiguous_receive_transition_preserves_global_invariant : ∀
   {certificate : Hibana.RuntimeTransitionCertificate} {session roleCount reporter : Nat} {choreo : Hibana.Choreo}
   {config : Hibana.GlobalConfig},
@@ -15870,6 +16108,10 @@ Hibana.source_candidate_without_retained_completion_is_current : ∀ (image : Hi
                                 (@Prod.mk.{0, 0} Nat Hibana.EndpointDelegation.Binding event binding))
                         run.bindings)
                       (@some.{0} (List.{0} (Prod.{0, 0} Nat Hibana.EndpointDelegation.Binding)) path.bindings)))))
+Hibana.source_checked_projection_member_has_logical_progress : ∀ (m : Hibana.ProtocolProjectionMember),
+  @Eq.{1} Bool m.sourceCheck true →
+    And (Hibana.GlobalSemanticallyUnstuck m.session m.roleCount m.choreo)
+      (Hibana.DistributedSemanticallyUnstuck m.session m.roleCount m.choreo)
 @Hibana.source_checked_receipt_keeps_its_value_until_ready_handoff_or_fault : ∀ {sample : Hibana.ActorCommitObservation}
   {image : Hibana.RustDescriptorImage} {choreo : Hibana.Choreo} {wire : Hibana.OwnedWireObservation} {session : Nat}
   {facts : Hibana.OwnedCommitFacts},

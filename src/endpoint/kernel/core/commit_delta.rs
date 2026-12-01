@@ -397,6 +397,54 @@ where
         Ok(())
     }
 
+    fn preflight_fresh_route_epochs(
+        &self,
+        delta: &CommitDelta,
+        body: Option<ScopeId>,
+        fresh_start: Option<usize>,
+    ) -> Result<(), CursorInvariantError> {
+        let Some(start) = fresh_start else {
+            return Ok(());
+        };
+        let cursor = &self.progress.cursor;
+        if !cursor.has_borrow_epochs() {
+            return Ok(());
+        }
+        let path = delta.selected_routes();
+        let body = body.map(|scope| {
+            let entry = delta
+                .event()
+                .and_then(|event| cursor.node_index_for_relocatable_step(event.progress_step()));
+            (scope, entry)
+        });
+        // A validated root-first path contains each scope once. Before its own
+        // turn, earlier rows may clear its old arm but cannot select a new one.
+        let routes = (start..path.len()).filter_map(|idx| {
+            let row = crate::invariant_some(path.get(cursor, idx));
+            let scope = row.scope();
+            let arm = self.selected_arm_for_scope(scope)?;
+            if !cursor.route_scope_reentry(scope) {
+                return None;
+            }
+            if let Some((body_scope, Some(entry))) = body
+                && cursor.reset_entry_blocks_route(
+                    body_scope,
+                    entry,
+                    scope,
+                    arm,
+                    &mut |candidate| self.selected_arm_for_scope(candidate),
+                )
+            {
+                return None;
+            }
+            Some((scope, arm))
+        });
+        if !cursor.reentry_epoch_budget(body, routes) {
+            return Err(CursorInvariantError::INVARIANT);
+        }
+        Ok(())
+    }
+
     #[inline(always)]
     pub(in crate::endpoint::kernel) fn prepare_commit_delta(
         &mut self,
@@ -404,6 +452,7 @@ where
     ) -> Result<PreparedCommitDelta, CursorInvariantError> {
         let body_reentry = self.preflight_commit_delta(&delta)?;
         let fresh_route_start = self.fresh_route_suffix_start(&delta)?;
+        self.preflight_fresh_route_epochs(&delta, body_reentry, fresh_route_start)?;
         let selected_routes = self
             .progress
             .route_commit_rows
@@ -435,6 +484,7 @@ where
         self.preflight_selected_route_rows(&delta)?;
         self.preflight_lane_relocation(delta.lane_relocation())?;
         let fresh_route_start = self.fresh_route_suffix_start(&delta)?;
+        self.preflight_fresh_route_epochs(&delta, body_reentry, fresh_route_start)?;
         let selected_routes = self
             .progress
             .route_commit_rows

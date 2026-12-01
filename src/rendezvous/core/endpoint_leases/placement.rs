@@ -31,39 +31,20 @@ where
     ) -> Result<usize, ResourceScope> {
         let (slab_ptr, slab_len) = self.slab_ptr_and_len();
         let base = slab_ptr as usize;
-        let slot_count = self.endpoint_lease_slot_count();
         let mut candidate_end = slab_len;
         loop {
-            let mut best_idx = None;
-            let mut best_offset = 0usize;
-            let mut idx = 0usize;
-            while idx < slot_count {
-                let slot = crate::invariant_some(self.endpoint_lease_slot_by_index(idx));
-                let offset = slot.offset as usize;
-                if slot.is_occupied() && offset < candidate_end && offset >= best_offset {
-                    best_offset = offset;
-                    best_idx = Some(idx);
-                }
-                idx += 1;
-            }
-            let gap_start = match best_idx {
-                Some(idx) => {
-                    let slot = crate::invariant_some(self.endpoint_lease_slot_by_index(idx));
-                    crate::invariant_some((slot.offset as usize).checked_add(slot.len as usize))
-                }
-                None => floor,
-            };
+            let occupied = self.last_occupied_range(candidate_end);
+            let gap_start = occupied.as_ref().map_or(floor, |span| span.end);
             if let Some(offset) =
                 endpoint_offset_in_gap(base, gap_start, candidate_end, bytes, align)
                 && offset >= floor
             {
                 return Ok(offset);
             }
-            let Some(idx) = best_idx else {
+            let Some(previous) = occupied else {
                 return Err(ResourceScope::EndpointLease);
             };
-            candidate_end =
-                crate::invariant_some(self.endpoint_lease_slot_by_index(idx)).offset as usize;
+            candidate_end = previous.start;
         }
     }
 }

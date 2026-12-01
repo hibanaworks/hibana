@@ -12,6 +12,51 @@ fn direction_index_matches_full_scans_for_every_subrange() {
 }
 
 #[test]
+fn direction_index_rebuilds_self_rows_in_reused_storage() {
+    let mut storage = [super::Direction::EMPTY; 5];
+    let mut homogeneous = [false; 5];
+    let mut previous = EffList::<5>::new();
+    for _ in 0..5 {
+        previous.push_event_mut(event(0, 255));
+    }
+    let index = super::ReceiveDirectionIndex::new(&previous, &mut storage, &mut homogeneous);
+    assert_eq!(index.homogeneous_rows(), &[true; 5]);
+
+    let mut current = EffList::<5>::new();
+    for (from, to) in [(255, 255), (0, 1), (2, 1), (0, 255), (0, 0)] {
+        current.push_event_mut(event(from, to));
+    }
+    let index = super::ReceiveDirectionIndex::new(&current, &mut storage, &mut homogeneous);
+    assert_eq!(
+        index.homogeneous_rows(),
+        &[false, false, false, true, false]
+    );
+}
+
+#[test]
+fn direction_index_rebuilds_from_dirty_storage_across_lengths() {
+    let mut storage = [super::Direction::EMPTY; 2];
+    let mut homogeneous = [true; 2];
+    let empty = EffList::<0>::new();
+    let index = super::ReceiveDirectionIndex::new(&empty, &mut storage, &mut homogeneous);
+    assert!(index.homogeneous_rows().is_empty());
+
+    let mut short = EffList::<1>::new();
+    short.push_event_mut(event(255, 255));
+    let index = super::ReceiveDirectionIndex::new(&short, &mut storage, &mut homogeneous);
+    assert_eq!(index.homogeneous_rows(), &[false]);
+
+    let mut full = EffList::<2>::new();
+    full.push_event_mut(event(0, 255));
+    full.push_event_mut(event(0, 0));
+    let index = super::ReceiveDirectionIndex::new(&full, &mut storage, &mut homogeneous);
+    assert_eq!(index.homogeneous_rows(), &[true, false]);
+
+    let index = super::ReceiveDirectionIndex::new(&empty, &mut storage, &mut homogeneous);
+    assert!(index.homogeneous_rows().is_empty());
+}
+
+#[test]
 fn refreshed_receiver_groups_match_independent_subrange_scans() {
     let mut events = EffList::<8>::new();
     for (from, to, lane) in [

@@ -432,7 +432,7 @@ impl LocalNode {
         }
     }
 
-    #[cfg(all(test, hibana_repo_tests))]
+    #[cfg(all(test, any(hibana_repo_tests, hibana_generated_protocols)))]
     #[inline(never)]
     const fn decode_route_arm(raw: u8) -> Option<u8> {
         match Self::decode_optional_route_arm_raw(raw) {
@@ -573,13 +573,13 @@ impl LocalNode {
         self.next
     }
 
-    #[cfg(all(test, hibana_repo_tests))]
+    #[cfg(all(test, any(hibana_repo_tests, hibana_generated_protocols)))]
     #[inline(always)]
     pub(crate) const fn scope(&self) -> ScopeId {
         self.scope
     }
 
-    #[cfg(all(test, hibana_repo_tests))]
+    #[cfg(all(test, any(hibana_repo_tests, hibana_generated_protocols)))]
     #[inline(always)]
     pub(crate) const fn route_arm(&self) -> Option<u8> {
         Self::decode_route_arm(self.route_arm_raw)

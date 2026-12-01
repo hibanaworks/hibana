@@ -17,7 +17,7 @@ pub(crate) struct SendCommitPlan<'rv> {
 
 pub(crate) struct PendingSendIo<'r> {
     pub(in crate::endpoint::kernel) lane: Lane,
-    pub(in crate::endpoint::kernel) transport: lane_port::PendingSend,
+    pub(in crate::endpoint::kernel) transport: lane_port::PendingSend<'r>,
     pub(in crate::endpoint::kernel) commit_plan: Option<SendCommitPlan<'r>>,
 }
 
@@ -194,9 +194,9 @@ where
         crate::runtime_core::layout::add(port_slots_offset, port_slots_bytes),
         guard_slots_align,
     );
-    let operation_slots_align = core::mem::align_of::<Option<super::ResidentOperation<'r>>>();
+    let operation_slots_align = core::mem::align_of::<super::ResidentOperation<'r>>();
     let operation_slots_bytes = crate::runtime_core::layout::mul(
-        core::mem::size_of::<Option<super::ResidentOperation<'r>>>(),
+        core::mem::size_of::<super::ResidentOperation<'r>>(),
         lane_slot_count,
     );
     let operation_slots_offset = crate::runtime_core::layout::align_up(

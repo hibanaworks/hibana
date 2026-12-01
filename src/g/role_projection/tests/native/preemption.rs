@@ -6,16 +6,10 @@ use crate::endpoint::proof_snapshot::{ViewTagObservation, view_tag};
 use core::{cell::Cell, future::poll_fn, pin::Pin};
 use std::{cell::RefCell, time::Instant};
 
-pub(super) type Global = g::Seq<
-    g::Send<0, 1, Loan>,
-    g::Seq<
-        g::Send<10, 1, Read>,
-        g::Seq<
-            g::Send<1, 10, Value>,
-            g::Seq<g::Send<1, 0, Loan>, g::Seq<g::Send<10, 0, Read>, g::Send<0, 10, Value>>>,
-        >,
-    >,
->;
+#[path = "preemption/program.rs"]
+mod program;
+use program::Global;
+
 const LANES: usize = g::ProgramProjection::<Global, 16>::SOURCE_EFF_LIST.len();
 const SID: SessionId = SessionId::new(9016);
 const WORKER: &str = "g::role_projection::tests::native::preemption::worker_process";

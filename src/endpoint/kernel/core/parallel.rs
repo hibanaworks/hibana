@@ -128,8 +128,7 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
         // This admission check runs before a fresh borrow starts, rather than
         // in the transport poll loop. Forgotten children cannot be overwritten
         // when Rust permits the parent borrow to end without running Drop.
-        self.operations.iter().enumerate().any(|(lane, slot)| {
-            let operation = crate::invariant_some(slot.as_ref());
+        self.operations.iter().enumerate().any(|(lane, operation)| {
             !core::ptr::eq(operation.state.get(), self.operation)
                 // SAFETY: the common cursor borrow excludes another mutable
                 // kernel, and the current operation cell was excluded above.
@@ -484,8 +483,7 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
             // must still belong to a borrowed fragment and cannot be stranded.
             return Ok(());
         };
-        let target =
-            crate::invariant_some(self.operations.get(region.lane(0)).and_then(Option::as_ref));
+        let target = crate::invariant_some(self.operations.get(region.lane(0)));
         let target = target.state.get();
         if core::ptr::eq(target, self.operation) {
             return Ok(());

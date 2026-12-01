@@ -2,10 +2,124 @@
 //! in its existing operation slots; no borrow can disappear during an I/O call.
 
 use super::{
-    OperationKernel, OperationRetirement, ResidentActor, ResidentView, Transport,
-    public_types::RetiredOperation,
+    OperationKernel, OperationRetirement, ResidentActor, ResidentOperation, ResidentView,
+    Transport, public_types::RetiredOperation,
 };
 use crate::endpoint::carrier::{OperationRegion, WaiterTransfer};
+
+use core::{cell::Cell, ptr::NonNull};
+
+type QueueHead<'r> = Cell<Option<NonNull<ResidentOperation<'r>>>>;
+
+fn containing(a: OperationRegion, b: OperationRegion) -> OperationRegion {
+    let left = a.bounds();
+    let right = b.bounds();
+    if right.start <= left.start && left.end <= right.end {
+        b
+    } else if left.start <= right.start && right.end <= left.end {
+        a
+    } else {
+        crate::invariant()
+    }
+}
+
+impl RetiredOperation {
+    fn single(role: u8, region: OperationRegion, kind: OperationRetirement) -> Self {
+        Self {
+            role,
+            region,
+            kind,
+            finish_after_release: None,
+        }
+    }
+
+    fn add(mut self, role: u8, region: OperationRegion, kind: OperationRetirement) -> Self {
+        use OperationRetirement::{Parallel, Release};
+        if role != self.role {
+            crate::invariant();
+        }
+        // Nested fragments share a first-lane slot. Only endings of nested
+        // fragments absorb one another. A future's ordinary cleanup is a
+        // separate obligation, even when the containing fragment is complete.
+        match (self.kind, kind) {
+            (Parallel, Parallel) | (Release, Release) => {
+                self.region = containing(self.region, region);
+            }
+            (Parallel, Release) => {
+                self.finish_after_release = Some(self.region);
+                self.region = region;
+                self.kind = Release;
+            }
+            (Release, Parallel) => {
+                self.finish_after_release = Some(match self.finish_after_release {
+                    None => region,
+                    Some(outer) => containing(outer, region),
+                });
+            }
+        }
+        if let Some(outer) = self.finish_after_release {
+            let child = self.region.bounds();
+            let parent = outer.bounds();
+            if !(parent.start <= child.start && child.end <= parent.end) {
+                crate::invariant();
+            }
+        }
+        self
+    }
+}
+
+impl<'r> ResidentOperation<'r> {
+    fn enqueue(
+        &self,
+        head: &QueueHead<'r>,
+        role: u8,
+        region: OperationRegion,
+        kind: OperationRetirement,
+    ) {
+        if let Some(previous) = self.retired.get() {
+            self.retired.set(Some(previous.add(role, region, kind)));
+        } else {
+            self.retired
+                .set(Some(RetiredOperation::single(role, region, kind)));
+            self.retired_next
+                .set(head.replace(Some(NonNull::from(self))));
+        }
+    }
+
+    fn unlink<'a>(
+        &'a self,
+        head: &'a QueueHead<'r>,
+        record: RetiredOperation,
+    ) -> FinishAfterRelease<'a, 'r> {
+        head.set(self.retired_next.take());
+        self.retired.set(None);
+        FinishAfterRelease {
+            head,
+            slot: self,
+            role: record.role,
+            region: record.finish_after_release,
+        }
+    }
+}
+
+// Keep the unfinished parent off the queue while cleanup has this slot
+// mutably borrowed. A callback may reconcile other slots or unwind. In either
+// case the next drain must still check completion of the parent fragment.
+struct FinishAfterRelease<'a, 'r> {
+    head: &'a QueueHead<'r>,
+    slot: &'a ResidentOperation<'r>,
+    role: u8,
+    region: Option<OperationRegion>,
+}
+
+impl Drop for FinishAfterRelease<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(region) = self.region {
+            self.slot
+                .enqueue(self.head, self.role, region, OperationRetirement::Parallel);
+        }
+    }
+}
 
 impl<'r, T: Transport + 'r> ResidentActor<'r, T> {
     pub(crate) fn defer_operation(
@@ -20,37 +134,11 @@ impl<'r, T: Transport + 'r> ResidentActor<'r, T> {
             crate::invariant();
         }
         let operation = crate::invariant_some(view.operation(region.lane(view.primary_lane)));
-        let retired = RetiredOperation {
-            role: view.public_header.role(),
+        operation.enqueue(
+            &self.context.retired_operations,
+            view.public_header.role(),
             region,
             kind,
-        };
-        if let Some(previous) = operation.retired.get() {
-            // Nested borrows can retire the same first-lane slot before the
-            // current callback returns. Keep their containing source interval.
-            let outer = previous.region.bounds();
-            let inner = region.bounds();
-            if previous.role != retired.role {
-                crate::invariant();
-            }
-            if previous.kind == OperationRetirement::Parallel
-                && kind == OperationRetirement::Release
-            {
-                if !(outer.start <= inner.start && inner.end <= outer.end) {
-                    crate::invariant();
-                }
-            } else if inner.start <= outer.start && outer.end <= inner.end {
-                operation.retired.set(Some(retired));
-            } else if !(outer.start <= inner.start && inner.end <= outer.end) {
-                crate::invariant();
-            }
-            return;
-        }
-        operation.retired.set(Some(retired));
-        operation.retired_next.set(
-            self.context
-                .retired_operations
-                .replace(Some(core::ptr::NonNull::from(operation))),
         );
     }
 
@@ -63,10 +151,7 @@ impl<'r, T: Transport + 'r> ResidentActor<'r, T> {
                 let view = crate::invariant_some(self.views.get(retired.role));
                 let mut waiters = WaiterTransfer::empty();
                 let Some(()) = self.try_with_kernel(view, retired.region, |kernel| {
-                    self.context
-                        .retired_operations
-                        .set(operation.retired_next.take());
-                    operation.retired.set(None);
+                    let _finish = operation.unlink(&self.context.retired_operations, retired);
                     kernel.finish_retired_operation(retired.kind, &mut waiters);
                 }) else {
                     return false;
@@ -117,11 +202,8 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
                 if core::ptr::eq(operation.state.get(), self.operation) {
                     crate::invariant();
                 }
-                self.context
-                    .retired_operations
-                    .set(operation.retired_next.take());
-                operation.retired.set(None);
                 let mut waiters = WaiterTransfer::empty();
+                let finish = operation.unlink(&self.context.retired_operations, retired);
                 {
                     let io = if core::ptr::eq(&view.public_header, self.public_header) {
                         &mut *self.io
@@ -139,13 +221,14 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
                         // SAFETY: the queued operation is distinct from the
                         // current one, under the common cursor borrow.
                         operation: unsafe { &mut *operation.state.get() },
-                        operations: &view.operations,
+                        operations: view.operations.as_slice(),
                         views: self.views,
                         region: retired.region,
                         held: self.held,
                     };
                     sibling.finish_retired_operation(retired.kind, &mut waiters);
                 }
+                drop(finish);
                 drop(waiters);
             } else if let Some(ptr) = self.context.retired_views.get() {
                 // SAFETY: only this actor's pinned view records enter this queue.
@@ -169,7 +252,7 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
                         // SAFETY: this is a distinct view's operation cell;
                         // the common cursor borrow is retained.
                         operation: unsafe { &mut *operation.state.get() },
-                        operations: &view.operations,
+                        operations: view.operations.as_slice(),
                         views: self.views,
                         region: OperationRegion::WHOLE,
                         held: None,
@@ -183,5 +266,44 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
             }
             reconciled = true;
         }
+    }
+}
+
+#[cfg(all(test, hibana_repo_tests))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_nested_finish_survives_unwind_and_callback_insertions() {
+        let slot = ResidentOperation::new();
+        let sibling = ResidentOperation::new();
+        let head = Cell::new(None);
+        let child = OperationRegion::parallel(3, 5, 1).unwrap();
+        let parent = OperationRegion::parallel(2, 8, 1).unwrap();
+        let outer = OperationRegion::parallel(1, 9, 1).unwrap();
+        let other = OperationRegion::parallel(10, 12, 2).unwrap();
+        slot.enqueue(&head, 0, child, OperationRetirement::Release);
+        slot.enqueue(&head, 0, parent, OperationRetirement::Parallel);
+        let record = slot.retired.get().unwrap();
+        assert!(record.kind == OperationRetirement::Release);
+        assert_eq!(record.region, child);
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _pending = slot.unlink(&head, record);
+            assert!(head.get().is_none());
+            sibling.enqueue(&head, 0, other, OperationRetirement::Parallel);
+            slot.enqueue(&head, 0, outer, OperationRetirement::Parallel);
+            panic!("simulated cleanup callback unwind");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(head.get(), Some(NonNull::from(&slot)));
+        let next = slot.retired.get().unwrap();
+        assert!(next.kind == OperationRetirement::Parallel);
+        assert_eq!(next.region, outer);
+        assert!(next.finish_after_release.is_none());
+        drop(slot.unlink(&head, next));
+        assert_eq!(head.get(), Some(NonNull::from(&sibling)));
+        drop(sibling.unlink(&head, sibling.retired.get().unwrap()));
+        assert!(head.get().is_none());
     }
 }

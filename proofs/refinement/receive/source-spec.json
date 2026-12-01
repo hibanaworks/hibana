@@ -1,0 +1,234 @@
+{
+  "functions": {
+    "closing": {
+      "signature": "fn lifecycle::<impl at src/endpoint/carrier/lifecycle.rs:47:1: 47:48>::drop(_1: &mut ClosingViews<'_, T>) -> () {",
+      "blocks": {
+        "0": {
+          "cleanup": false,
+          "lines": [
+            "_3 = &((*_1).0: core::ptr::NonNull<endpoint::kernel::core::public_types::ResidentActor<'_, T>>);",
+            "_2 = NonNull::<kernel::core::public_types::ResidentActor<'_, T>>::as_ref::<'_>(move _3) -> [return: bb1, unwind continue];"
+          ]
+        },
+        "1": {
+          "cleanup": false,
+          "lines": [
+            "_4 = copy ((*_1).3: bool);",
+            "switchInt(move _4) -> [0: bb3, otherwise: bb2];"
+          ]
+        },
+        "2": {
+          "cleanup": false,
+          "lines": [
+            "_5 = kernel::core::retirement::<impl kernel::core::public_types::ResidentActor<'_, T>>::drain_retirements(copy _2) -> [return: bb3, unwind continue];"
+          ]
+        },
+        "3": {
+          "cleanup": false,
+          "lines": [
+            "_8 = &(((*_2).1: endpoint::kernel::core::public_types::ActorContext<'_, T>).7: core::cell::Cell<u16>);",
+            "_7 = Cell::<u16>::get(move _8) -> [return: bb4, unwind continue];"
+          ]
+        },
+        "4": {
+          "cleanup": false,
+          "lines": [
+            "_6 = Ne(move _7, const 0_u16);",
+            "switchInt(move _6) -> [0: bb5, otherwise: bb9];"
+          ]
+        },
+        "5": {
+          "cleanup": false,
+          "lines": [
+            "_12 = &((*_2).2: core::cell::RefCell<core::mem::MaybeUninit<endpoint::kernel::core::public_types::ActorProgress>>);",
+            "_11 = RefCell::<MaybeUninit<kernel::core::public_types::ActorProgress>>::try_borrow_mut(move _12) -> [return: bb6, unwind continue];"
+          ]
+        },
+        "6": {
+          "cleanup": false,
+          "lines": [
+            "_10 = &_11;",
+            "_9 = Result::<RefMut<'_, MaybeUninit<kernel::core::public_types::ActorProgress>>, BorrowMutError>::is_err(move _10) -> [return: bb7, unwind: bb23];"
+          ]
+        },
+        "7": {
+          "cleanup": false,
+          "lines": [
+            "switchInt(move _9) -> [0: bb10, otherwise: bb8];"
+          ]
+        },
+        "8": {
+          "cleanup": false,
+          "lines": [
+            "drop(_11) -> [return: bb9, unwind continue];"
+          ]
+        },
+        "9": {
+          "cleanup": false,
+          "lines": [
+            "_14 = &(((*_2).1: endpoint::kernel::core::public_types::ActorContext<'_, T>).6: core::cell::Cell<bool>);",
+            "_13 = Cell::<bool>::set(move _14, const false) -> [return: bb20, unwind continue];"
+          ]
+        },
+        "10": {
+          "cleanup": false,
+          "lines": [
+            "drop(_11) -> [return: bb11, unwind continue];"
+          ]
+        },
+        "11": {
+          "cleanup": false,
+          "lines": [
+            "_15 = &((*_2).1: endpoint::kernel::core::public_types::ActorContext<'_, T>);",
+            "_17 = &((*_15).4: core::cell::Cell<u32>);",
+            "_16 = Cell::<u32>::replace(move _17, const 0_u32) -> [return: bb12, unwind continue];"
+          ]
+        },
+        "12": {
+          "cleanup": false,
+          "lines": [
+            "_19 = &((*_15).10: core::cell::Cell<endpoint::kernel::core::public_types::PublicSlotOwnership>);",
+            "_20 = kernel::core::public_types::PublicSlotOwnership::Borrowed;",
+            "_18 = Cell::<kernel::core::public_types::PublicSlotOwnership>::replace(move _19, move _20) -> [return: bb13, unwind continue];"
+          ]
+        },
+        "13": {
+          "cleanup": false,
+          "lines": [
+            "_23 = &_18;",
+            "_24 = const <endpoint::carrier::lifecycle::ClosingViews<'_, T> as core::ops::Drop>::drop::promoted[0];",
+            "_22 = <kernel::core::public_types::PublicSlotOwnership as PartialEq>::eq(move _23, move _24) -> [return: bb14, unwind continue];"
+          ]
+        },
+        "14": {
+          "cleanup": false,
+          "lines": [
+            "_26 = &_16;",
+            "_25 = {closure@src/endpoint/carrier/lifecycle.rs:65:68: 65:70} { context: copy _15, generation: move _26 };",
+            "_21 = core::bool::<impl bool>::then::<PublishedSlot<'_, T>, {closure@src/endpoint/carrier/lifecycle.rs:65:68: 65:70}>(move _22, move _25) -> [return: bb15, unwind continue];"
+          ]
+        },
+        "15": {
+          "cleanup": false,
+          "lines": [
+            "_28 = &mut ((*_1).1: core::option::Option<rendezvous::core::access_state::EndpointOperationLease<'_>>);",
+            "_27 = Option::<EndpointOperationLease<'_>>::take(move _28) -> [return: bb16, unwind: bb22];"
+          ]
+        },
+        "16": {
+          "cleanup": false,
+          "lines": [
+            "_31 = copy ((*_1).0: core::ptr::NonNull<endpoint::kernel::core::public_types::ResidentActor<'_, T>>);",
+            "_30 = NonNull::<kernel::core::public_types::ResidentActor<'_, T>>::as_ptr(move _31) -> [return: bb17, unwind: bb21];"
+          ]
+        },
+        "17": {
+          "cleanup": false,
+          "lines": [
+            "_29 = drop_in_place::<kernel::core::public_types::ResidentActor<'_, T>>(move _30) -> [return: bb18, unwind: bb21];"
+          ]
+        },
+        "18": {
+          "cleanup": false,
+          "lines": [
+            "drop(_27) -> [return: bb19, unwind: bb22];"
+          ]
+        },
+        "19": {
+          "cleanup": false,
+          "lines": [
+            "drop(_21) -> [return: bb20, unwind continue];"
+          ]
+        },
+        "20": {
+          "cleanup": false,
+          "lines": [
+            "return;"
+          ]
+        },
+        "21": {
+          "cleanup": true,
+          "lines": [
+            "drop(_27) -> [return: bb22, unwind terminate(cleanup)];"
+          ]
+        },
+        "22": {
+          "cleanup": true,
+          "lines": [
+            "drop(_21) -> [return: bb24, unwind terminate(cleanup)];"
+          ]
+        },
+        "23": {
+          "cleanup": true,
+          "lines": [
+            "drop(_11) -> [return: bb24, unwind terminate(cleanup)];"
+          ]
+        },
+        "24": {
+          "cleanup": true,
+          "lines": [
+            "resume;"
+          ]
+        }
+      }
+    },
+    "owned_eq": {
+      "signature": "fn kernel::core::public_types::<impl at src/endpoint/kernel/core/public_types.rs:13:30: 13:39>::eq(_1: &kernel::core::public_types::PublicSlotOwnership, _2: &kernel::core::public_types::PublicSlotOwnership) -> bool {",
+      "blocks": {
+        "0": {
+          "cleanup": false,
+          "lines": [
+            "_3 = discriminant((*_1));",
+            "_4 = discriminant((*_2));",
+            "_0 = Eq(move _3, move _4);",
+            "return;"
+          ]
+        }
+      }
+    },
+    "slot_builder": {
+      "signature": "fn lifecycle::<impl at src/endpoint/carrier/lifecycle.rs:47:1: 47:48>::drop::{closure#0}(_1: {closure@src/endpoint/carrier/lifecycle.rs:65:68: 65:70}) -> PublishedSlot<'_, T> {",
+      "blocks": {
+        "0": {
+          "cleanup": false,
+          "lines": [
+            "_7 = no_retag copy (_1.0: &endpoint::kernel::core::public_types::ActorContext<'_, T>);",
+            "_3 = &((*_7).11: endpoint::session::SessionCtx<'_, T>);",
+            "_2 = SessionCtx::<'_, T>::cluster(move _3) -> [return: bb1, unwind continue];"
+          ]
+        },
+        "1": {
+          "cleanup": false,
+          "lines": [
+            "_8 = no_retag copy (_1.0: &endpoint::kernel::core::public_types::ActorContext<'_, T>);",
+            "_4 = copy ((*_8).2: session::types::RendezvousId);",
+            "_9 = no_retag copy (_1.0: &endpoint::kernel::core::public_types::ActorContext<'_, T>);",
+            "_5 = copy ((*_9).3: rendezvous::core::EndpointLeaseId);",
+            "_10 = no_retag copy (_1.1: &u32);",
+            "_6 = copy (*_10);",
+            "_0 = PublishedSlot::<'_, T> { cluster: copy _2, rendezvous: move _4, slot: move _5, generation: move _6 };",
+            "return;"
+          ]
+        }
+      }
+    },
+    "cluster": {
+      "signature": "fn endpoint::session::<impl at src/endpoint/session.rs:19:1: 21:18>::cluster(_1: &SessionCtx<'_, T>) -> &session_cluster_ops::SessionCluster<'_, T> {",
+      "blocks": {
+        "0": {
+          "cleanup": false,
+          "lines": [
+            "_2 = &((*_1).0: core::ptr::NonNull<session::cluster::core::session_cluster_ops::SessionCluster<'_, T>>);",
+            "_0 = NonNull::<session_cluster_ops::SessionCluster<'_, T>>::as_ref::<'_>(move _2) -> [return: bb1, unwind continue];"
+          ]
+        },
+        "1": {
+          "cleanup": false,
+          "lines": [
+            "return;"
+          ]
+        }
+      }
+    }
+  }
+}

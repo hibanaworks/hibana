@@ -72,22 +72,12 @@ fn parse_rustc_minor_version(version: &str) -> Option<u32> {
 const RUSTC_1_95_STDERR_CASES: &[&str] = &[
     "tests/ui/g-self-send-non-unit.rs",
     "tests/ui/g-roleprogram-witness-mismatch.rs",
-    "tests/ui/g-route-controller-mismatch-after-prefix.rs",
-    "tests/ui/g-roll-route-cross-iteration-causality.rs",
-    "tests/ui/g-route-one-sided-observer.rs",
-    "tests/ui/g-route-passive-outbound-without-evidence.rs",
-    "tests/ui/g-route-roll-one-sided-observer.rs",
-    "tests/ui/g-par-ambiguous-endpoint-op.rs",
-    "tests/ui/g-roll-ambiguous-reentry-exit-outbound.rs",
-    "tests/ui/g-roll-late-reentry-outbound.rs",
-    "tests/ui/g-roll-role-erased-prefix.rs",
-    "tests/ui/g-route-passive-first-visible-ambiguous.rs",
-    "tests/ui/g-route-controller-mismatch.rs",
-    "tests/ui/g-route-resolved-cross-arm-distinct-senders.rs",
     "tests/ui/g-route-roll-before-resolve.rs",
-    "tests/ui/g-route-unprojectable.rs",
-    "tests/ui/g-typed-route-duplicate-label-project.rs",
     "tests/ui/resolver-decision-fn-removed.rs",
+    "tests/ui/g-message-without-wire-contract.rs",
+    "tests/ui/runtime-session-id-field-private.rs",
+    "tests/ui/runtime-ingress-evidence-private.rs",
+    "tests/ui/route-branch-double-recv.rs",
 ];
 
 fn compile_fail(t: &trybuild::TestCases, path: &'static str) {
@@ -95,16 +85,33 @@ fn compile_fail(t: &trybuild::TestCases, path: &'static str) {
 }
 
 struct StderrSwap {
+    _lock: std::fs::File,
     originals: Vec<(std::path::PathBuf, std::path::PathBuf, String)>,
 }
 
 impl StderrSwap {
-    fn for_rustc_1_95(rustc_minor: Option<u32>) -> Option<Self> {
-        if rustc_minor != Some(95) {
-            return None;
-        }
+    fn for_rustc_1_95(rustc_minor: Option<u32>) -> Self {
+        // All invocations sharing these fixtures must also share this lock, even
+        // if Cargo uses separate target directories for their build products.
+        let lock_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&lock_dir).expect("failed to create fixture lock directory");
+        let lock = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_dir.join("hibana-ui-fixtures.lock"))
+            .expect("failed to open fixture lock");
+        lock.lock().expect("failed to lock trybuild fixtures");
 
-        let mut originals = Vec::new();
+        let mut swap = Self {
+            _lock: lock,
+            originals: Vec::new(),
+        };
+        if rustc_minor != Some(95) {
+            return swap;
+        }
+        let mut prepared = Vec::new();
         for source in RUSTC_1_95_STDERR_CASES {
             let stem = source
                 .strip_prefix("tests/ui/")
@@ -118,25 +125,56 @@ impl StderrSwap {
             let replacement = std::fs::read_to_string(&versioned_path)
                 .expect("failed to read rustc 1.95 trybuild stderr");
             let replacement = replacement.replace("tests/ui-rustc-1-95/", "tests/ui/");
-            std::fs::write(&path, replacement).expect("failed to install rustc 1.95 stderr");
-            originals.push((path, versioned_path, original));
+            prepared.push((path, versioned_path, original, replacement));
         }
-
-        Some(Self { originals })
+        // A missing snapshot leaves every original intact. Once writes begin,
+        // the guard owns each successfully installed fixture until restoration.
+        for (path, versioned_path, original, replacement) in prepared {
+            install_snapshot(&path, &replacement).expect("failed to install rustc 1.95 stderr");
+            swap.originals.push((path, versioned_path, original));
+        }
+        swap
     }
+}
+
+fn install_snapshot(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let temp = path.with_extension(format!("stderr.{}.tmp", std::process::id()));
+    let result = std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp);
+    }
+    result
 }
 
 impl Drop for StderrSwap {
     fn drop(&mut self) {
-        let overwrite = std::env::var_os("TRYBUILD").is_some_and(|value| value == "overwrite");
+        let overwrite = !std::thread::panicking()
+            && std::env::var_os("TRYBUILD").is_some_and(|value| value == "overwrite");
+        let mut failure = None;
         for (path, versioned_path, original) in self.originals.drain(..).rev() {
             if overwrite {
-                let blessed = std::fs::read_to_string(&path)
-                    .expect("failed to read blessed rustc 1.95 stderr");
-                std::fs::write(versioned_path, blessed)
-                    .expect("failed to persist blessed rustc 1.95 stderr");
+                if let Err(error) = std::fs::read_to_string(&path)
+                    .and_then(|blessed| install_snapshot(&versioned_path, &blessed))
+                {
+                    failure.get_or_insert((versioned_path, error));
+                }
             }
-            std::fs::write(path, original).expect("failed to restore base trybuild stderr");
+            if let Err(error) = install_snapshot(&path, &original) {
+                failure.get_or_insert((path, error));
+            }
+        }
+        if let Some((path, error)) = failure {
+            if std::thread::panicking() {
+                eprintln!(
+                    "failed to restore trybuild fixture {}: {error}",
+                    path.display()
+                );
+            } else {
+                panic!(
+                    "failed to update trybuild fixture {}: {error}",
+                    path.display()
+                );
+            }
         }
     }
 }

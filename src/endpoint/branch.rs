@@ -88,6 +88,9 @@ impl<'e, 'r, const ROLE: u8> RawOfferFuture<'e, 'r, ROLE> {
 
     #[inline]
     pub(super) fn poll_raw(&mut self, cx: &mut Context<'_>) -> Poll<RecvResult<u8>> {
+        if self.endpoint.is_interrupted() {
+            return Poll::Ready(Err(crate::endpoint::RecvError::Interrupted));
+        }
         match *self.endpoint.metadata() {
             OfferFutureLease::Completed => crate::invariant(),
             OfferFutureLease::Rejected => {

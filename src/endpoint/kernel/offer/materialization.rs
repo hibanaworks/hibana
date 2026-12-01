@@ -67,7 +67,7 @@ where
             Ok(enabled) => enabled,
             Err(error) => {
                 let lane = frame.lane_idx();
-                let requeue = frame.requeue_on(self.port_for_lane(lane));
+                let requeue = frame.requeue_on(self.port_for_lane(lane), self.context.sid);
                 self.reconcile_retirements();
                 if let Some(kind) = self.session_fault() {
                     return Poll::Ready(Err(RecvError::SessionFault(kind)));
@@ -155,7 +155,7 @@ where
                 Err(error) => {
                     if let Some(frame) = frame {
                         let lane = frame.lane_idx();
-                        let requeue = frame.requeue_on(self.port_for_lane(lane));
+                        let requeue = frame.requeue_on(self.port_for_lane(lane), self.context.sid);
                         self.reconcile_retirements();
                         if let Some(kind) = self.session_fault() {
                             return Poll::Ready(Err(RecvError::SessionFault(kind)));

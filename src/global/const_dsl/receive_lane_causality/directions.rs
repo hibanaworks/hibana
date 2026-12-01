@@ -206,6 +206,8 @@ impl<'a> ReceiveDirectionIndex<'a> {
                 next[event] = first[atom.to as usize];
                 first[atom.to as usize] = event as u16;
                 receivers.insert(atom.to);
+            } else {
+                index.homogeneous[event] = false;
             }
         }
         while let Some(receiver) = receivers.pop_first() {

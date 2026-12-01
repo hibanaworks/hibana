@@ -154,10 +154,231 @@ fn expected_owners(theorem: &str) -> AuditResult<Names> {
         "generated theorem is not classified as native: {theorem}"
     ))
 }
+const SIGNED_CLAIMS: &[(&str, &str)] = &[
+    (
+        "generatedCyclicRollProjectionRole0ExactAccepted",
+        "generatedCyclicRollProjectionRole0SignedProjection",
+    ),
+    (
+        "generatedCyclicRollProjectionRole1ExactAccepted",
+        "generatedCyclicRollProjectionRole1SignedProjection",
+    ),
+    (
+        "generatedCyclicRollProjectionRole2ExactAccepted",
+        "generatedCyclicRollProjectionRole2SignedProjection",
+    ),
+    (
+        "generatedCyclicRollProjectionRole0ExactRefines",
+        "generatedCyclicRollProjectionRole0PhysicalRefines",
+    ),
+    (
+        "generatedCyclicRollProjectionRole1ExactRefines",
+        "generatedCyclicRollProjectionRole1PhysicalRefines",
+    ),
+    (
+        "generatedCyclicRollProjectionRole2ExactRefines",
+        "generatedCyclicRollProjectionRole2PhysicalRefines",
+    ),
+    (
+        "generatedCyclicRollVerifiedProtocolAccepted",
+        "generatedCyclicRollSignedProtocol",
+    ),
+    (
+        "generatedCyclicRollVerifiedProtocolAllRolesRefine",
+        "generatedCyclicRollPhysicalAllRolesRefine",
+    ),
+    (
+        "generatedVerifiedProtocolFamilyCapabilitiesAccepted",
+        "generatedProjectionFamilyCapabilitiesAccepted",
+    ),
+    (
+        "generated_verified_protocol_family_covers_core_capabilities",
+        "generated_projection_family_covers_core_capabilities",
+    ),
+    (
+        "generatedStaticDeploymentCertificateAccepted",
+        "generatedProjectionDeploymentsAccepted",
+    ),
+    (
+        "generated_static_deployment_certificate_refines_exact_family",
+        "generated_projection_deployments_refine_exact_family",
+    ),
+    (
+        "generatedMissingStaticDeploymentCertificateRejected",
+        "generatedMissingProjectionDeploymentRejected",
+    ),
+    (
+        "generatedExtraStaticDeploymentCertificateRejected",
+        "generatedExtraProjectionDeploymentRejected",
+    ),
+    (
+        "generatedCorruptStaticDeploymentCertificateRejected",
+        "generatedCorruptProjectionDeploymentRejected",
+    ),
+];
+
+/// Bound unchanged proof terms to the archived Rust artifact. A declaration
+/// extends through the next top-level declaration or emitted status command.
+fn source_theorem_blocks(source: &str) -> AuditResult<BTreeMap<String, &str>> {
+    let mut result = BTreeMap::new();
+    let mut current = None;
+    let mut p = 0;
+    for line in source.split_inclusive('\n') {
+        let head = line.strip_prefix("theorem ");
+        if head.is_some() || line.starts_with("def ") || line.starts_with("#eval ") {
+            if let Some((name, start)) = current.take() {
+                require(
+                    result.insert(name, &source[start..p]).is_none(),
+                    "duplicate historical declaration",
+                )?;
+            }
+            if let Some(rest) = head {
+                let name = rest.split_whitespace().next().ok_or("empty theorem name")?;
+                current = Some((name.to_owned(), p));
+            }
+        }
+        p += line.len();
+    }
+    if let Some((name, start)) = current {
+        require(
+            result.insert(name, &source[start..]).is_none(),
+            "duplicate last historical declaration",
+        )?;
+    }
+    Ok(result)
+}
+
+fn typed_blocks(surface: &str) -> AuditResult<BTreeMap<String, String>> {
+    let mut parts = BTreeMap::<String, String>::new();
+    let mut active = None;
+    for line in surface.split_inclusive('\n') {
+        let top = line.trim_start_matches('@');
+        if let Some((name, _)) = top.split_once(" :")
+            && name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            && !name.is_empty()
+        {
+            require(!parts.contains_key(name), "duplicate archived claim type")?;
+            active = Some(name.to_owned());
+        }
+        let n = active.as_ref().ok_or("missing claim type header")?;
+        parts.entry(n.clone()).or_default().push_str(line);
+    }
+    Ok(parts)
+}
+
+fn verify_retained_blocks<V: PartialEq>(
+    what: &str,
+    legacy: &BTreeMap<String, V>,
+    current: &BTreeMap<String, V>,
+) -> AuditResult<()> {
+    require(
+        legacy.len() == 490 && current.len() == 491,
+        format!("unexpected {what} inventory"),
+    )?;
+    let mut retained = 0;
+    for (n, v) in legacy {
+        if SIGNED_CLAIMS.iter().any(|pair| pair.0 == n) {
+            continue;
+        }
+        require(
+            current.get(n) == Some(v),
+            format!("changed original {what}: {n}"),
+        )?;
+        retained += 1;
+    }
+    require(
+        retained == 475,
+        format!("expected 475 unchanged {what} declarations"),
+    )
+}
+
+fn qualified_name(old: &str) -> String {
+    SIGNED_CLAIMS
+        .iter()
+        .find(|pair| pair.0 == old)
+        .map_or(old, |pair| pair.1)
+        .to_owned()
+}
+
+fn historical_name(signed: &str) -> String {
+    SIGNED_CLAIMS
+        .iter()
+        .find(|pair| pair.1 == signed)
+        .map_or(signed, |pair| pair.0)
+        .to_owned()
+}
+
+fn classify_qualified(theorems: &Names) -> AuditResult<(Names, Names)> {
+    require(
+        theorems.contains("generatedProductionRefinement"),
+        "missing assumption-indexed production theorem",
+    )?;
+    for &(old, new) in SIGNED_CLAIMS {
+        require(
+            !theorems.contains(old) && theorems.contains(new),
+            format!("missing explicit replacement: {old} -> {new}"),
+        )?;
+    }
+    let historical: Names = theorems
+        .iter()
+        .filter(|n| n.as_str() != "generatedProductionRefinement")
+        .map(|n| historical_name(n))
+        .collect();
+    require(
+        historical.len() == 490,
+        "qualified translation must retain all 490 historical claims",
+    )?;
+    let (kernel, native) = classify(&historical)?;
+    let kernel = kernel.iter().map(|n| qualified_name(n)).collect();
+    let mut native: Names = native.iter().map(|n| qualified_name(n)).collect();
+    native.insert("generatedProductionRefinement".into());
+    Ok((kernel, native))
+}
+
+fn qualified_owners(theorem: &str) -> AuditResult<Names> {
+    let original = if theorem == "generatedProductionRefinement" {
+        certificates("VerifiedProtocol")
+    } else {
+        expected_owners(&historical_name(theorem))?
+    };
+    Ok(original.iter().map(|n| qualified_name(n)).collect())
+}
+
+const PHYSICAL_DECISION: &str = "physicalFamilySourceChecks";
+const PHYSICAL_NATIVE: &[&str] = &[
+    PHYSICAL_DECISION,
+    "physicalFamilyQualified",
+    "physicalCyclicBundleAccepted",
+    "physicalCyclicAllRolesRefine",
+];
+
+#[derive(Clone, Copy)]
+enum AuditMode {
+    Kernel(usize),
+    Physical(usize),
+    Production,
+    Qualified,
+}
+
+fn physical_decision_owner(_: &str) -> AuditResult<Names> {
+    Ok(names(&[PHYSICAL_DECISION]))
+}
+
 fn validate_axioms(
     parsed: &BTreeMap<String, Names>,
     kernel: &Names,
     native: &Names,
+) -> AuditResult<()> {
+    validate_axioms_with(parsed, kernel, native, expected_owners)
+}
+
+fn validate_axioms_with(
+    parsed: &BTreeMap<String, Names>,
+    kernel: &Names,
+    native: &Names,
+    required_owners: impl Fn(&str) -> AuditResult<Names>,
 ) -> AuditResult<()> {
     let expected = kernel.union(native).cloned().collect();
     same_inventory(
@@ -193,7 +414,7 @@ fn validate_axioms(
             same_inventory(
                 &format!("native generated theorem {name} closure dependencies"),
                 &owners,
-                &expected_owners(name)?,
+                &required_owners(name)?,
             )?;
         }
     }
@@ -232,10 +453,24 @@ fn audit(
     generated: &Path,
     root: &Path,
     snapshot: &Path,
-    kernel_count: Option<usize>,
+    mode: AuditMode,
     write_snapshot: bool,
 ) -> AuditResult<i32> {
-    let source = checked_source(generated, if kernel_count.is_some() { 0 } else { 16 })?;
+    let (count, decisions) = match mode {
+        AuditMode::Qualified => (491, 16),
+        AuditMode::Kernel(count) => (count, 0),
+        AuditMode::Physical(count) => (count, 1),
+        AuditMode::Production => (490, 16),
+    };
+    let source = checked_source(generated, decisions)?;
+    if matches!(mode, AuditMode::Qualified) {
+        let legacy = read(&generated.with_file_name("GeneratedStructuralLegacy.lean"))?;
+        verify_retained_blocks(
+            "proof body",
+            &source_theorem_blocks(&legacy)?,
+            &source_theorem_blocks(&source)?,
+        )?;
+    }
     let theorems = theorem_names(&source)?;
     let expected = if write_snapshot {
         require(!snapshot.exists(), "refusing to overwrite a claim snapshot")?;
@@ -247,7 +482,6 @@ fn audit(
         Some(surface) => claim_names(surface, false)?,
         None => theorems.clone(),
     };
-    let count = kernel_count.unwrap_or(484);
     require(
         expected_names.len() == count,
         format!(
@@ -256,10 +490,18 @@ fn audit(
         ),
     )?;
     same_inventory("generated theorem", &theorems, &expected_names)?;
-    let (kernel, native) = if kernel_count.is_some() {
-        (theorems.clone(), Names::new())
-    } else {
-        classify(&theorems)?
+    let (kernel, native) = match mode {
+        AuditMode::Qualified => classify_qualified(&theorems)?,
+        AuditMode::Kernel(_) => (theorems.clone(), Names::new()),
+        AuditMode::Production => classify(&theorems)?,
+        AuditMode::Physical(_) => {
+            let native = names(PHYSICAL_NATIVE);
+            require(
+                native.is_subset(&theorems),
+                "missing physical family native declaration",
+            )?;
+            (theorems.difference(&native).cloned().collect(), native)
+        }
     };
     let mut audit_source = source + &format!("\n#eval IO.println \"{BEGIN}\"\n");
     for n in &theorems {
@@ -277,12 +519,27 @@ fn audit(
     }
     let stdout = String::from_utf8(output.stdout).map_err(|e| e.to_string())?;
     let actual = extract_claim_surface(&stdout, BEGIN, END)?;
+    if matches!(mode, AuditMode::Qualified) {
+        let prior = read(&root.join("claims/generated-claim-surface.txt"))?;
+        verify_retained_blocks(
+            "claim type",
+            &typed_blocks(&prior)?,
+            &typed_blocks(&actual)?,
+        )?;
+    }
     same_inventory(
         "generated claim surface",
         &claim_names(&actual, false)?,
         &theorems,
     )?;
-    validate_axioms(&parse_generated_axioms(&stdout)?, &kernel, &native)?;
+    let parsed = parse_generated_axioms(&stdout)?;
+    if matches!(mode, AuditMode::Physical(_)) {
+        validate_axioms_with(&parsed, &kernel, &native, physical_decision_owner)?;
+    } else if matches!(mode, AuditMode::Qualified) {
+        validate_axioms_with(&parsed, &kernel, &native, qualified_owners)?;
+    } else {
+        validate_axioms(&parsed, &kernel, &native)?;
+    }
     let expected = match expected {
         Some(expected) => expected,
         None => {
@@ -297,26 +554,115 @@ fn audit(
         }
     };
     validate_surface(&actual, &expected, &theorems)?;
-    if kernel_count.is_some() {
-        println!(
+    match mode {
+        AuditMode::Qualified => println!(
+            "Generated Lean qualified production audit passed theorems={} kernel={} native={} retained=475 replacement-claims=15 production-refinement=1 native-decisions=16 claims={}",
+            theorems.len(),
+            kernel.len(),
+            native.len(),
+            theorems.len()
+        ),
+        AuditMode::Kernel(_) => println!(
             "Generated Lean kernel artifact audit passed artifact={} theorems={} claims={}",
             generated.file_stem().unwrap_or_default().to_string_lossy(),
             theorems.len(),
             theorems.len()
-        );
-    } else {
-        println!(
+        ),
+        AuditMode::Physical(_) => println!(
+            "Generated Lean physical family audit passed theorems={} kernel={} native={} native-decisions=1 claims={}",
+            theorems.len(),
+            kernel.len(),
+            native.len(),
+            theorems.len()
+        ),
+        AuditMode::Production => println!(
             "Generated Lean axiom audit passed theorems={} kernel={} native={} contracts=48 obligations={} native-decisions=16 claims={}",
             theorems.len(),
             kernel.len(),
             native.len(),
             theorems.len() - 48,
             theorems.len()
-        );
+        ),
     }
     Ok(0)
 }
+fn check_physical_mutants() -> AuditResult<()> {
+    let kernel = names(&["physicalKernelControl"]);
+    let native = names(PHYSICAL_NATIVE);
+    let decision = format!("{PHYSICAL_DECISION}._native.native_decide.ax_1");
+    let mut reports: BTreeMap<_, _> = native
+        .iter()
+        .map(|name| (name.clone(), names(&[&decision])))
+        .collect();
+    reports.insert("physicalKernelControl".into(), Names::new());
+    validate_axioms_with(&reports, &kernel, &native, physical_decision_owner)?;
+    reports.insert("physicalKernelControl".into(), names(&[&decision]));
+    require(
+        validate_axioms_with(&reports, &kernel, &native, physical_decision_owner).is_err(),
+        "accepted physical native contamination",
+    )?;
+    reports.insert("physicalKernelControl".into(), Names::new());
+    reports.insert(
+        PHYSICAL_DECISION.into(),
+        names(&["unrelated._native.native_decide.ax_1"]),
+    );
+    require(
+        validate_axioms_with(&reports, &kernel, &native, physical_decision_owner).is_err(),
+        "accepted substituted physical native owner",
+    )
+}
+
+fn check_qualified_mutants() -> AuditResult<()> {
+    let theorem = "generatedProductionRefinement";
+    let native = names(&[theorem]);
+    let kernel = names(&["generatedCyclicRollProjectionRole0SignedProjection"]);
+    let attributed: Names = qualified_owners(theorem)?
+        .iter()
+        .map(|owner| format!("{owner}._native.native_decide.ax_1"))
+        .collect();
+    require(
+        attributed.len() == 8,
+        "expected each of the eight protocol owners",
+    )?;
+    let mut reports = BTreeMap::from([
+        (theorem.into(), attributed.clone()),
+        (
+            "generatedCyclicRollProjectionRole0SignedProjection".into(),
+            Names::new(),
+        ),
+    ]);
+    validate_axioms_with(&reports, &kernel, &native, qualified_owners)?;
+    let removed = "generatedCyclicRollSignedProtocol._native.native_decide.ax_1";
+    require(
+        reports.get_mut(theorem).unwrap().remove(removed),
+        "missing physical owner",
+    )?;
+    require(
+        validate_axioms_with(&reports, &kernel, &native, qualified_owners).is_err(),
+        "accepted incomplete final production native owners",
+    )?;
+    reports
+        .get_mut(theorem)
+        .unwrap()
+        .insert("generatedCyclicRollVerifiedProtocolAccepted._native.native_decide.ax_1".into());
+    require(
+        validate_axioms_with(&reports, &kernel, &native, qualified_owners).is_err(),
+        "accepted the disproved legacy cyclic owner",
+    )?;
+    reports.insert(theorem.into(), attributed);
+    reports
+        .get_mut("generatedCyclicRollProjectionRole0SignedProjection")
+        .unwrap()
+        .insert(removed.into());
+    require(
+        validate_axioms_with(&reports, &kernel, &native, qualified_owners).is_err(),
+        "accepted native dependency in kernel signed descriptor decision",
+    )
+}
+
 fn self_test() -> AuditResult<()> {
+    check_qualified_mutants()?;
+    check_physical_mutants()?;
     let mut theorems = exact_certificates();
     theorems.extend(certificates("Projectability"));
     theorems.extend(certificates("VerifiedProtocol"));
@@ -426,10 +772,21 @@ fn self_test() -> AuditResult<()> {
         validate_axioms(&empty, &names(&["a"]), &Names::new()).is_err(),
         "accepted empty dependency entry",
     )?;
+    for suffix in ["1", "1_1", "12_3_45"] {
+        let name = format!("a._native.native_decide.ax_{suffix}");
+        require(
+            native_owner(&name) == Some("a"),
+            "rejected native decision identifier",
+        )?;
+    }
     for axiom in [
         "a._native.native_decide.ax_",
         "a._native.native_decide.ax_x",
         "a._native.native_decide.ax_1x",
+        "a._native.native_decide.ax___",
+        "a._native.native_decide.ax__1",
+        "a._native.native_decide.ax_1_",
+        "a._native.native_decide.ax_1__1",
     ] {
         require(
             native_owner(axiom).is_none(),
@@ -446,37 +803,55 @@ fn main_result(args: &[String]) -> AuditResult<i32> {
             Ok(0)
         }
         [mode, generated, root, snapshot, count]
-            if mode == "--kernel" || mode == "--write-kernel" =>
+            if matches!(
+                mode.as_str(),
+                "--kernel" | "--write-kernel" | "--physical" | "--write-physical"
+            ) =>
+        {
+            let count = count
+                .parse()
+                .map_err(|_| format!("invalid theorem count: {count}"))?;
+            let profile = if mode.ends_with("physical") {
+                AuditMode::Physical(count)
+            } else {
+                AuditMode::Kernel(count)
+            };
+            audit(
+                Path::new(generated),
+                Path::new(root),
+                Path::new(snapshot),
+                profile,
+                matches!(mode.as_str(), "--write-kernel" | "--write-physical"),
+            )
+        }
+        [mode, generated, root, snapshot]
+            if matches!(mode.as_str(), "--qualified" | "--write-qualified") =>
         {
             audit(
                 Path::new(generated),
                 Path::new(root),
                 Path::new(snapshot),
-                Some(
-                    count
-                        .parse()
-                        .map_err(|_| format!("invalid theorem count: {count}"))?,
-                ),
-                mode == "--write-kernel",
+                AuditMode::Qualified,
+                mode == "--write-qualified",
             )
         }
         [mode, generated, root, snapshot] if mode == "--write-generated" => audit(
             Path::new(generated),
             Path::new(root),
             Path::new(snapshot),
-            None,
+            AuditMode::Production,
             true,
         ),
         [generated, root, snapshot] => audit(
             Path::new(generated),
             Path::new(root),
             Path::new(snapshot),
-            None,
+            AuditMode::Production,
             false,
         ),
         _ => {
             eprintln!(
-                "usage: check-generated-lean-axioms --self-test | [--write-generated] GENERATED PROOF_DIR CLAIM_SNAPSHOT | --kernel|--write-kernel GENERATED PROOF_DIR CLAIM_SNAPSHOT EXPECTED_THEOREMS"
+                "usage: check-generated-lean-axioms --self-test | [--write-generated|--qualified|--write-qualified] GENERATED PROOF_DIR CLAIM_SNAPSHOT | --kernel|--write-kernel|--physical|--write-physical GENERATED PROOF_DIR CLAIM_SNAPSHOT EXPECTED_THEOREMS"
             );
             Ok(2)
         }

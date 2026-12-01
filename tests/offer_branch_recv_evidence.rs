@@ -1,6 +1,10 @@
 mod common;
+#[path = "offer_branch_recv_evidence/foreign_actor_drop.rs"]
+mod foreign_actor_drop;
 #[path = "../examples/support/in_process.rs"]
 pub mod in_process;
+#[path = "offer_branch_recv_evidence/scoped_action.rs"]
+mod scoped_action;
 
 use core::future::Future;
 use core::task::{Context, Poll};
@@ -1049,3 +1053,16 @@ async fn nested_same_lane_receive_choices_keep_their_exact_branch_admission()
 
     Ok(())
 }
+
+#[path = "offer_branch_recv_evidence/encoding_retirement.rs"]
+mod encoding_retirement;
+
+#[path = "offer_branch_recv_evidence/pending_encoder.rs"]
+mod pending_encoder;
+
+#[cfg(panic = "unwind")]
+#[path = "offer_branch_recv_evidence/nested_close.rs"]
+mod nested_close;
+
+#[path = "offer_branch_recv_evidence/serial_retirement.rs"]
+mod serial_retirement;

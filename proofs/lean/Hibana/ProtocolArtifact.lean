@@ -465,4 +465,22 @@ theorem verified_protocol_establishes_execution_guarantees
     exact live_fault_snapshot_reaches_full_retirement
       live unique wellFormed covers
 
+def checkPhysicalDescriptorCertificates
+    (choreo : Choreo) : Nat -> List ExactDescriptorCertificate -> Bool
+  | _, [] => true
+  | role, certificate :: rest =>
+      certificate.physicalFastCheck &&
+      decide (certificate.choreo = choreo) &&
+      decide (certificate.image.role = role) &&
+      checkPhysicalDescriptorCertificates choreo (role + 1) rest
+
+def VerifiedProtocolCertificate.physicalFastCheck
+    (certificate : VerifiedProtocolCertificate)
+    (session roleCount : Nat)
+    (choreo : Choreo) : Bool :=
+  certificate.projectability.check session roleCount choreo &&
+  (certificate.distributedProgress.check session roleCount choreo &&
+  (decide (certificate.descriptors.length = roleCount) &&
+  checkPhysicalDescriptorCertificates choreo 0 certificate.descriptors))
+
 end Hibana

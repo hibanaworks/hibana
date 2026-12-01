@@ -97,7 +97,16 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
         let Some(scope) = self.prepared_body_reentry_scope(event) else {
             return Ok(None);
         };
-        if !self.progress.cursor.roll_reentry_epochs_available(scope) {
+        let entry = event.and_then(|event| {
+            self.progress
+                .cursor
+                .node_index_for_relocatable_step(event.progress_step())
+        });
+        if !self
+            .progress
+            .cursor
+            .roll_reentry_epochs_available(scope, entry)
+        {
             return Err(EventAdmissionError::Invariant);
         }
         // SAFETY: the current kernel retains this pinned actor allocation.
@@ -124,11 +133,6 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
             .cursor
             .roll_entry_views(scope)
             .ok_or(EventAdmissionError::Invariant)?;
-        let entry = event.and_then(|event| {
-            self.progress
-                .cursor
-                .node_index_for_relocatable_step(event.progress_step())
-        });
         let mut verdict = Ok(Some(scope));
         for (role, owner, receipts) in rows {
             // A retained independent child keeps its current visit and owner.

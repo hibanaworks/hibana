@@ -23,6 +23,23 @@ pub(crate) struct Port<'r, T: Transport> {
     recv_frame_receipt: RecvFrameReceiptState,
 }
 
+/// A transport may unwind while receiving, restoring a frame, or cancelling a send.
+struct InterruptedTransport<'r, T: Transport + 'r> {
+    rv: &'r Rendezvous<'r, 'r, T>,
+    sid: crate::session::types::SessionId,
+}
+
+impl<T: Transport> Drop for InterruptedTransport<'_, T> {
+    fn drop(&mut self) {
+        // The transport outcome is unknown. Preserve the first fault and avoid
+        // all external wake or transport callbacks during stack unwinding.
+        self.rv.record_session_fault(
+            self.sid,
+            crate::rendezvous::SessionFaultKind::TransportClosed,
+        );
+    }
+}
+
 pub(crate) struct PortInit<'r, T: Transport> {
     pub(crate) rendezvous: &'r Rendezvous<'r, 'r, T>,
     pub(crate) lane: Lane,
@@ -60,6 +77,21 @@ impl<'r, T: Transport + 'r> Port<'r, T> {
 
     pub(crate) fn transport(&self) -> &'r T {
         self.rendezvous.transport()
+    }
+
+    #[inline]
+    pub(crate) fn with_transport_callback<R>(
+        &self,
+        sid: crate::session::types::SessionId,
+        callback: impl FnOnce() -> R,
+    ) -> R {
+        let interrupted = InterruptedTransport {
+            rv: self.rendezvous,
+            sid,
+        };
+        let result = callback();
+        core::mem::forget(interrupted);
+        result
     }
 
     #[inline]

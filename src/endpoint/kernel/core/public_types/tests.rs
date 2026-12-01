@@ -145,3 +145,42 @@ fn shared_encoding_workspace_outlives_retired_view_ports() {
     drop(client);
     drop(peer);
 }
+
+#[test]
+fn a_deferred_release_is_drained_before_the_next_receive_reuses_its_slot() {
+    use super::PublicActiveOp;
+    use crate::endpoint::{carrier::OperationRegion, kernel::OperationRetirement};
+
+    let program = g::send::<1, 0, Msg<1, u32>>();
+    let role = project::<0>(&program);
+    let mut slab = [0; 32 * 1024];
+    let mut store = SessionKitStorage::<TestTransport>::uninit();
+    let kit = store
+        .init()
+        .rendezvous(&mut slab, TestTransport::new())
+        .unwrap();
+    let mut endpoint = kit.enter(SessionId::new(911), &role).unwrap();
+    // SAFETY: endpoint owns the pinned record until after the inspections below.
+    let actor = unsafe {
+        endpoint
+            .owner
+            .ptr
+            .as_ref()
+            .actor()
+            .cast::<ResidentActor<'_, TestTransport>>()
+            .as_ref()
+    };
+    let view = actor.views.get(0).unwrap();
+    let region = OperationRegion::WHOLE;
+    // An earlier poll completed the resident state. Its future dropped while a
+    // surrounding operation held the lease. An unwind skipped that entry's post-drain.
+    actor.defer_operation(view, region, OperationRetirement::Release);
+    let next = endpoint.recv::<Msg<1, u32>>();
+    assert!(actor.context.retired_operations.get().is_none());
+    let mut lease = actor.context.try_operation_lease().unwrap();
+    actor.with_kernel(&mut lease, view, region, |kernel| {
+        assert!(kernel.operation.public_active_op == PublicActiveOp::Recv);
+    });
+    drop(lease);
+    drop(next);
+}

@@ -193,11 +193,14 @@ fn constructor_rejects_malformed_route_tables_before_publication() {
     {
         *byte = original.blob().byte_at(offset);
     }
-    for second in [0u16, 8192, u16::MAX] {
+    const SECONDS: [u16; 3] = [0, 8192, u16::MAX];
+    static CASES: [std::sync::OnceLock<[u8; 256]>; SECONDS.len()] =
+        [const { std::sync::OnceLock::new() }; SECONDS.len()];
+    for (index, second) in SECONDS.into_iter().enumerate() {
         let mut corrupted = bytes;
         let offset = original.columns().route_scopes.offset as usize + 2;
         corrupted[offset..offset + 2].copy_from_slice(&second.to_le_bytes());
-        let immutable = std::boxed::Box::leak(std::boxed::Box::new(corrupted));
+        let immutable = resident_bytes(&CASES[index], corrupted);
         let raw = RoleLaneImage::new(
             original.lanes().columns,
             BlobPtr::from_array(immutable, original.columns().blob_len()),
@@ -234,7 +237,9 @@ fn constructed_route_index_matches_scan_on_arbitrary_small_raw_tables() {
     {
         *byte = original.blob().byte_at(offset);
     }
-    let values = [0u16, 1, 7, 8191, 8192, 32768, u16::MAX];
+    const VALUES: [u16; 7] = [0, 1, 7, 8191, 8192, 32768, u16::MAX];
+    static CASES: [[std::sync::OnceLock<[u8; 256]>; VALUES.len()]; VALUES.len()] =
+        [const { [const { std::sync::OnceLock::new() }; VALUES.len()] }; VALUES.len()];
     let queries = [
         ScopeId::none(),
         ScopeId::route(0),
@@ -244,13 +249,13 @@ fn constructed_route_index_matches_scan_on_arbitrary_small_raw_tables() {
         ScopeId::roll_scope(0),
         ScopeId::new(crate::global::const_dsl::ScopeKind::Parallel, 0),
     ];
-    for left in values {
-        for right in values {
+    for (i, left) in VALUES.into_iter().enumerate() {
+        for (j, right) in VALUES.into_iter().enumerate() {
             let mut modified = bytes;
             let start = original.columns().route_scopes.offset as usize;
             modified[start..start + 2].copy_from_slice(&left.to_le_bytes());
             modified[start + 2..start + 4].copy_from_slice(&right.to_le_bytes());
-            let immutable = std::boxed::Box::leak(std::boxed::Box::new(modified));
+            let immutable = resident_bytes(&CASES[i][j], modified);
             let raw = RoleLaneImage::new(
                 original.lanes().columns,
                 BlobPtr::from_array(immutable, original.columns().blob_len()),

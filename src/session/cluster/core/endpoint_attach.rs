@@ -16,6 +16,53 @@ where
     logical_role: u8,
 }
 
+/// The reservation is a field of the unpublished image guard. Rust drops this
+/// field after image cleanup, including when a transport destructor unwinds.
+struct ReservedSlot<'r, 'cfg, T: crate::transport::Transport + 'cfg> {
+    rv: &'r crate::rendezvous::core::Rendezvous<'cfg, 'cfg, T>,
+    slot: EndpointLeaseId,
+    generation: u32,
+}
+
+impl<T: crate::transport::Transport> Drop for ReservedSlot<'_, '_, T> {
+    fn drop(&mut self) {
+        self.rv
+            .abort_endpoint_lease_reservation(self.slot, self.generation);
+    }
+}
+
+/// Owns the actor image once it is initialized, until publication.
+struct UnpublishedEndpoint<'r, 'cfg, T: crate::transport::Transport + 'cfg> {
+    reservation: ReservedSlot<'r, 'cfg, T>,
+    dst: *mut crate::endpoint::kernel::ResidentActor<'r, T>,
+    initialized: bool,
+}
+
+impl<T: crate::transport::Transport> Drop for UnpublishedEndpoint<'_, '_, T> {
+    fn drop(&mut self) {
+        if self.initialized {
+            // Keep reentrant attachment outside the entire cleanup of this
+            // still-reserved generation, including Rust's unwind drop glue.
+            let rv = self.reservation.rv;
+            let _access = rv.try_scratch_lease().or_else(|| {
+                rv.require_access_barrier();
+                None
+            });
+            // SAFETY: the initializer marks this stage only after the complete
+            // empty actor is valid. It owns all installed ports and guards.
+            // Unpublished storage has no public handle to release its slot.
+            unsafe {
+                (*self.dst).context.public_generation.set(0);
+                (*self.dst)
+                    .context
+                    .public_slot_ownership
+                    .set(crate::endpoint::kernel::PublicSlotOwnership::Borrowed);
+                core::ptr::drop_in_place(self.dst);
+            }
+        }
+    }
+}
+
 impl<'cfg, T> SessionCluster<'cfg, T>
 where
     T: crate::transport::Transport + 'cfg,
@@ -79,6 +126,7 @@ where
     unsafe fn init_endpoint_with_compiled_into<'r, const ROLE: u8>(
         &'r self,
         args: EndpointInitArgs<'r, ROLE, T>,
+        initialized: &mut bool,
     ) -> Result<(), AttachError>
     where
         'cfg: 'r,
@@ -135,6 +183,7 @@ where
                     session,
                 },
             );
+            *initialized = true;
             crate::endpoint::kernel::endpoint_init::write_port_slot(
                 dst,
                 ROLE,
@@ -148,62 +197,39 @@ where
                 session_access.lane_guard,
             );
         }
-        let init_result = (|| {
-            // Ports are physical storage, not operation rights. Initialize
-            // every projected candidate before publication; issuing another
-            // initial view then needs no callback or partial attach.
-            for logical_role in role_image.descriptor().logical_views().roles() {
-                if logical_role != ROLE {
-                    let access = self
-                        .lease_port(rv_id, sid, session_wire_lane, logical_role)?
-                        .into_port_guard()?;
-                    // SAFETY: all view records are initialized and unpublished.
-                    unsafe {
-                        crate::endpoint::kernel::endpoint_init::write_port_slot(
-                            dst,
-                            logical_role,
-                            session_lane_index,
-                            access.port,
-                        );
-                        crate::endpoint::kernel::endpoint_init::write_guard_slot(
-                            dst,
-                            logical_role,
-                            session_lane_index,
-                            access.lane_guard,
-                        );
-                    }
+        // Ports are physical storage, not operation rights. Initialize
+        // every projected candidate before publication; issuing another
+        // initial view then needs no callback or partial attach.
+        for logical_role in role_image.descriptor().logical_views().roles() {
+            if logical_role != ROLE {
+                let access = self
+                    .lease_port(rv_id, sid, session_wire_lane, logical_role)?
+                    .into_port_guard()?;
+                // SAFETY: all view records are initialized and unpublished.
+                unsafe {
+                    crate::endpoint::kernel::endpoint_init::write_port_slot(
+                        dst,
+                        logical_role,
+                        session_lane_index,
+                        access.port,
+                    );
+                    crate::endpoint::kernel::endpoint_init::write_guard_slot(
+                        dst,
+                        logical_role,
+                        session_lane_index,
+                        access.lane_guard,
+                    );
                 }
-                self.attach_secondary_endpoint_lanes::<ROLE>(SecondaryEndpointLaneAttach {
-                    dst,
-                    rv_id,
-                    sid,
-                    role_image,
-                    logical_lane_count: role_image.descriptor().view_lane_slot_count(logical_role),
-                    occupied_lane_index: session_lane_index,
-                    logical_role,
-                })?;
             }
-            Ok::<(), AttachError>(())
-        })();
-
-        if let Err(err) = init_result {
-            /* SAFETY: the caller still owns the endpoint lease while attach is
-            unpublished. Disable public Drop's release
-            path so reservation abort remains single-owner and explicit. */
-            unsafe {
-                (*dst).context.public_generation.set(0);
-                (*dst)
-                    .context
-                    .public_slot_ownership
-                    .set(crate::endpoint::kernel::PublicSlotOwnership::Borrowed);
-            }
-            /* SAFETY: endpoint initialization failed before publication, so
-            attach still owns `dst` and drops the partially initialized endpoint
-            image exactly once. */
-            unsafe {
-                core::ptr::drop_in_place(dst);
-            }
-            return Err(err);
+            self.attach_secondary_endpoint_lanes::<ROLE>(SecondaryEndpointLaneAttach {
+                dst,
+                rv_id,
+                sid,
+                role_image,
+                logical_lane_count: role_image.descriptor().view_lane_slot_count(logical_role),
+                occupied_lane_index: session_lane_index,
+                logical_role,
+            })?;
         }
 
         Ok(())
@@ -215,11 +241,51 @@ where
         rv_id: RendezvousId,
         sid: SessionId,
         program: &crate::runtime::program::RoleProgram<ROLE>,
-    ) -> Result<(EndpointLeaseId, u32), AttachError>
+    ) -> Result<crate::Endpoint<'r, ROLE>, AttachError>
     where
         'cfg: 'r,
     {
-        self.attach_public_endpoint_inner(rv_id, sid, program)
+        let attach = || {
+            let (slot, generation) = self.attach_public_endpoint_inner(rv_id, sid, program)?;
+            let ptr = self.public_endpoint_header_ptr::<ROLE>(rv_id, slot, generation);
+            // SAFETY: the unique public view was just issued in the pinned actor.
+            let view_generation = unsafe { ptr.as_ref() }.view_generation();
+            let handle = crate::endpoint::carrier::EndpointHandle::new(generation, view_generation);
+            Ok(crate::endpoint::Endpoint::from_handle(ptr, handle))
+        };
+        if program
+            .role_image_ref()
+            .program()
+            .initial_actor_for(ROLE)
+            .is_some()
+        {
+            return attach();
+        }
+        let rv = self
+            .locals()
+            .get_checked(&rv_id)
+            .map_err(Self::map_rendezvous_access_error)
+            .map_err(AttachError::cluster)?;
+        let binding = rv.transport().session_role_binding(sid, ROLE);
+        let endpoint = {
+            let reservation = match binding.as_deref() {
+                Some(binding) => Some(
+                    binding
+                        .reserve()
+                        .ok_or(AttachError::session_role_unavailable(ROLE))?,
+                ),
+                None => None,
+            };
+            let endpoint = attach()?;
+            if let Some(reservation) = reservation {
+                reservation.commit();
+            }
+            endpoint
+        };
+        // A custom transport owns this handle's Drop. If it unwinds here, the
+        // published slot already has an Endpoint owner that releases it.
+        drop(binding);
+        Ok(endpoint)
     }
 
     #[inline]
@@ -359,24 +425,34 @@ where
                         required_assoc_slots,
                         role_descriptor: role_image.descriptor(),
                     })?;
+                let mut reservation = UnpublishedEndpoint {
+                    reservation: ReservedSlot {
+                        rv,
+                        slot,
+                        generation,
+                    },
+                    dst,
+                    initialized: false,
+                };
                 let arena_storage = dst.cast::<u8>().add(storage_layout.arena_offset);
                 let public_ops = crate::runtime::SessionKit::<'cfg, T>::endpoint_ops();
-                if let Err(err) = self.init_endpoint_with_compiled_into::<ROLE>(EndpointInitArgs {
-                    dst,
-                    arena_storage,
-                    rv_id,
-                    sid,
-                    role_image,
-                    public_slot: slot,
-                    public_generation: generation,
-                    public_ops,
-                    public_slot_ownership: crate::endpoint::kernel::PublicSlotOwnership::Owned,
-                }) {
-                    crate::invariant_some(self.get_local(&rv_id))
-                        .abort_endpoint_lease_reservation(slot, generation);
-                    return Err(err);
-                }
+                self.init_endpoint_with_compiled_into::<ROLE>(
+                    EndpointInitArgs {
+                        dst,
+                        arena_storage,
+                        rv_id,
+                        sid,
+                        role_image,
+                        public_slot: slot,
+                        public_generation: generation,
+                        public_ops,
+                        public_slot_ownership: crate::endpoint::kernel::PublicSlotOwnership::Owned,
+                    },
+                    &mut reservation.initialized,
+                )?;
                 self.publish_public_endpoint_slot(rv_id, slot, generation);
+                // Publication transfers the slot and its resident image together.
+                core::mem::forget(reservation);
                 Ok((slot, generation))
             },
             Err(err) => Err(err),
@@ -389,7 +465,7 @@ where
         rv_id: RendezvousId,
         sid: SessionId,
         program: &crate::runtime::program::RoleProgram<ROLE>,
-    ) -> Result<(EndpointLeaseId, u32), AttachError>
+    ) -> Result<crate::Endpoint<'r, ROLE>, AttachError>
     where
         'cfg: 'r,
     {
@@ -402,7 +478,7 @@ where
         rv_id: RendezvousId,
         sid: SessionId,
         program: &crate::runtime::program::RoleProgram<ROLE>,
-    ) -> Result<(EndpointLeaseId, u32), AttachError>
+    ) -> Result<crate::Endpoint<'r, ROLE>, AttachError>
     where
         'cfg: 'r,
     {

@@ -485,3 +485,107 @@ async fn a_wire_validator_cannot_restart_a_roll_after_dropping_its_entry_view()
     assert_eq!(commits(), before, "the next visit never committed");
     Ok(())
 }
+
+#[hibana_runtime::main(crate::test_support::in_process::InProcess::default())]
+#[test]
+async fn cancelling_offer_task_on_a_completed_arm_during_sibling_send_keeps_session_live()
+-> core::result::Result<(), hibana::EndpointError> {
+    use core::future::{Future, pending};
+
+    type First = g::Msg<147, u32>;
+    type Second = g::Msg<148, u32>;
+    let global = g::par(g::send::<0, 1, First>(), g::send::<0, 1, Second>());
+    let hook = Rc::new(DropHook(Cell::new(None)));
+    let mut slab = [0; 32 * 1024];
+    let mut storage = SessionKitStorage::uninit();
+    let rv = storage
+        .init()
+        .rendezvous(
+            &mut slab,
+            DropOnSend {
+                inner: TestTransport::new(),
+                hook: hook.clone(),
+            },
+        )
+        .unwrap();
+    let sid = SessionId::new(1967);
+    let mut sender = rv.enter(sid, &project::<0>(&global)).unwrap();
+    let mut receiver = rv.enter(sid, &project::<1>(&global)).unwrap();
+    let [mut first, mut second] = sender.par().unwrap();
+
+    second.send::<Second>(&2).await?;
+    assert_eq!(receiver.recv::<Second>().await?, 2);
+    let mut task = Box::pin(async move {
+        let offer = second.offer();
+        pending::<()>().await;
+        drop(offer);
+    });
+    core::future::poll_fn(|cx| {
+        assert!(task.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    let target = RefCell::new(Some(task));
+    hook.arm(&target);
+    first.send::<First>(&1).await?;
+    assert!(target.borrow().is_none());
+    assert_eq!(receiver.recv::<First>().await?, 1);
+    Ok(())
+}
+
+#[hibana_runtime::main(crate::test_support::in_process::InProcess::default())]
+#[test]
+async fn cancelling_offer_task_with_a_preview_requeues_before_faulting_its_unfinished_arm()
+-> core::result::Result<(), hibana::EndpointError> {
+    use core::future::{Future, pending};
+
+    type Out = g::Msg<149, u32>;
+    type Reply = g::Msg<150, u32>;
+    let global = g::par(g::send::<0, 1, Out>(), g::send::<1, 0, Reply>());
+    let hook = Rc::new(DropHook(Cell::new(None)));
+    let network = TestTransport::new();
+    let mut slab = [0; 32 * 1024];
+    let mut storage = SessionKitStorage::uninit();
+    let rv = storage
+        .init()
+        .rendezvous(
+            &mut slab,
+            DropOnSend {
+                inner: network.clone(),
+                hook: hook.clone(),
+            },
+        )
+        .unwrap();
+    let sid = SessionId::new(1968);
+    let mut client = rv.enter(sid, &project::<0>(&global)).unwrap();
+    let mut server = rv.enter(sid, &project::<1>(&global)).unwrap();
+    let [mut outbound, mut inbound] = client.par().unwrap();
+    server.send::<Reply>(&42).await?;
+    let (header, payload) = network.queued_frame(0);
+    let mut task = Box::pin(async move {
+        let preview = inbound.offer().await.unwrap();
+        assert_eq!(preview.label(), 150);
+        pending::<()>().await;
+        drop(preview);
+    });
+    core::future::poll_fn(|cx| {
+        assert!(task.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert!(
+        network.queue_is_empty(),
+        "the ordinary preview holds the frame"
+    );
+    let target = RefCell::new(Some(task));
+    hook.arm(&target);
+    assert!(
+        outbound.send::<Out>(&1).await.is_err(),
+        "the unfinished fragment still faults"
+    );
+    assert!(target.borrow().is_none());
+    let (restored_header, restored_payload) = network.queued_frame(0);
+    assert_eq!(restored_header.bytes(), header.bytes());
+    assert_eq!(restored_payload, payload);
+    Ok(())
+}

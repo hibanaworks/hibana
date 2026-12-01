@@ -223,6 +223,93 @@ impl IngressEvidence {
     }
 }
 
+/// A marker allocated by a transport for one frame. It can be observed without
+/// borrowing or invalidating the Rx's payload buffer.
+#[cfg(target_has_atomic = "8")]
+#[derive(Debug, Default)]
+pub struct FrameResolution(core::sync::atomic::AtomicU8);
+
+#[cfg(target_has_atomic = "8")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Disposition observed by the transport that supplied a frame's marker.
+pub enum FrameDisposition {
+    /// No Hibana receive has begun for this exposure.
+    Unobserved,
+    /// Hibana owns a provisional receive receipt.
+    Previewed,
+    /// Hibana committed the frame's payload.
+    Committed,
+    /// Hibana rejected or explicitly discarded the uncommitted frame.
+    Discarded,
+}
+
+#[cfg(target_has_atomic = "8")]
+impl FrameResolution {
+    /// Construct an unobserved per-frame marker.
+    pub const fn new() -> Self {
+        Self(core::sync::atomic::AtomicU8::new(0))
+    }
+    /// Read the state of this particular frame.
+    pub fn disposition(&self) -> FrameDisposition {
+        match self.0.load(core::sync::atomic::Ordering::Acquire) {
+            0 => FrameDisposition::Unobserved,
+            1 => FrameDisposition::Previewed,
+            2 => FrameDisposition::Committed,
+            _ => FrameDisposition::Discarded,
+        }
+    }
+    pub(crate) fn preview(&self) {
+        self.0.store(1, core::sync::atomic::Ordering::Release);
+    }
+    pub(crate) fn finish(&self, commit: bool) {
+        self.0.store(
+            if commit { 2 } else { 3 },
+            core::sync::atomic::Ordering::Release,
+        );
+    }
+}
+
+/// Passive resolution marker for a transport frame. Updating the optional flag
+/// cannot call user code or access the Rx payload storage. On targets without
+/// 8-bit atomics this marker occupies no storage.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RecvResolution<'a> {
+    #[cfg(target_has_atomic = "8")]
+    flag: Option<&'a FrameResolution>,
+    #[cfg(not(target_has_atomic = "8"))]
+    lifetime: core::marker::PhantomData<&'a ()>,
+}
+
+impl RecvResolution<'_> {
+    pub(crate) const fn none() -> Self {
+        Self {
+            #[cfg(target_has_atomic = "8")]
+            flag: None,
+            #[cfg(not(target_has_atomic = "8"))]
+            lifetime: core::marker::PhantomData,
+        }
+    }
+
+    #[cfg(target_has_atomic = "8")]
+    pub(crate) fn raw(self) -> Option<core::ptr::NonNull<FrameResolution>> {
+        self.flag.map(core::ptr::NonNull::from)
+    }
+
+    pub(crate) fn preview(self) {
+        #[cfg(target_has_atomic = "8")]
+        if let Some(flag) = self.flag {
+            flag.preview();
+        }
+    }
+
+    pub(crate) fn discard(self) {
+        #[cfg(target_has_atomic = "8")]
+        if let Some(flag) = self.flag {
+            flag.finish(false);
+        }
+    }
+}
+
 /// Transport-owned receive frame.
 ///
 /// Contains borrowed payload bytes and, for a framed receive, their header.
@@ -231,6 +318,7 @@ impl IngressEvidence {
 pub struct ReceivedFrame<'f> {
     evidence: IngressEvidence,
     payload: Payload<'f>,
+    resolution: RecvResolution<'f>,
 }
 
 impl<'f> ReceivedFrame<'f> {
@@ -244,6 +332,7 @@ impl<'f> ReceivedFrame<'f> {
         Self {
             evidence: IngressEvidence::Deterministic,
             payload,
+            resolution: RecvResolution::none(),
         }
     }
 
@@ -256,7 +345,26 @@ impl<'f> ReceivedFrame<'f> {
         Self {
             evidence: IngressEvidence::from_header(header),
             payload,
+            resolution: RecvResolution::none(),
         }
+    }
+
+    /// Associate a fresh per-frame marker with this receive. Hibana records its disposition
+    /// after committing or discarding this receipt. The transport owns resolution
+    /// during requeue, including failure, and on receive-handle retirement.
+    /// Each concurrently outstanding frame needs its own flag. Reading it never
+    /// grants permission to invalidate bytes still borrowed by the receiver.
+    #[cfg(target_has_atomic = "8")]
+    pub fn with_resolution(mut self, flag: &'f FrameResolution) -> Self {
+        // A returned/rolled-back frame can start another exposure. A direct
+        // Transport caller must not inherit a previous Hibana preview marker.
+        flag.0.store(0, core::sync::atomic::Ordering::Release);
+        self.resolution = RecvResolution { flag: Some(flag) };
+        self
+    }
+
+    pub(crate) const fn resolution(self) -> RecvResolution<'f> {
+        self.resolution
     }
 
     #[inline]
@@ -367,6 +475,13 @@ impl PortOpen {
 /// this routing. Passing an endpoint transfers its protocol continuation, rather
 /// than a Rust address or a socket.
 pub trait Transport {
+    /// Opt in to draining receive notifications after the public actor lease ends.
+    const NOTIFY_RECV_RESOLUTION: bool = false;
+
+    /// Drain waiting receivers whose earlier frame has been resolved. Called only
+    /// for opting-in transports, outside the actor lease and kernel borrow.
+    fn wake_resolved_receivers(&self) {}
+
     /// Send handle, which may borrow storage from this transport for `'a`.
     ///
     /// Each send poll and cancellation borrows the handle independently of `'a`.
@@ -379,6 +494,22 @@ pub trait Transport {
     type Rx<'a>: 'a
     where
         Self: 'a;
+
+    /// Select a single initial issuer for an ordinary logical role in this run.
+    ///
+    /// All transport handles sharing a run must return handles to the same
+    /// binding for each (session, role) pair, even across runtime instances.
+    /// A rejected attachment releases its reservation. A successful attachment
+    /// consumes it for the life of the run, including after endpoint drop.
+    /// The default leaves cross-runtime role assignment to the deployment.
+    /// Delegatable resources use `initial_endpoint_binding` separately.
+    fn session_role_binding(
+        &self,
+        _session: SessionId,
+        _role: u8,
+    ) -> Option<impl core::ops::Deref<Target = SessionRoleBinding> + '_> {
+        None::<&SessionRoleBinding>
+    }
 
     /// Return the binding used to create this resource's first endpoint.
     ///
@@ -409,9 +540,18 @@ pub trait Transport {
     ///
     /// After returning [`Poll::Pending`], implementations may retain progress in
     /// `tx` but must not retain the payload pointer. A later poll provides the
-    /// same encoded content from scratch storage whose address may differ.
+    /// same encoded content at a possibly different address. Hibana stores
+    /// outstanding bytes in the caller's rendezvous slab. If that storage is
+    /// exhausted after a pending poll, Hibana cancels the staged send and
+    /// reports a terminal capacity error.
     /// The handle borrow and payload borrow are independent of each other and
     /// of any storage borrowed inside `Tx`. Neither can be retained in `Tx`.
+    ///
+    /// If this callback unwinds, its delivery outcome is unknown. Hibana faults
+    /// the local session before permitting another send of the same step. An
+    /// earlier Pending does not establish that a frame is still staged after
+    /// an interrupted poll. Hibana will not call cancel_send on that evidence.
+    /// Release any remaining per-handle resources when the Tx handle is dropped.
     fn poll_send<'f>(
         &self,
         tx: &mut Self::Tx<'_>,
@@ -426,6 +566,8 @@ pub trait Transport {
     /// disable the logical send direction for the rest of the run. Later sends
     /// must return a terminal [`TransportError`] rather than resume a partial or
     /// cancelled frame.
+    /// If cancellation unwinds, the runtime faults the local session. The
+    /// transport may already have changed its state when cancellation stopped.
     /// The mutable handle borrow ends when this call returns.
     fn cancel_send(&self, tx: &mut Self::Tx<'_>);
 
@@ -452,7 +594,7 @@ pub trait Transport {
 
 mod binding;
 /// Observability helpers for logical frame inspection.
-pub use binding::EndpointBinding;
+pub use binding::{EndpointBinding, SessionRoleBinding};
 /// Wire helpers: payload views and serialization traits.
 pub(crate) mod wire;
 

@@ -37,6 +37,8 @@ pub(crate) use storage_layout::Sidecar;
 mod access_state;
 pub(crate) use access_state::{EndpointOperationLease, RendezvousAccessState, ScratchLease};
 mod scratch;
+mod send_storage;
+pub(crate) use send_storage::StoredSendFrame;
 
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -232,8 +234,7 @@ where
     registry_next: Cell<Option<NonNull<Rendezvous<'rv, 'cfg, T>>>>,
     resolver_bucket: UnsafeCell<crate::session::cluster::core::ResolverBucket<'cfg>>,
     tap: TapRing<'cfg>,
-    slab_ptr: *mut u8,
-    slab_len: usize,
+    send_storage: send_storage::SendStorage,
     slab_marker: PhantomData<&'cfg mut [u8]>,
     image_frontier: Cell<u32>,
     endpoint_lease_generation: Cell<u32>,
@@ -326,6 +327,21 @@ mod lane_lifecycle;
 mod storage_layout;
 mod storage_runtime_budget;
 
+/// Finishes a counted lease after its association release and tap callback.
+/// Keeping the decrement in Drop also balances the count if that callback
+/// unwinds. Each caller owns exactly one counted lease.
+pub(crate) struct ActiveLaneRelease<'a>(pub(crate) &'a Cell<u32>);
+
+impl Drop for ActiveLaneRelease<'_> {
+    fn drop(&mut self) {
+        let current = self.0.get();
+        if current == 0 {
+            crate::invariant();
+        }
+        self.0.set(current - 1);
+    }
+}
+
 /// RAII witness for lane access through a leased rendezvous entry.
 ///
 /// Construction succeeds only after the rendezvous has recorded the matching
@@ -400,15 +416,9 @@ where
     'cfg: 'lease,
 {
     fn drop(&mut self) {
+        let _active = self.active_leases.take().map(ActiveLaneRelease);
         if let Some(mut lease) = self.lease.take() {
             lease.release_lane_with_tap(self.sid, self.lane);
-        }
-        if let Some(active_leases) = self.active_leases.take() {
-            let current = active_leases.get();
-            if current == 0 {
-                crate::invariant();
-            }
-            active_leases.set(current - 1);
         }
     }
 }

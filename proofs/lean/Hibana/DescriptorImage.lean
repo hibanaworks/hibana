@@ -2632,4 +2632,81 @@ def RustDescriptorImage.decodeRolls?
     events := eventRange row.eventStart row.eventLength
   }))
 
+def Choreo.physicalRows (choreo : Choreo) : List CompiledOccurrence :=
+  let rows := choreo.compiledOccurrences.occurrences
+  let colors := SenderColoring.proposal rows
+  rows.map fun row => {row with lane :=
+    (colors.map fun p => SenderColoring.colorOf p row).getD 256}
+
+def Choreo.physicalGlobalEvents (choreo : Choreo) : List GlobalEvent :=
+  choreo.physicalRows.map (·.globalEventFrom 0)
+
+def physicalCanonicalProgramSource (choreo : Choreo) : CanonicalProgramSource :=
+  let logical := canonicalProgramSource choreo
+  { logical with
+    atoms := choreo.physicalRows.map CompiledOccurrence.programAtomBody
+    laneSpan := compiledLaneSpan choreo.physicalRows }
+
+def Choreo.physicalCanonicalProgramAtoms (choreo : Choreo) : List DecodedProgramAtom :=
+  enumerateProgramAtoms 0 (physicalCanonicalProgramSource choreo).atoms
+
+def Choreo.physicalCanonicalRouteResolvers (choreo : Choreo) : List DecodedRouteResolver :=
+  (physicalCanonicalProgramSource choreo).resolvers
+
+def Choreo.physicalCanonicalScopeMarkers (choreo : Choreo) : List DecodedScopeMarker :=
+  (physicalCanonicalProgramSource choreo).markers
+
+def Choreo.physicalCanonicalRoleEffIndices (choreo : Choreo) (role : Nat) : List Nat :=
+  choreo.physicalCanonicalProgramAtoms.filterMap fun atom =>
+    if (atom.localAction? role).isSome then some atom.effIndex else none
+
+def Choreo.physicalCanonicalRoleFrameLabels (choreo : Choreo) (role : Nat) : List Nat :=
+  choreo.physicalCanonicalRoleEffIndices role
+
+def Choreo.physicalCanonicalRoleEventScopes (choreo : Choreo) (role : Nat) : List Nat :=
+  let atoms := choreo.physicalCanonicalProgramAtoms
+  let markers := choreo.physicalCanonicalScopeMarkers
+  atoms.filterMap fun atom =>
+    if (atom.localAction? role).isSome then
+      some (canonicalScopeAt markers atoms.length atom.effIndex)
+    else
+      none
+
+def Choreo.physicalCanonicalRoleEventFlags (choreo : Choreo) (role : Nat) : List Nat :=
+  let source := physicalCanonicalProgramSource choreo
+  let atoms := enumerateProgramAtoms 0 source.atoms
+  atoms.filterMap fun atom =>
+    if (atom.localAction? role).isSome then
+      let direction := if atom.sender = atom.receiver then 0
+        else if atom.sender = role then 2 else 4
+      some (direction + canonicalChoiceFlag source role atom)
+    else
+      none
+
+def Choreo.physicalCanonicalRoleEventConflicts
+    (choreo : Choreo) (role : Nat) : List (Option Nat) :=
+  let source := physicalCanonicalProgramSource choreo
+  let atoms := enumerateProgramAtoms 0 source.atoms
+  atoms.filterMap fun atom =>
+    if (atom.localAction? role).isSome then
+      some (canonicalPackedEventConflict? source atom)
+    else
+      none
+
+def Choreo.physicalCanonicalRoleEventConflictRows
+    (choreo : Choreo) (role : Nat) : List Nat :=
+  compactConflictReferences 0 (choreo.physicalCanonicalRoleEventConflicts role)
+
+def Choreo.physicalCanonicalRoleConflicts
+    (choreo : Choreo) (role : Nat) : List Nat :=
+  (choreo.physicalCanonicalRoleEventConflicts role).filterMap id
+
+def Choreo.physicalCanonicalRouteScopes (choreo : Choreo) : List Nat :=
+  (physicalCanonicalProgramSource choreo).resolvers.map DecodedRouteResolver.scope
+
+def Choreo.physicalCanonicalRouteScopeConflicts (choreo : Choreo) : List Nat :=
+  let source := physicalCanonicalProgramSource choreo
+  source.resolvers.map fun resolver =>
+    canonicalRouteScopeConflict source resolver.scope
+
 end Hibana

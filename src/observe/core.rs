@@ -182,12 +182,15 @@ impl<'a> TapRing<'a> {
         }
     }
 
-    /// Append runtime evidence.
-    pub(crate) fn push(&self, event: TapEvent) {
+    /// Append runtime evidence and report whether a synchronous observer ran.
+    pub(crate) fn push(&self, event: TapEvent) -> bool {
         let ordinal = timestamp(self.ring.head.get(), self.ring.state.get().head_era());
         self.ring.push(event);
         if let Some(observer) = self.observer.get() {
             observer(TapRecord::from_event(event).to_event(ordinal));
+            true
+        } else {
+            false
         }
     }
 

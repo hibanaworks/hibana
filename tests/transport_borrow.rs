@@ -151,3 +151,9 @@ async fn borrowed_handles_support_repeated_send_receive_and_cancellation()
 
     Ok(())
 }
+
+#[path = "transport_borrow/pending_payload.rs"]
+mod pending_payload;
+
+#[path = "transport_borrow/parked_storage.rs"]
+mod parked_storage;

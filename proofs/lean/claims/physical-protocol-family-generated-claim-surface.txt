@@ -1,0 +1,58 @@
+generated_production_codec_coverage_for : ∀ (choreo : Choreo),
+  (∀ (candidate : GlobalEvent),
+      candidate ∈ choreo.globalEvents → candidate.schema = 0 ∨ candidate.schema = 6 ∨ candidate.schema = 7) →
+    VerifiedCodecCoverage choreo generatedProductionCodecs
+physicalCyclicAllRolesRefine : generatedCyclicRollVerifiedProtocol.PhysicalAllRolesRefine 0 3 generatedCyclicRollChoreo
+physicalCyclicBundleAccepted : generatedCyclicRollVerifiedProtocol.physicalFastCheck 0 3 generatedCyclicRollChoreo =
+  true
+physicalCyclicLegacyBundleRejected : generatedCyclicRollVerifiedProtocol.check 0 3 generatedCyclicRollChoreo = false
+physicalCyclicLegacyRolesRejected : List.map (fun x => x.check) generatedCyclicRollVerifiedProtocol.descriptors =
+  [false, false, false]
+physicalCyclicMutationsWithinDomain : ((physicalRole0Mutants ++ physicalRole1Mutants ++ physicalRole2Mutants).all
+    fun x => x.physicalFastDomain) =
+  true
+physicalCyclicRole0MutationsRejected : (physicalRole0Mutants.all fun d => !d.physicalFastCheck) = true
+physicalCyclicRole1MutationsRejected : (physicalRole1Mutants.all fun d => !d.physicalFastCheck) = true
+physicalCyclicRole2MutationsRejected : (physicalRole2Mutants.all fun d => !d.physicalFastCheck) = true
+physicalCyclicRolesAccepted : List.map (fun x => x.physicalFastCheck) generatedCyclicRollVerifiedProtocol.descriptors =
+  [true, true, true]
+physicalDeploymentCorruptRejected : let ds := physicalDeployment[7];
+let im := ds.roleImages[0];
+let entry :=
+  {
+    roleImages :=
+      ds.roleImages.set 0
+        { roleCount := im.roleCount, role := im.role, logicalLaneCount := im.logicalLaneCount,
+          activeLaneCount := im.activeLaneCount, endpointLaneSlotCount := im.endpointLaneSlotCount,
+          maxRouteCommitCount := im.maxRouteCommitCount, firstActiveLane := im.firstActiveLane,
+          activeLaneStart := im.activeLaneStart, activeLaneLength := im.activeLaneLength, atomCount := im.atomCount,
+          routeResolverCount := im.routeResolverCount, routeParticipantCount := im.routeParticipantCount,
+          scopeMarkerCount := im.scopeMarkerCount, eventCount := im.eventCount,
+          dependencyRowCount := im.dependencyRowCount, conflictRowCount := im.conflictRowCount,
+          routeScopeCount := im.routeScopeCount, residentBoundaryCount := im.residentBoundaryCount,
+          laneBitCount := im.laneBitCount, routeArmLaneStepCount := im.routeArmLaneStepCount,
+          routeCommitRowCount := im.routeCommitRowCount, rollScopeCount := im.rollScopeCount,
+          rollEntryViewCount := im.rollEntryViewCount, ownedReceiptCount := im.ownedReceiptCount,
+          programColumnBytes := im.programColumnBytes, programBytes := im.programBytes,
+          roleBytes := im.roleBytes.set 0 255 } };
+checkProjectionDeployments physicalFamily (physicalDeployment.set 7 entry) = false
+physicalDeploymentMissingRejected : checkProjectionDeployments physicalFamily physicalDeployment.tail = false
+physicalDeploymentReorderedRejected : checkProjectionDeployments physicalFamily physicalDeployment.reverse = false
+physicalDeploymentsExact : ProjectionDeploymentsExact physicalFamily physicalDeployment
+physicalFamilyCapabilityCoverage : ∀ (capability : ProtocolCapability),
+  capability ∈ requiredProtocolCapabilities → ∃ m, m ∈ physicalFamily ∧ Choreo.hasCapability capability m.choreo = true
+physicalFamilyCodecCoverage : ∀ (m : ProtocolProjectionMember),
+  m ∈ physicalFamily → VerifiedCodecCoverage m.choreo generatedProductionCodecs
+physicalFamilyDescriptorChecks : physicalFamily.all ProtocolProjectionMember.descriptorCheck = true
+physicalFamilyIdentityOrder : List.map (fun m => (m.choreo, m.certificate)) physicalFamily =
+  [(generatedChoreo, generatedVerifiedProtocol), (generatedRolledChoreo, generatedRolledVerifiedProtocol),
+    (generatedNestedRolledChoreo, generatedNestedRolledVerifiedProtocol),
+    (generatedResolvedChoreo, generatedResolvedVerifiedProtocol),
+    (generatedNestedResolvedChoreo, generatedNestedResolvedVerifiedProtocol),
+    (generatedRolledResolvedChoreo, generatedRolledResolvedVerifiedProtocol),
+    (generatedRejectingChoreo, generatedRejectingVerifiedProtocol),
+    (generatedCyclicRollChoreo, generatedCyclicRollVerifiedProtocol)]
+physicalFamilyQualified : ProjectionFamilyRefines physicalFamily
+physicalFamilySourceChecks : physicalFamily.all ProtocolProjectionMember.sourceCheck = true
+physicalOutsideScopeRejected : let d := generatedCyclicRollProjectionRole0Exact;
+{ image := d.image, choreo := d.choreo.seq (Choreo.send 1 0 7 0) }.physicalFastCheck = false

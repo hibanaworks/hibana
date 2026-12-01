@@ -1,6 +1,40 @@
 //! Creating the first endpoint of an exclusive resource.
 use core::cell::Cell;
 
+/// One initial attachment of an ordinary logical role in one session run.
+///
+/// Keep the same binding for all runtimes that share the run, session and role.
+/// A new run may use a fresh binding after its transport isolates the old run.
+pub struct SessionRoleBinding {
+    authority: EndpointBinding,
+}
+
+impl SessionRoleBinding {
+    /// Create an unused binding for one logical role in a fresh session run.
+    pub const fn new() -> Self {
+        Self {
+            authority: EndpointBinding::available(),
+        }
+    }
+
+    /// Whether an unpublished attachment may currently reserve this role.
+    ///
+    /// A carrier may discard an unused binding once no handles refer to it.
+    pub fn is_available(&self) -> bool {
+        self.authority.issuance.get() == InitialIssuance::Available
+    }
+
+    pub(crate) fn reserve(&self) -> Option<InitialEndpointReservation<'_>> {
+        self.authority.reserve()
+    }
+}
+
+impl Default for SessionRoleBinding {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Permission to create the first endpoint of a delegated role.
 ///
 /// The code that controls access to a physical resource creates one binding.
@@ -38,6 +72,10 @@ impl EndpointBinding {
     /// drop alone cannot establish this. Rust cannot determine whether two file,
     /// device or remote-service handles refer to the same physical resource.
     pub const unsafe fn new() -> Self {
+        Self::available()
+    }
+
+    const fn available() -> Self {
         Self {
             issuance: Cell::new(InitialIssuance::Available),
         }

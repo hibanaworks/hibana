@@ -232,21 +232,7 @@ def generatedVerifiedProtocolPrimary : Hibana.VerifiedProtocolMember :=
     generatedVerifiedProtocolAccepted (by decide)
 
 def generatedVerifiedProtocolFamily : List Hibana.VerifiedProtocolMember := [
-  generatedVerifiedProtocolPrimary,
-  generatedVerifiedProtocolMember 2 generatedRolledChoreo
-    generatedRolledVerifiedProtocol generatedRolledVerifiedProtocolAccepted (by decide),
-  generatedVerifiedProtocolMember 2 generatedNestedRolledChoreo
-    generatedNestedRolledVerifiedProtocol generatedNestedRolledVerifiedProtocolAccepted (by decide),
-  generatedVerifiedProtocolMember 2 generatedResolvedChoreo
-    generatedResolvedVerifiedProtocol generatedResolvedVerifiedProtocolAccepted (by decide),
-  generatedVerifiedProtocolMember 2 generatedNestedResolvedChoreo
-    generatedNestedResolvedVerifiedProtocol generatedNestedResolvedVerifiedProtocolAccepted (by decide),
-  generatedVerifiedProtocolMember 2 generatedRolledResolvedChoreo
-    generatedRolledResolvedVerifiedProtocol generatedRolledResolvedVerifiedProtocolAccepted (by decide),
-  generatedVerifiedProtocolMember 2 generatedRejectingChoreo
-    generatedRejectingVerifiedProtocol generatedRejectingVerifiedProtocolAccepted (by decide),
-  generatedVerifiedProtocolMember 3 generatedCyclicRollChoreo
-    generatedCyclicRollVerifiedProtocol generatedCyclicRollVerifiedProtocolAccepted (by decide)
+@@GENERATED_VERIFIED_PROTOCOL_MEMBERS@@
 ]
 
 theorem generatedVerifiedProtocolFamilyCapabilitiesAccepted :
@@ -363,5 +349,9 @@ def generatedProductionRefinement
 
 #eval IO.println "hibana Lean production artifact passed transitions=7 operations=6 owners=8 kernel-refinement=external-premise owner-evidence=external-premise codecs=3 family=8 deployments=8 deployment-rejections=3 capabilities=6 agreement=static-exact-family profile=closing"
 "#,
+    )
+    .replace(
+        "@@GENERATED_VERIFIED_PROTOCOL_MEMBERS@@",
+        &super::physical_family::legacy_family_members(),
     )
 }

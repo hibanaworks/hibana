@@ -33,6 +33,18 @@ fn lean(output: &str, count: usize) -> AuditResult<()> {
     }
     Ok(())
 }
+/// The module command appends its declaration audit after the printed theorem reports.
+fn guarded_lean(output: &str, count: usize) -> AuditResult<()> {
+    let (reports, marker) = output
+        .trim_end_matches(['\r', '\n'])
+        .rsplit_once('\n')
+        .ok_or("missing compiled declaration audit")?;
+    require(
+        marker == "HIBANA_COMPILED_AXIOMS=0",
+        "expected final zero compiled-axiom report",
+    )?;
+    lean(reports, count)
+}
 fn run(args: &[String]) -> AuditResult<()> {
     require(args.len() >= 2, "missing proof validation mode")?;
     if args[1] == "module-self-test" {
@@ -62,13 +74,18 @@ fn run(args: &[String]) -> AuditResult<()> {
     require(args.len() >= 3, "missing evidence path")?;
     let text = read(Path::new(&args[2]))?;
     match args[1].as_str() {
-        "lean" => lean(
-            &text,
-            args.get(3)
+        "lean" | "guarded-lean" => {
+            let count = args
+                .get(3)
                 .ok_or("missing theorem count")?
                 .parse()
-                .map_err(|_| "invalid theorem count")?,
-        ),
+                .map_err(|_| "invalid theorem count")?;
+            if args[1] == "guarded-lean" {
+                guarded_lean(&text, count)
+            } else {
+                lean(&text, count)
+            }
+        }
         _ => Err("unknown proof validation mode".into()),
     }
 }
@@ -213,6 +230,28 @@ mod tests {
             good.replace("'B' does not depend on any axioms\n", ""),
         ] {
             assert!(lean(&bad, 2).is_err());
+        }
+    }
+
+    #[test]
+    fn guarded_report_checks_every_theorem_and_the_final_marker() {
+        let first = "'one' does not depend on any axioms";
+        let last = "'two' depends on axioms: [propext]";
+        let marker = "HIBANA_COMPILED_AXIOMS=0";
+        let reports = format!("{first}\n{last}\n");
+        let good = format!("{reports}{marker}\n");
+        assert!(lean(&reports, 2).is_ok());
+        assert!(guarded_lean(&good, 2).is_ok());
+        assert!(guarded_lean(&good, 1).is_err());
+        for invalid in [
+            reports,
+            good.replace(marker, "HIBANA_COMPILED_AXIOMS=1"),
+            good.replace("propext", "sorryAx"),
+            format!("{good}{marker}\n"),
+            format!("{marker}\n{first}\n{last}\n"),
+            format!("{first}\nunexpected output\n{last}\n{marker}\n"),
+        ] {
+            assert!(guarded_lean(&invalid, 2).is_err());
         }
     }
 }

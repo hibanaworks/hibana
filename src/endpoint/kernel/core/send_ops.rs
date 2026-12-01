@@ -250,7 +250,11 @@ where
         let lane_idx = pending.lane_idx();
         self.reconcile_retirements();
         if let Some(kind) = self.session_fault() {
-            lane_port::cancel_send_outgoing(&mut pending.transport, self.port_for_lane(lane_idx));
+            lane_port::cancel_send_outgoing(
+                &mut pending.transport,
+                self.port_for_lane(lane_idx),
+                self.context.sid,
+            );
             return Poll::Ready(Err(SendError::SessionFault(kind)));
         }
         let admission = match pending.commit_plan.as_mut() {
@@ -263,6 +267,7 @@ where
                 lane_port::cancel_send_outgoing(
                     &mut pending.transport,
                     self.port_for_lane(lane_idx),
+                    self.context.sid,
                 );
                 return Poll::Ready(Err(error));
             }
@@ -278,7 +283,6 @@ where
         cx: &mut core::task::Context<'_>,
     ) -> Poll<SendResult<()>> {
         let lane_idx = pending.lane_idx();
-        let port = self.port_for_lane(lane_idx);
         let lane_wire = pending.lane_wire();
         let prepared = &crate::invariant_some(pending.commit_plan.as_ref())
             .proof
@@ -291,11 +295,19 @@ where
             prepared.body_reentry(),
             event.eff_index().dense_ordinal() as u16,
         );
-        let transport_poll =
-            lane_port::poll_send_outgoing(&mut pending.transport, port, observation, cx);
+        // This interval includes scratch contention, user encoding, revalidation,
+        // and the SEND_POLL observer. The I/O call replaces the marker before
+        // entering the transport, and its answer supersedes the marker.
+        pending.transport.begin_pretransport();
+        let transport_poll = lane_port::poll_send_outgoing(self, pending, observation, cx);
+        pending.transport.end_pretransport();
         self.reconcile_retirements();
         if let Some(kind) = self.session_fault() {
-            lane_port::cancel_send_outgoing(&mut pending.transport, self.port_for_lane(lane_idx));
+            lane_port::cancel_send_outgoing(
+                &mut pending.transport,
+                self.port_for_lane(lane_idx),
+                self.context.sid,
+            );
             return Poll::Ready(Err(SendError::SessionFault(kind)));
         }
         match transport_poll {

@@ -97,7 +97,7 @@ impl<T> OutSlot<T> {
     fn write(self, value: T) {
         unsafe {
             // SAFETY: `OutSlot` is only constructed by raw endpoint callbacks
-            // for caller-owned uninitialized output storage. Each callback
+            // for caller-owned output storage initially containing Pending. Each callback
             // writes the slot exactly once before returning to the erased
             // endpoint future boundary.
             self.ptr.write(value);
@@ -264,6 +264,15 @@ impl KernelEndpointHeader {
     }
 }
 
+/// One typed input and its frontend's private lease-publication action. Both
+/// are consumed under the resident borrow, before any external notification.
+pub(crate) struct SendAcquisition<'a> {
+    pub(crate) input: crate::endpoint::kernel::lane_port::SendInput,
+    pub(crate) acquired: &'a mut dyn FnMut(),
+    /// Eager branch conversion cannot return a future if notification unwinds.
+    pub(crate) eager_branch: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct EndpointOps {
     pub(crate) split_parallel: unsafe fn(
@@ -283,6 +292,7 @@ pub(crate) struct EndpointOps {
         handle: OperationHandle,
         logical_label: u8,
         payload_kind: crate::eff::EventPayload,
+        acquisition: SendAcquisition<'_>,
     ) -> crate::endpoint::SendResult<()>,
     pub(crate) init_public_recv_state: unsafe fn(
         ptr: NonNull<()>,
@@ -303,18 +313,13 @@ pub(crate) struct EndpointOps {
         out: *mut Poll<crate::endpoint::RecvResult<u8>>,
     ),
     pub(crate) poll_branch_recv: for<'a, 'cx> unsafe fn(BranchRecvPollRequest<'a, 'cx>),
-    pub(crate) poll_send_admission: unsafe fn(
-        ptr: NonNull<()>,
-        handle: OperationHandle,
-        payload: Option<crate::endpoint::kernel::lane_port::SendInput>,
-        cx: &mut Context<'_>,
-        out: *mut (),
-    ),
+    pub(crate) poll_send_admission:
+        unsafe fn(ptr: NonNull<()>, handle: OperationHandle, waiters: WaiterTransfer, out: *mut ()),
     pub(crate) poll_send: unsafe fn(
         ptr: NonNull<()>,
         handle: OperationHandle,
-        payload: Option<crate::endpoint::kernel::lane_port::SendInput>,
         cx: &mut Context<'_>,
+        waiters: WaiterTransfer,
         out: *mut (),
     ),
 }
@@ -403,15 +408,30 @@ where
     where
         'cfg: 'r,
     {
+        // SAFETY: the caller supplies this live handle and the identity publication
+        // does not run any external callback.
+        unsafe { Self::with_public_endpoint_mut_publish(ptr, handle, missing, f, |value| value) }
+    }
+
+    unsafe fn with_public_endpoint_mut_publish<'r, R, P>(
+        ptr: NonNull<()>,
+        handle: OperationHandle,
+        missing: R,
+        f: impl FnOnce(&mut crate::endpoint::kernel::OperationKernel<'_, 'r, T>) -> R,
+        publish: impl FnOnce(R) -> P,
+    ) -> P
+    where
+        'cfg: 'r,
+    {
         let Some(actor) = (unsafe {
             // SAFETY: this callback-level helper applies the same carrier tag,
             // generation, and validated role preflight as direct raw endpoint projection.
             Self::resident_actor_from_header::<'r>(ptr, handle.endpoint)
         }) else {
-            return missing;
+            return publish(missing);
         };
         let Some(mut operation_lease) = actor.context.try_operation_lease() else {
-            return missing;
+            return publish(missing);
         };
         // Read the narrow header, then recover the whole view from its actor's
         // original allocation pointer. A header reborrow grants no provenance
@@ -425,6 +445,7 @@ where
             kernel.held = handle.held;
             f(kernel)
         });
+        let published = publish(result);
         if !actor.drain_retirements() || actor.context.live_views.get() == 0 {
             crate::invariant();
         }
@@ -434,13 +455,18 @@ where
             actor.context.public_generation.get(),
             actor.context.sid,
         );
+        let notify =
+            T::NOTIFY_RECV_RESOLUTION.then(|| actor.context.session.rendezvous().transport());
         drop(operation_lease);
         if fault.is_some() {
             // SAFETY: no kernel borrow or operation lease spans arbitrary
             // wake callbacks, including a fault discovered after a Pending poll.
             unsafe { Self::wake_public_actor_waiters(ptr, handle.endpoint) };
         }
-        result
+        if let Some(transport) = notify {
+            transport.wake_resolved_receivers();
+        }
+        published
     }
 
     /// A successful communication commit can enable another logical view.

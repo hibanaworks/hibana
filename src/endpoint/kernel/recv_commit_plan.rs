@@ -6,6 +6,7 @@ use super::{
 use crate::{
     endpoint::{RecvError, RecvResult},
     observe::ids,
+    rendezvous::SessionFaultKind,
     transport::{
         Transport,
         wire::{CodecError, Payload},
@@ -21,6 +22,38 @@ pub(super) struct RecvCommitPlan<'r> {
     kind: RecvCommitPlanKind,
     delta: PreparedCommitDelta,
     payload: RecvCommitPayload<'r>,
+}
+
+/// Owns the unresolved frame across validation, retirement callbacks and
+/// preflight. A terminal disposition disarms the unwind cleanup.
+struct RecvValidation<'a, 'op, 'r, T: Transport + 'r> {
+    kernel: &'a mut OperationKernel<'op, 'r, T>,
+    payload: Option<RecvCommitPayload<'r>>,
+}
+
+impl<'r, T: Transport> RecvValidation<'_, '_, 'r, T> {
+    fn discard(mut self) {
+        crate::invariant_some(self.payload.take()).discard_uncommitted();
+    }
+
+    fn into_payload(mut self) -> Payload<'r> {
+        crate::invariant_some(self.payload.take()).into_payload()
+    }
+}
+
+impl<T: Transport> Drop for RecvValidation<'_, '_, '_, T> {
+    fn drop(&mut self) {
+        if let Some(payload) = self.payload.take() {
+            payload.discard_uncommitted();
+            let kernel = &mut self.kernel;
+            kernel.operation.public_active_op = kernel.operation.public_active_op.fault();
+            kernel
+                .context
+                .session
+                .rendezvous()
+                .record_session_fault(kernel.context.sid, SessionFaultKind::DecodeFailed);
+        }
+    }
 }
 
 enum RecvCommitPlanKind {
@@ -103,10 +136,21 @@ where
     where
         F: FnOnce(Payload<'r>) -> Result<(), CodecError>,
     {
+        let RecvCommitPlan {
+            kind,
+            delta,
+            payload,
+        } = plan;
         let mut issue = None;
-        let validation = plan.payload.validate(|payload| {
-            if let Some(event) = plan.delta.event() {
-                issue = self.prepare_received_view(event.eff_index(), payload)?;
+        let guard = RecvValidation {
+            kernel: self,
+            payload: Some(payload),
+        };
+        let validation = crate::invariant_some(guard.payload.as_ref()).validate(|payload| {
+            if let Some(event) = delta.event() {
+                issue = guard
+                    .kernel
+                    .prepare_received_view(event.eff_index(), payload)?;
             }
             if issue.is_some() {
                 Ok(())
@@ -114,37 +158,33 @@ where
                 validate(payload).map_err(RecvError::Codec)
             }
         });
-        let retired = self.reconcile_retirements();
-        if let Some(kind) = self.session_fault() {
-            plan.payload.discard_uncommitted();
+        let retired = guard.kernel.reconcile_retirements();
+        if let Some(kind) = guard.kernel.session_fault() {
+            guard.discard();
             return Err(RecvError::SessionFault(kind));
         }
         if let Err(err) = validation {
-            plan.payload.discard_uncommitted();
+            guard.discard();
             return Err(err);
         }
 
         // A successful wire validator can drop a completed sibling without
         // faulting the session. A fresh visit still needs its entry resources.
         if retired
-            && !self
-                .preflight_roll_entry_views(plan.delta.event())
+            && !guard
+                .kernel
+                .preflight_roll_entry_views(delta.event())
                 .is_ok_and(|scope| {
-                    plan.delta
+                    delta
                         .body_reentry()
                         .same(scope.unwrap_or_else(crate::global::const_dsl::ScopeId::none))
                 })
         {
-            plan.payload.discard_uncommitted();
+            guard.discard();
             return Err(RecvError::PhaseInvariant);
         }
 
-        let RecvCommitPlan {
-            kind,
-            delta,
-            payload,
-        } = plan;
-        let payload = payload.into_payload();
+        let payload = guard.into_payload();
         let (committed, owner) =
             self.commit_prepared_delta(delta, issue.map(PreparedViewCommit::Issue));
         let output = match owner {

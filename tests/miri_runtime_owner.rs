@@ -1306,3 +1306,129 @@ fn reentrant_wake_reloads_lease_root_after_peer_drop_compaction() {
     assert!(peer2.is_none());
     assert!(matches!(recv.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
 }
+
+#[cfg(panic = "unwind")]
+#[path = "miri_runtime_owner/validator_unwind.rs"]
+mod validator_unwind;
+
+#[cfg(panic = "unwind")]
+#[path = "miri_runtime_owner/owned_recv_output.rs"]
+mod owned_recv_output;
+
+struct InterruptedOpenTransport {
+    opens: Rc<Cell<usize>>,
+    drops: Rc<Cell<usize>>,
+    interrupt_at: usize,
+}
+
+impl Transport for InterruptedOpenTransport {
+    type Tx<'a> = CountedTransportHandle;
+    type Rx<'a> = CountedTransportHandle;
+
+    fn open<'a>(&'a self, _: PortOpen) -> (Self::Tx<'a>, Self::Rx<'a>) {
+        let attempt = self.opens.get() + 1;
+        self.opens.set(attempt);
+        assert_ne!(attempt, self.interrupt_at, "interrupted setup");
+        let handle = || CountedTransportHandle {
+            drops: Rc::clone(&self.drops),
+        };
+        (handle(), handle())
+    }
+
+    fn poll_send<'f>(
+        &self,
+        _: &mut Self::Tx<'_>,
+        _: Outgoing<'f>,
+        _: &mut Context<'_>,
+    ) -> Poll<Result<(), TransportError>> {
+        Poll::Pending
+    }
+
+    fn cancel_send(&self, _: &mut Self::Tx<'_>) {}
+
+    fn poll_recv<'a>(
+        &'a self,
+        _: &'a mut Self::Rx<'_>,
+        _: &mut Context<'_>,
+    ) -> Poll<Result<ReceivedFrame<'a>, TransportError>> {
+        Poll::Pending
+    }
+
+    fn requeue<'a>(&self, _: &mut Self::Rx<'a>) -> Result<(), TransportError> {
+        Ok(())
+    }
+}
+
+// Reserve exactly the space needed for a single actor. A leaked unpublished
+// reservation must not let a larger slab conceal a failed rollback on retry.
+fn one_fanout_slab(slab: &mut [u8], role: &RoleProgram<0>) -> usize {
+    let mut lo = 0;
+    let mut hi = slab.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let mut storage = SessionKitStorage::<InterruptedOpenTransport>::uninit();
+        let kit = storage.init();
+        let fits = kit
+            .rendezvous(
+                &mut slab[..mid],
+                InterruptedOpenTransport {
+                    opens: Rc::new(Cell::new(0)),
+                    drops: Rc::new(Cell::new(0)),
+                    interrupt_at: usize::MAX,
+                },
+            )
+            .is_ok_and(|rv| rv.enter(SessionId::new(1), role).is_ok());
+        if fits {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    hi
+}
+
+fn check_interrupted_open(interrupt_at: usize) {
+    let role = fanout_program::<0>();
+    let sid = SessionId::new(816);
+    let opens = Rc::new(Cell::new(0));
+    let drops = Rc::new(Cell::new(0));
+    let mut slab = AlignedSlab([0; 65_536]);
+    let len = one_fanout_slab(&mut slab.0, &role);
+    let mut storage = SessionKitStorage::<InterruptedOpenTransport>::uninit();
+    let kit = storage.init();
+    let rendezvous = kit
+        .rendezvous(
+            &mut slab.0[..len],
+            InterruptedOpenTransport {
+                opens: Rc::clone(&opens),
+                drops: Rc::clone(&drops),
+                interrupt_at,
+            },
+        )
+        .unwrap();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rendezvous.enter(sid, &role)
+    }));
+    assert!(outcome.is_err());
+    assert_eq!(opens.get(), interrupt_at);
+    assert_eq!(drops.get(), (interrupt_at - 1) * 2);
+    let retry = rendezvous
+        .enter(sid, &role)
+        .expect("same role must be attachable after interrupted setup");
+    drop(retry);
+    assert_eq!(drops.get(), (opens.get() - 1) * 2);
+}
+
+#[test]
+fn interrupted_open_before_endpoint_init_can_retry() {
+    check_interrupted_open(1);
+}
+
+#[test]
+fn interrupted_open_after_endpoint_init_can_retry() {
+    check_interrupted_open(2);
+}
+
+#[cfg(panic = "unwind")]
+#[path = "miri_runtime_owner/published_close.rs"]
+mod published_close;

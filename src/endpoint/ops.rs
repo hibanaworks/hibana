@@ -164,15 +164,17 @@ impl<'e, 'r, const ROLE: u8, D> super::target::OperationTarget<'e, 'r, ROLE, D> 
         &mut self,
         logical_label: u8,
         payload_kind: crate::eff::EventPayload,
+        acquisition: carrier::SendAcquisition<'_>,
     ) -> SendResult<()> {
         // SAFETY: the issued handle and pinned carrier belong to this uniquely
-        // borrowed Endpoint. The callback stores the message contract by value.
+        // borrowed Endpoint. The callback only records acquisition and never calls user code.
         unsafe {
             (self.ops().init_public_send_state)(
                 self.erased_ptr(),
                 self.parts().1,
                 logical_label,
                 payload_kind,
+                acquisition,
             )
         }
     }
@@ -200,7 +202,48 @@ impl<'e, 'r, const ROLE: u8, D> super::target::OperationTarget<'e, 'r, ROLE, D> 
     pub(super) fn begin_public_branch_recv_state(&mut self) -> kernel::PublicOpLease {
         self.call_lease_op(self.ops().begin_public_branch_recv_state)
     }
+}
 
+struct PollBoundary<T, E, F: FnMut()> {
+    out: Poll<Result<T, E>>,
+    admission: bool,
+    interrupt: F,
+}
+
+impl<T, E, F: FnMut()> Drop for PollBoundary<T, E, F> {
+    fn drop(&mut self) {
+        if matches!(self.out, Poll::Ready(Err(_))) || (!self.admission && self.out.is_ready()) {
+            (self.interrupt)();
+        }
+    }
+}
+
+impl<'e, 'r, const ROLE: u8, D: Copy> super::target::OperationTarget<'e, 'r, ROLE, D> {
+    /// Raw callbacks publish into an initialized Pending slot before any further
+    /// drain or wake. If publication was terminal, an unwind records interruption
+    /// before dropping the owned result. Normal return moves the result out.
+    fn poll_at_boundary<T, E>(
+        &mut self,
+        admission: bool,
+        dispatch: impl FnOnce(
+            &carrier::EndpointOps,
+            core::ptr::NonNull<()>,
+            carrier::OperationHandle,
+            *mut Poll<Result<T, E>>,
+        ),
+    ) -> Poll<Result<T, E>> {
+        let (ptr, handle) = self.parts();
+        // SAFETY: the exclusive target borrow keeps the immutable vtable installed
+        // for this operation. Changing its local discriminant does not change ptr.
+        let ops = unsafe { ptr.as_ref().ops() };
+        let mut boundary = PollBoundary {
+            out: Poll::Pending,
+            admission,
+            interrupt: || self.interrupt(),
+        };
+        dispatch(ops, ptr.cast(), handle, &raw mut boundary.out);
+        core::mem::replace(&mut boundary.out, Poll::Pending)
+    }
     #[inline]
     pub(super) fn poll_recv(
         &mut self,
@@ -209,32 +252,29 @@ impl<'e, 'r, const ROLE: u8, D> super::target::OperationTarget<'e, 'r, ROLE, D> 
         validate: for<'a> fn(Payload<'a>) -> Result<(), CodecError>,
         cx: &mut Context<'_>,
     ) -> Poll<RecvResult<carrier::RawRecvOutput>> {
-        let mut out = core::mem::MaybeUninit::<Poll<RecvResult<carrier::RawRecvOutput>>>::uninit();
-        /* SAFETY: `self.parts().0` identifies this endpoint's carrier header,
-        `self.parts().1` names the same generation, and the local `out` slot is
-        written by `poll_recv` before `assume_init` reads it. */
-        unsafe {
-            (self.ops().poll_recv)(carrier::RecvPollRequest {
-                ptr: self.erased_ptr(),
-                handle: self.parts().1,
-                logical_label,
-                payload_kind,
-                validate,
-                cx,
-                out: out.as_mut_ptr(),
-            });
-            out.assume_init()
-        }
+        self.poll_at_boundary(false, |ops, ptr, handle, out| {
+            // SAFETY: the unique borrow selects this live carrier. The output
+            // slot is initialized and remains valid throughout the callback.
+            unsafe {
+                (ops.poll_recv)(carrier::RecvPollRequest {
+                    ptr,
+                    handle,
+                    logical_label,
+                    payload_kind,
+                    validate,
+                    cx,
+                    out,
+                });
+            }
+        })
     }
 
     #[inline]
     pub(super) fn poll_offer(&mut self, cx: &mut Context<'_>) -> Poll<RecvResult<u8>> {
-        let mut out = core::mem::MaybeUninit::<Poll<RecvResult<u8>>>::uninit();
-        /* SAFETY: the carrier callback receives this endpoint's header pointer and handle plus a local `MaybeUninit` out slot; the callback writes the poll result before returning and the slot is not read on any other path. */
-        unsafe {
-            (self.ops().poll_offer)(self.erased_ptr(), self.parts().1, cx, out.as_mut_ptr());
-            out.assume_init()
-        }
+        self.poll_at_boundary(false, |ops, ptr, handle, out| {
+            // SAFETY: the live operation target and output slot span this call.
+            unsafe { (ops.poll_offer)(ptr, handle, cx, out) }
+        })
     }
 
     #[inline]
@@ -245,63 +285,43 @@ impl<'e, 'r, const ROLE: u8, D> super::target::OperationTarget<'e, 'r, ROLE, D> 
         validate: for<'a> fn(Payload<'a>) -> Result<(), CodecError>,
         cx: &mut Context<'_>,
     ) -> Poll<RecvResult<carrier::RawRecvOutput>> {
-        let mut out = core::mem::MaybeUninit::<Poll<RecvResult<carrier::RawRecvOutput>>>::uninit();
-        /* SAFETY: `self.parts().0` identifies this endpoint's carrier header,
-        `self.parts().1` names the same generation, and the local `out` slot is
-        written by `poll_branch_recv` before `assume_init` reads it. */
-        unsafe {
-            (self.ops().poll_branch_recv)(carrier::BranchRecvPollRequest {
-                ptr: self.erased_ptr(),
-                handle: self.parts().1,
-                logical_label,
-                payload_kind,
-                validate,
-                cx,
-                out: out.as_mut_ptr(),
-            });
-            out.assume_init()
-        }
+        self.poll_at_boundary(false, |ops, ptr, handle, out| {
+            // SAFETY: the unique borrow selects this live carrier. The output
+            // slot is initialized and remains valid throughout the callback.
+            unsafe {
+                (ops.poll_branch_recv)(carrier::BranchRecvPollRequest {
+                    ptr,
+                    handle,
+                    logical_label,
+                    payload_kind,
+                    validate,
+                    cx,
+                    out,
+                });
+            }
+        })
     }
 
     #[inline]
     pub(crate) fn poll_send_admission(
         &mut self,
-        cx: &mut Context<'_>,
-        payload: Option<kernel::lane_port::SendInput>,
+        waiters: carrier::WaiterTransfer,
     ) -> Poll<SendResult<()>> {
-        let mut out = core::mem::MaybeUninit::<Poll<SendResult<()>>>::uninit();
-        // SAFETY: this target retains the issued operation's exclusive borrow.
-        // The callback writes the correctly typed local result before return.
-        unsafe {
-            (self.ops().poll_send_admission)(
-                self.erased_ptr(),
-                self.parts().1,
-                payload,
-                cx,
-                out.as_mut_ptr().cast(),
-            );
-            out.assume_init()
-        }
+        self.poll_at_boundary(true, |ops, ptr, handle, out| {
+            // SAFETY: the erased slot has the type selected by this send callback.
+            unsafe { (ops.poll_send_admission)(ptr, handle, waiters, out.cast()) }
+        })
     }
 
     #[inline]
     pub(crate) fn poll_send(
         &mut self,
         cx: &mut Context<'_>,
-        payload: Option<kernel::lane_port::SendInput>,
+        waiters: carrier::WaiterTransfer,
     ) -> Poll<SendResult<kernel::SendCommitOutcome<'r>>> {
-        let mut out =
-            core::mem::MaybeUninit::<Poll<SendResult<kernel::SendCommitOutcome<'r>>>>::uninit();
-        /* SAFETY: the carrier callback receives this endpoint's header pointer and handle plus a local `MaybeUninit` out slot; the callback writes the poll result before returning and the slot is not read on any other path. */
-        unsafe {
-            (self.ops().poll_send)(
-                self.erased_ptr(),
-                self.parts().1,
-                payload,
-                cx,
-                out.as_mut_ptr().cast(),
-            );
-            out.assume_init()
-        }
+        self.poll_at_boundary(false, |ops, ptr, handle, out| {
+            // SAFETY: the erased slot has the type selected by this send callback.
+            unsafe { (ops.poll_send)(ptr, handle, cx, waiters, out.cast()) }
+        })
     }
 }

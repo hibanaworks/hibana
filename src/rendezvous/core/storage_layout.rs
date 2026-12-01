@@ -88,13 +88,18 @@ where
 {
     #[inline]
     pub(crate) fn slab_ptr_and_len(&self) -> (*mut u8, usize) {
-        (self.slab_ptr, self.slab_len)
+        (self.send_storage.base, self.send_storage.len)
     }
 
     #[inline]
     pub(crate) fn endpoint_storage_floor(&self) -> usize {
         let (_, slab_len) = self.slab_ptr_and_len();
-        let mut floor = slab_len;
+        let mut floor = self
+            .send_storage
+            .ranges()
+            .map(|span| span.start)
+            .min()
+            .unwrap_or(slab_len);
         let mut idx = 0usize;
         while idx < self.endpoint_lease_slot_count() {
             let slot = crate::invariant_some(self.endpoint_lease_slot_by_index(idx));

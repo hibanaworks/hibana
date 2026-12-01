@@ -5,6 +5,33 @@ use crate::global::role_program::{
     LaneSetView, PackedLaneRange, image_impl::parallel_masks::HEADER_BYTES,
 };
 
+/// Each arm contains validated records in strictly increasing logical view
+/// order. Records from different source parallel markers are never combined.
+const fn sibling_masks_disjoint(mut left: &[u8], mut right: &[u8]) -> bool {
+    while !left.is_empty() && !right.is_empty() {
+        let left_view = left[0];
+        let right_view = right[0];
+        let left_len = left[HEADER_BYTES - 1] as usize;
+        let right_len = right[HEADER_BYTES - 1] as usize;
+        if left_view == right_view {
+            let mut byte = 0;
+            while byte < left_len && byte < right_len {
+                if left[HEADER_BYTES + byte] & right[HEADER_BYTES + byte] != 0 {
+                    return false;
+                }
+                byte += 1;
+            }
+        }
+        if left_view <= right_view {
+            left = left.split_at(HEADER_BYTES + left_len).1;
+        }
+        if right_view <= left_view {
+            right = right.split_at(HEADER_BYTES + right_len).1;
+        }
+    }
+    true
+}
+
 impl RoleImageRef {
     /// Reset tokens are needed when a view can borrow a parallel fragment
     /// inside a repeated region. A participant may hold separate endpoints
@@ -86,8 +113,13 @@ impl RoleImageRef {
         while marker < self.program.source_scope_marker_count() {
             if let Some((start, split, stop)) = self.program.source_parallel_at(marker) {
                 let ranges = [(start, split), (split, stop)];
+                let marker_start = offset;
+                let mut split_offset = offset;
                 let mut arm = 0;
                 while arm < 2 {
+                    if arm == 1 {
+                        split_offset = offset;
+                    }
                     let (start, stop) = ranges[arm];
                     let first = rows.bound(start);
                     let end = rows.bound(stop);
@@ -139,6 +171,16 @@ impl RoleImageRef {
                     }
                     arm += 1;
                 }
+                let table = self
+                    .blob
+                    .as_slice()
+                    .split_at(self.columns.lane_bits.offset as usize)
+                    .1;
+                let marker_bytes = table.split_at(offset).0.split_at(marker_start).1;
+                let (left, right) = marker_bytes.split_at(split_offset - marker_start);
+                if !sibling_masks_disjoint(left, right) {
+                    invalid_resident_descriptor();
+                }
             }
             marker += 1;
         }
@@ -187,12 +229,51 @@ impl RoleImageRef {
 
 #[cfg(all(test, hibana_repo_tests))]
 mod tests {
+    #[test]
+    fn sibling_masks_compare_every_common_byte_only_for_the_same_view() {
+        fn record(view: u8, bits: &[u8]) -> std::vec::Vec<u8> {
+            let mut row = std::vec![view, 0, 0, 1, 0, bits.len() as u8];
+            row.extend_from_slice(bits);
+            row
+        }
+        use super::sibling_masks_disjoint as check;
+        let left = [record(0, &[1]), record(4, &[1, 128]), record(255, &[2])].concat();
+        let mut right = [record(1, &[1]), record(4, &[2, 128, 16]), record(253, &[2])].concat();
+        assert!(!check(&left, &right)); // Different first lanes, shared lane 15.
+        assert!(!check(&right, &left));
+        right[7 + super::HEADER_BYTES + 1] = 64;
+        assert!(check(&left, &right));
+        assert!(check(&right, &left));
+        assert!(check(&[], &right));
+        assert!(check(&left, &[]));
+    }
+
+    #[test]
+    fn sequential_parallel_markers_can_reuse_their_fragment_lanes() {
+        use crate::{g, runtime::program::project};
+        let src = g::seq(
+            g::par(
+                g::send::<0, 1, g::Msg<74, ()>>(),
+                g::send::<0, 2, g::Msg<75, ()>>(),
+            ),
+            g::par(
+                g::send::<0, 1, g::Msg<76, ()>>(),
+                g::send::<0, 2, g::Msg<77, ()>>(),
+            ),
+        );
+        let projected = project::<0>(&src);
+        let image = projected.role_image_ref();
+        for (start, stop) in [(0, 1), (1, 2), (2, 3), (3, 4)] {
+            assert!(image.parallel_borrow_mask(0, start, stop).is_some());
+        }
+    }
+
     use super::*;
     use crate::{
         g,
-        global::role_program::{RoleLocalDirection, project},
+        global::role_program::{RoleImageColumns, RoleLocalDirection, project},
     };
-    use std::{boxed::Box, panic::catch_unwind};
+    use std::{panic::catch_unwind, sync::OnceLock};
 
     #[test]
     fn reset_epochs_exist_only_for_projected_repeated_parallel_fragments() {
@@ -313,22 +394,26 @@ mod tests {
                 ),
                 "mutation {mutation} must reach the independent semantic validator"
             );
-            let bytes = Box::into_raw(Box::new(bytes));
+            static INPUTS: [OnceLock<[u8; 2048]>; 4] = [const { OnceLock::new() }; 4];
+            static TRUNCATED_COLUMNS: OnceLock<RoleImageColumns> = OnceLock::new();
+            let resident = INPUTS[mutation].get_or_init(|| bytes);
+            assert_eq!(resident, &bytes);
+            let resident_columns = if mutation == 3 {
+                TRUNCATED_COLUMNS.get_or_init(|| columns)
+            } else {
+                rows.columns
+            };
+            assert_eq!(resident_columns.lane_bits.len, columns.lane_bits.len);
             assert!(
                 catch_unwind(|| RoleImageRef::new(
                     rows.program,
                     rows.role,
                     rows.facts,
-                    Box::leak(Box::new(columns)),
-                    // SAFETY: this allocation stays live through validation.
-                    // A rejected constructor cannot let its reference escape.
-                    unsafe { &*bytes }
+                    resident_columns,
+                    resident,
                 ))
                 .is_err()
             );
-            // SAFETY: rejection has unwound every image borrowing this unique
-            // allocation. No RoleImageRef escaped, so the test can reclaim it.
-            unsafe { drop(Box::from_raw(bytes)) };
         }
     }
 

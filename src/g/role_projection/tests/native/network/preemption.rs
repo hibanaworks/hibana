@@ -1,24 +1,34 @@
 //! A peer can finish while the original send still awaits its TCP receipt.
-use super::super::{Loan, Read, Value, g, preemption};
+#[path = "../preemption/program.rs"]
+mod program;
 use super::{Broker, NetworkTransport, Process, inbox};
+use crate::g;
 use crate::{
     endpoint::proof_snapshot::view_tag,
     runtime::{SessionKitStorage, ids::SessionId},
 };
 use core::pin::pin;
+use program::{Global as PreemptionGlobal, Loan, Read, Value};
 use std::{net::SocketAddr, process::Command, string::ToString, time::Duration, vec};
 
 const SID: SessionId = SessionId::new(9023);
-const BROKER: &str = "g::role_projection::tests::native::network::preemption::broker_process";
-const WORKER: &str = "g::role_projection::tests::native::network::preemption::worker_process";
-const PEER: &str =
-    "g::role_projection::tests::native::network::preemption::independent_peer_process";
+// The generated-proof shard and the repository tests use different module
+// roots. Libtest omits the crate name from both sets of child entry points.
+fn child_entry(name: &str) -> std::string::String {
+    let (_, module) = module_path!().split_once("::").unwrap();
+    std::format!("{module}::{name}")
+}
 type Independent = g::Msg<93, u32>;
-type Global = g::Par<preemption::Global, g::Send<0, 2, Independent>>;
+type Global = g::Par<PreemptionGlobal, g::Send<0, 2, Independent>>;
 
+#[path = "preemption/publication.rs"]
 mod publication;
 
-#[hibana_runtime::main]
+#[cfg_attr(target_os = "macos", hibana_runtime::main)]
+#[cfg_attr(
+    target_os = "linux",
+    hibana_runtime::main(super::inbox::platform::driver())
+)]
 #[test]
 async fn a_tcp_receiver_returns_the_resource_while_the_send_is_pending_between_polls()
 -> core::result::Result<(), hibana::EndpointError> {
@@ -27,16 +37,26 @@ async fn a_tcp_receiver_returns_the_resource_while_the_send_is_pending_between_p
     // SAFETY: this namespace has one issuer. Its children and inbox are fenced
     // before the binding, including while unwinding.
     let binding = unsafe { crate::runtime::transport::EndpointBinding::new() };
-    let broker = Broker::start(BROKER).await;
+    let broker = Broker::start(&child_entry("broker_process")).await;
     let mut child = Process::spawn(
         Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", WORKER, "--nocapture"])
+            .args([
+                "--ignored",
+                "--exact",
+                &child_entry("worker_process"),
+                "--nocapture",
+            ])
             .env("HIBANA_NETWORK_ADDRESS", broker.address.to_string()),
     )
     .unwrap();
     let mut peer = Process::spawn(
         Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", PEER, "--nocapture"])
+            .args([
+                "--ignored",
+                "--exact",
+                &child_entry("independent_peer_process"),
+                "--nocapture",
+            ])
             .env("HIBANA_NETWORK_ADDRESS", broker.address.to_string()),
     )
     .unwrap();
@@ -172,7 +192,11 @@ async fn a_tcp_receiver_returns_the_resource_while_the_send_is_pending_between_p
     Ok(())
 }
 
-#[hibana_runtime::main]
+#[cfg_attr(target_os = "macos", hibana_runtime::main)]
+#[cfg_attr(
+    target_os = "linux",
+    hibana_runtime::main(super::inbox::platform::driver())
+)]
 #[test]
 #[ignore = "delayed TCP acknowledgement server exercised by the parent fixture"]
 async fn broker_process() -> core::result::Result<(), hibana::EndpointError> {
@@ -188,7 +212,11 @@ async fn broker_process() -> core::result::Result<(), hibana::EndpointError> {
     Ok(())
 }
 
-#[hibana_runtime::main]
+#[cfg_attr(target_os = "macos", hibana_runtime::main)]
+#[cfg_attr(
+    target_os = "linux",
+    hibana_runtime::main(super::inbox::platform::driver())
+)]
 #[test]
 #[ignore = "separate peer exercised by the pending-send network fixture"]
 async fn worker_process() -> core::result::Result<(), hibana::EndpointError> {
@@ -231,7 +259,11 @@ async fn worker_process() -> core::result::Result<(), hibana::EndpointError> {
     Ok(())
 }
 
-#[hibana_runtime::main]
+#[cfg_attr(target_os = "macos", hibana_runtime::main)]
+#[cfg_attr(
+    target_os = "linux",
+    hibana_runtime::main(super::inbox::platform::driver())
+)]
 #[test]
 #[ignore = "separate peer exercised by the parallel pending-send fixture"]
 async fn independent_peer_process() -> core::result::Result<(), hibana::EndpointError> {

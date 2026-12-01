@@ -106,7 +106,14 @@ impl PendingRecv {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SendIoState {
     Unpolled,
+    /// The transport has not seen the frame; synchronous preparation can call user code.
+    BeforeTransport,
     TransportPending,
+    /// Entering the callback consumes the previous Pending evidence. Until
+    /// it returns, the transport may already have taken or delivered its frame.
+    PollingTransport,
+    /// The transport accepted; local commit is still in progress.
+    Accepted,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -115,14 +122,38 @@ pub(super) enum SendCarrier {
     Transport,
 }
 
-pub(super) struct PendingSend {
-    payload: SendInput,
+// The encoder input is needed only before the carrier first parks. Afterwards
+// the immutable parked frame is the complete source for a retry. The separate
+// commit plan retains any transferred endpoint identity until commit or cancel.
+enum SendPayload<'r> {
+    Initial(SendInput),
+    Parked(Option<crate::rendezvous::core::StoredSendFrame<'r>>),
+}
+
+impl SendPayload<'_> {
+    fn initial(&self) -> &SendInput {
+        let Self::Initial(input) = self else {
+            crate::invariant()
+        };
+        input
+    }
+
+    fn parked_bytes(&self) -> &[u8] {
+        let Self::Parked(frame) = self else {
+            crate::invariant()
+        };
+        frame.as_ref().map_or(&[], |frame| frame.bytes())
+    }
+}
+
+pub(super) struct PendingSend<'r> {
+    payload: SendPayload<'r>,
     meta: crate::transport::SendMeta,
     carrier: SendCarrier,
     state: SendIoState,
 }
 
-impl PendingSend {
+impl PendingSend<'_> {
     #[inline]
     pub(super) const fn new(
         payload: SendInput,
@@ -130,7 +161,7 @@ impl PendingSend {
         carrier: SendCarrier,
     ) -> Self {
         Self {
-            payload,
+            payload: SendPayload::Initial(payload),
             meta,
             carrier,
             state: SendIoState::Unpolled,
@@ -138,8 +169,39 @@ impl PendingSend {
     }
 
     #[inline]
-    fn transport_is_pending(&self) -> bool {
-        self.state == SendIoState::TransportPending
+    pub(super) fn begin_pretransport(&mut self) {
+        if self.state == SendIoState::Unpolled {
+            self.state = SendIoState::BeforeTransport;
+        }
+    }
+
+    #[inline]
+    pub(super) fn end_pretransport(&mut self) {
+        if self.state == SendIoState::BeforeTransport {
+            self.state = SendIoState::Unpolled;
+        }
+    }
+
+    /// Preparation interrupted before submission owns the original frame and plan.
+    /// A subsequent poll can encode it again; Drop owes no transport cancellation.
+    pub(super) fn restore_after_unwind(&mut self) -> bool {
+        if self.state == SendIoState::BeforeTransport {
+            self.state = SendIoState::Unpolled;
+            return true;
+        }
+        self.transport_is_pending()
+    }
+
+    #[inline]
+    pub(super) fn transport_is_pending(&self) -> bool {
+        matches!(self.state, SendIoState::TransportPending)
+    }
+
+    pub(super) fn acceptance_may_be_unpublished(&self) -> bool {
+        matches!(
+            self.state,
+            SendIoState::PollingTransport | SendIoState::Accepted
+        )
     }
 }
 
@@ -190,18 +252,20 @@ pub(super) fn poll_recv_frame<'r, T>(
 where
     T: Transport + 'r,
 {
-    let (payload, observed) = match poll_recv_payload(pending, port, cx) {
-        Poll::Pending => return Poll::Pending,
-        Poll::Ready(Ok(frame)) => frame,
-        Poll::Ready(Err(err)) => return Poll::Ready(Err(RecvError::Transport(err))),
-    };
+    let (payload, observed, resolution) =
+        match poll_recv_payload(pending, port, expected.session_raw, cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Ok(frame)) => frame,
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(RecvError::Transport(err))),
+        };
     let Some(observation) = observed else {
         return Poll::Ready(Ok(ReceivedFrame::from_descriptor_checked_payload(
             port,
             payload,
             expected.source_role,
             expected.label,
-        )));
+        )
+        .with_resolution(resolution)));
     };
     if let Some(kind) = observation.mismatch_expected(
         expected.session_raw,
@@ -210,6 +274,7 @@ where
         expected.target_role,
         expected.label,
     ) {
+        resolution.discard();
         emit_transport_mismatch_observation(
             port,
             expected.session_raw,
@@ -218,7 +283,8 @@ where
         );
         return Poll::Ready(Err(RecvError::PhaseInvariant));
     }
-    let frame = PreambleFrame::from_accepted_payload(port, payload, observation);
+    let frame = PreambleFrame::from_accepted_payload(port, payload, observation)
+        .with_resolution(resolution);
     match frame.accept_parts(
         expected.session_raw,
         expected.target_role,
@@ -252,11 +318,12 @@ pub(super) fn poll_recv_frame_preamble<'r, T>(
 where
     T: Transport + 'r,
 {
-    let (payload, observed) = match poll_recv_payload(pending, port, cx) {
-        Poll::Pending => return Poll::Pending,
-        Poll::Ready(Ok(frame)) => frame,
-        Poll::Ready(Err(err)) => return Poll::Ready(Err(RecvError::Transport(err))),
-    };
+    let (payload, observed, resolution) =
+        match poll_recv_payload(pending, port, expected_session_raw, cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Ok(frame)) => frame,
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(RecvError::Transport(err))),
+        };
     if let Some(observation) = observed
         && let Some(kind) = observation.mismatch_preamble(
             expected_session_raw,
@@ -264,6 +331,7 @@ where
             expected_target_role,
         )
     {
+        resolution.discard();
         emit_transport_mismatch_observation(
             port,
             expected_session_raw,
@@ -275,28 +343,42 @@ where
     match observed {
         Some(observed) => Poll::Ready(Ok(PreambleFrame::from_accepted_payload(
             port, payload, observed,
-        ))),
-        None => Poll::Ready(Ok(PreambleFrame::from_deterministic_payload(port, payload))),
+        )
+        .with_resolution(resolution))),
+        None => {
+            Poll::Ready(Ok(PreambleFrame::from_deterministic_payload(port, payload)
+                .with_resolution(resolution)))
+        }
     }
 }
 
 fn poll_recv_payload<'r, T>(
     pending: &mut PendingRecv,
     port: &Port<'r, T>,
+    session_raw: u32,
     cx: &mut Context<'_>,
-) -> Poll<Result<(Payload<'r>, Option<FrameObservation>), TransportError>>
+) -> Poll<
+    Result<
+        (
+            Payload<'r>,
+            Option<FrameObservation>,
+            crate::transport::RecvResolution<'r>,
+        ),
+        TransportError,
+    >,
+>
 where
     T: Transport + 'r,
 {
     pending.begin_poll(port);
     let transport = port.transport();
     let rx_ptr = port.rx_ptr();
-    let poll = unsafe {
-        // SAFETY: `Port` owns the Rx handle for this lane. `PendingRecv`
-        // enters a receive poll only when no frame receipt is unresolved and
-        // serializes in-flight polls by port identity.
-        transport.poll_recv(&mut *rx_ptr, cx)
-    };
+    let poll =
+        port.with_transport_callback(crate::session::types::SessionId::new(session_raw), || {
+            // SAFETY: Port owns the lane's Rx. No frame receipt is outstanding,
+            // and PendingRecv serializes in-flight polls by port identity.
+            unsafe { transport.poll_recv(&mut *rx_ptr, cx) }
+        });
     match poll {
         Poll::Pending => Poll::Pending,
         Poll::Ready(Err(err)) => {
@@ -304,12 +386,13 @@ where
             Poll::Ready(Err(err))
         }
         Poll::Ready(Ok(received)) => {
+            received.resolution().preview();
             let observed = received
                 .evidence()
                 .frame_header()
                 .map(FrameObservation::from_header);
             pending.clear();
-            Poll::Ready(Ok((received.payload(), observed)))
+            Poll::Ready(Ok((received.payload(), observed, received.resolution())))
         }
     }
 }
@@ -340,55 +423,63 @@ where
 
 #[inline]
 pub(super) fn poll_send_outgoing<'r, T>(
-    pending: &mut PendingSend,
-    port: &Port<'r, T>,
+    kernel: &mut super::core::OperationKernel<'_, 'r, T>,
+    io: &mut super::core::PendingSendIo<'r>,
     observation: crate::observe::core::TapEvent,
     cx: &mut Context<'_>,
 ) -> Poll<Result<(), SendError>>
 where
     T: Transport + 'r,
 {
+    let lane_idx = io.lane_idx();
+    let pending = &mut io.transport;
     if pending.carrier == SendCarrier::Local {
         if pending.transport_is_pending() {
             crate::invariant();
         }
         let mut unit_payload = [];
-        return Poll::Ready(
-            pending
-                .payload
-                .encode_into(pending.meta.eff_index, &mut unit_payload)
-                .map(|_| ()),
-        );
+        pending
+            .payload
+            .initial()
+            .encode_into(pending.meta.eff_index, &mut unit_payload)?;
+        return kernel.revalidate_send(io);
     }
-    let Some(mut scratch_lease) = port.rendezvous().try_scratch_lease() else {
+    let rv = kernel.port_for_lane(lane_idx).rendezvous();
+    let Some(mut scratch_lease) = rv.try_scratch_lease() else {
         cx.waker().wake_by_ref();
         return Poll::Pending;
     };
-    let scratch = port.rendezvous().scratch(&mut scratch_lease);
-    let encoded_len = match pending.payload.encode_into(pending.meta.eff_index, scratch) {
-        Ok(encoded_len) => encoded_len,
-        Err(err) => {
-            if pending.transport_is_pending() {
-                let transport = port.transport();
-                let tx_ptr = port.tx_ptr();
-                pending.state = SendIoState::Unpolled;
-                unsafe {
-                    // SAFETY: the pending state records an armed transport poll and this
-                    // port owns its lane-local Tx handle. The state is detached before
-                    // external cancellation, so reentry cannot consume it twice.
-                    transport.cancel_send(&mut *tx_ptr);
-                }
-            }
-            return Poll::Ready(Err(err));
-        }
+    let retry = pending.transport_is_pending();
+    let mut initial = (!retry).then(|| rv.send_scratch(&mut scratch_lease));
+    let encoded_len = if retry {
+        pending.payload.parked_bytes().len()
+    } else {
+        pending.payload.initial().encode_into(
+            pending.meta.eff_index,
+            crate::invariant_some(initial.as_mut()).bytes,
+        )?
     };
+    // Encoding can run caller code that drops a sibling or faults this run.
+    // Recheck the prepared event before giving its bytes to the transport.
+    core::task::ready!(kernel.revalidate_send(io))?;
+    // A synchronous recorder can retire a sibling before the wire accepts
+    // the frame. Apply those retirements before borrowing the Tx handle.
+    if kernel.port_for_lane(lane_idx).tap().push(observation) {
+        core::task::ready!(kernel.revalidate_send(io))?;
+    }
+    let pending = &mut io.transport;
+    let port = kernel.port_for_lane(lane_idx);
     let outgoing = Outgoing {
         meta: pending.meta,
-        payload: Payload::new(&scratch[..encoded_len]),
+        payload: Payload::new(if retry {
+            pending.payload.parked_bytes()
+        } else {
+            &crate::invariant_some(initial.as_ref()).bytes[..encoded_len]
+        }),
     };
     let transport = port.transport();
     let tx_ptr = port.tx_ptr();
-    crate::observe::core::emit(port.tap(), observation);
+    pending.state = SendIoState::PollingTransport;
     let poll = unsafe {
         // SAFETY: the scoped scratch lease keeps `outgoing` stable for this call,
         // and `Port` owns the lane-local Tx handle. The transport signature cannot
@@ -399,18 +490,38 @@ where
     match poll {
         Poll::Pending => {
             pending.state = SendIoState::TransportPending;
+            if !retry {
+                let saved = if encoded_len == 0 {
+                    None
+                } else if let Some(frame) = crate::invariant_some(initial).park(encoded_len) {
+                    Some(frame)
+                } else {
+                    // The transport may have staged bytes even when there is
+                    // insufficient slab capacity to retain a retry image.
+                    cancel_send_outgoing(pending, port, kernel.context.sid);
+                    return Poll::Ready(Err(SendError::Transport(TransportError::Capacity)));
+                };
+                pending.payload = SendPayload::Parked(saved);
+            }
             Poll::Pending
         }
-        Poll::Ready(result) => {
+        Poll::Ready(Ok(())) => {
+            pending.state = SendIoState::Accepted;
+            Poll::Ready(Ok(()))
+        }
+        Poll::Ready(Err(error)) => {
             pending.state = SendIoState::Unpolled;
-            Poll::Ready(result.map_err(SendError::Transport))
+            Poll::Ready(Err(SendError::Transport(error)))
         }
     }
 }
 
 #[inline]
-pub(super) fn cancel_send_outgoing<'r, T>(pending: &mut PendingSend, port: &Port<'r, T>)
-where
+pub(super) fn cancel_send_outgoing<'r, T>(
+    pending: &mut PendingSend<'_>,
+    port: &Port<'r, T>,
+    sid: crate::session::types::SessionId,
+) where
     T: Transport + 'r,
 {
     if !pending.transport_is_pending() {
@@ -419,12 +530,12 @@ where
     let transport = port.transport();
     let tx_ptr = port.tx_ptr();
     pending.state = SendIoState::Unpolled;
-    unsafe {
+    port.with_transport_callback(sid, || {
         // SAFETY: the pending state records an armed transport poll and this
         // port owns its lane-local Tx handle. The state was detached before
         // external cancellation, preventing duplicate reentrant cleanup.
-        transport.cancel_send(&mut *tx_ptr);
-    }
+        unsafe { transport.cancel_send(&mut *tx_ptr) };
+    });
 }
 
 #[cfg(test)]

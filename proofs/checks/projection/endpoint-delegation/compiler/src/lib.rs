@@ -6,6 +6,13 @@
 #[cfg(hibana_repo_tests)]
 compile_error!("the standalone delegation model must not enable core repository fixtures");
 
+#[cold]
+#[inline(never)]
+#[track_caller]
+pub(crate) const fn invariant() -> ! {
+    panic!()
+}
+
 #[path = "../../../../../../src/g/source/tree.rs"]
 mod tree;
 mod ownership {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::global::compiled::images::{CompiledProgramRef, ProgramImageBytes, ProgramImagePlan};
 use crate::global::{
     const_dsl::ScopeId,
     role_program::{BlobPtr, RoleLaneImage},
@@ -8,7 +9,7 @@ use crate::{
     g::{Msg, Par, ProgramShape, ProgramSourceData, Roll, Route, Send, Seq},
     global::compiled::lowering::CompiledProgramImage,
 };
-use std::{boxed::Box, format, string::String};
+use std::{boxed::Box, format, string::String, sync::OnceLock};
 
 #[path = "conflict_reuse/original.rs"]
 mod original;
@@ -59,23 +60,78 @@ fn compare<const E: usize, const N: usize>(
     old.is_ok()
 }
 
-fn case<Shape: ProgramShape>(totals: &mut [usize; 4]) {
-    let source = ProgramSourceData::<512>::lower::<Shape>();
-    case_source(source.eff_list(), totals);
+// An image's byte, column and descriptor owners must all outlive its static references.
+// Every independent original/new role pair has two different slots, even for equal bytes.
+struct ResidentRole {
+    bytes: OnceLock<[u8; 4096]>,
+    columns: OnceLock<RoleImageColumns>,
+    image: OnceLock<RoleImageRef>,
 }
 
-fn case_source(source: &EffList<512>, totals: &mut [usize; 4]) {
+impl ResidentRole {
+    const fn new() -> Self {
+        Self {
+            bytes: OnceLock::new(),
+            columns: OnceLock::new(),
+            image: OnceLock::new(),
+        }
+    }
+
+    fn bytes(&'static self, candidate: [u8; 4096]) -> &'static [u8; 4096] {
+        let bytes = self.bytes.get_or_init(|| candidate);
+        assert_eq!(bytes, &candidate);
+        bytes
+    }
+
+    fn image(
+        &'static self,
+        global: &'static CompiledProgramRef,
+        role: u8,
+        facts: RuntimeRoleFacts,
+        columns: RoleImageColumns,
+        bytes: &'static [u8; 4096],
+    ) -> &'static RoleImageRef {
+        let resident = self.columns.get_or_init(|| columns);
+        assert_eq!(format!("{resident:?}"), format!("{columns:?}"));
+        let checked = RoleImageRef::new(global, role, facts, resident, bytes);
+        self.image.get_or_init(|| checked)
+    }
+}
+
+struct CorpusProgram<const ROLES: usize> {
+    bytes: OnceLock<ProgramImageBytes<4096>>,
+    program: OnceLock<CompiledProgramRef>,
+    roles: [[ResidentRole; 2]; ROLES],
+}
+
+impl<const ROLES: usize> CorpusProgram<ROLES> {
+    const fn new() -> Self {
+        Self {
+            bytes: OnceLock::new(),
+            program: OnceLock::new(),
+            roles: [const { [const { ResidentRole::new() }; 2] }; ROLES],
+        }
+    }
+}
+
+const fn role_count<Shape: ProgramShape>() -> usize {
+    let source = ProgramSourceData::<512>::lower::<Shape>();
+    CompiledProgramImage::scan_const(source.eff_list()).max_role() as usize + 1
+}
+
+fn case_source<const ROLES: usize>(
+    source: &EffList<512>,
+    fixture: &'static CorpusProgram<ROLES>,
+    totals: &mut [usize; 4],
+) {
     let scopes = projection::ScopeFacts::new(source);
     let compiled = CompiledProgramImage::scan_const(source);
-    use crate::global::compiled::images::{ProgramImageBytes, ProgramImagePlan};
+    assert_eq!(ROLES, compiled.max_role() as usize + 1);
     let global_columns = ProgramImagePlan::from_program(source).columns();
-    let global_bytes = Box::leak(Box::new(ProgramImageBytes::<4096>::from_image(
-        source,
-        global_columns,
-    )));
-    let global = Box::leak(Box::new(
-        global_bytes.compiled_ref(&compiled, global_columns),
-    ));
+    let candidate = ProgramImageBytes::<4096>::from_image(source, global_columns);
+    let global_bytes = fixture.bytes.get_or_init(|| candidate);
+    let checked = global_bytes.compiled_ref(&compiled, global_columns);
+    let global = fixture.program.get_or_init(|| checked);
     for role in 0..=compiled.max_role() {
         let counts = compiled.role_lowering_counts(
             source,
@@ -111,7 +167,7 @@ fn case_source(source: &EffList<512>, totals: &mut [usize; 4]) {
         let full_plan = RoleImagePlan::from_program_reference((source, &scopes), full_facts, role);
         normalized_compare(
             (source, &scopes),
-            global,
+            (global, &fixture.roles[role as usize]),
             full_facts,
             full_plan.columns,
             facts,
@@ -280,21 +336,28 @@ fn overlapping_marker_failures_match() {
 fn emitted_projection_bytes_and_errors_match_original_corpus() {
     overlapping_marker_failures_match();
     let mut totals = [0usize; 4];
-    case::<A>(&mut totals);
-    case::<Pair>(&mut totals);
-    case::<Par<A, D>>(&mut totals);
-    case::<Roll<Pair>>(&mut totals);
-    case::<R>(&mut totals);
-    case::<Roll<R>>(&mut totals);
-    case::<Route<Route<R, A>, B>>(&mut totals);
-    case::<Route<A, Route<B, R>>>(&mut totals);
-    case::<Seq<Par<R, D>, C>>(&mut totals);
-    case::<Route<Seq<R, D>, Seq<B, D>>>(&mut totals);
-    case::<Roll<Route<Roll<Par<A, B>>, Pair>>>(&mut totals);
-    case::<Par<Roll<R>, Roll<Seq<D, F>>>>(&mut totals);
-    case::<Seq<Roll<Route<Pair, Seq<B, C>>>, Par<D, F>>>(&mut totals);
-    case::<Route<Seq<Par<R, D>, B>, Seq<A, D>>>(&mut totals);
-    case::<Seq<Roll<Route<H, Send<254, 255, Msg<7, ()>>>>, A>>(&mut totals);
+    macro_rules! case {
+        ($shape:ty) => {{
+            static FIXTURE: CorpusProgram<{ role_count::<$shape>() }> = CorpusProgram::new();
+            let source = ProgramSourceData::<512>::lower::<$shape>();
+            case_source(source.eff_list(), &FIXTURE, &mut totals);
+        }};
+    }
+    case!(A);
+    case!(Pair);
+    case!(Par<A, D>);
+    case!(Roll<Pair>);
+    case!(R);
+    case!(Roll<R>);
+    case!(Route<Route<R, A>, B>);
+    case!(Route<A, Route<B, R>>);
+    case!(Seq<Par<R, D>, C>);
+    case!(Route<Seq<R, D>, Seq<B, D>>);
+    case!(Roll<Route<Roll<Par<A, B>>, Pair>>);
+    case!(Par<Roll<R>, Roll<Seq<D, F>>>);
+    case!(Seq<Roll<Route<Pair, Seq<B, C>>>, Par<D, F>>);
+    case!(Route<Seq<Par<R, D>, B>, Seq<A, D>>);
+    case!(Seq<Roll<Route<H, Send<254, 255, Msg<7, ()>>>>, A>);
     std::println!(
         "projection-conflict-reuse cases=15 full_bytes={} exact_errors={} row_and_conflict={} normalized={}",
         totals[0],
@@ -306,7 +369,7 @@ fn emitted_projection_bytes_and_errors_match_original_corpus() {
 
 fn normalized_compare<const E: usize>(
     (source, scopes): (&EffList<E>, &projection::ScopeFacts<E>),
-    global: &'static crate::global::compiled::images::CompiledProgramRef,
+    (global, pair): (&'static CompiledProgramRef, &'static [ResidentRole; 2]),
     full_facts: RuntimeRoleFacts,
     full_columns: RoleImageColumns,
     new_facts: RuntimeRoleFacts,
@@ -324,8 +387,9 @@ fn normalized_compare<const E: usize>(
         (rows, &operations),
         new_columns,
     );
-    let full_bytes = Box::leak(Box::new(full.bytes.bytes));
-    let new_bytes = Box::leak(Box::new(new.bytes.bytes));
+    let full_bytes = pair[0].bytes(full.bytes.bytes);
+    let new_bytes = pair[1].bytes(new.bytes.bytes);
+    assert!(!core::ptr::eq(full_bytes, new_bytes));
     let old = RoleLaneImage::new(
         &full.columns,
         BlobPtr::from_array(full_bytes, full.columns.blob_len()),
@@ -564,20 +628,10 @@ fn normalized_compare<const E: usize>(
         }
     }
     assert_eq!(expected_max_commit, new_fp.max_route_commit_count);
-    let old_rows = Box::leak(Box::new(RoleImageRef::new(
-        global,
-        role,
-        full_facts,
-        Box::leak(Box::new(full_columns)),
-        full_bytes,
-    )));
-    let new_rows = Box::leak(Box::new(RoleImageRef::new(
-        global,
-        role,
-        new_facts,
-        Box::leak(Box::new(new_columns)),
-        new_bytes,
-    )));
+    let old_rows = pair[0].image(global, role, full_facts, full_columns, full_bytes);
+    let new_rows = pair[1].image(global, role, new_facts, new_columns, new_bytes);
+    assert!(!core::ptr::eq(old_rows, new_rows));
+    assert!(!core::ptr::eq(old_rows.columns(), new_rows.columns()));
     crate::global::typestate::EventCursor::assert_filtered_projection_callback_equivalence(
         old_rows, new_rows,
     );
@@ -601,6 +655,7 @@ fn filtered_projection_matches_full_reference_with_sparse_unsorted_route_ids() {
     source.push_route_scope_mut(ScopeId::route(7), 0, 1, 2, ReentryMark::SinglePass);
     source.push_route_scope_mut(ScopeId::route(2), 2, 3, 4, ReentryMark::Reentrant);
     let mut totals = [0; 4];
-    case_source(&source, &mut totals);
+    static FIXTURE: CorpusProgram<4> = CorpusProgram::new();
+    case_source(&source, &FIXTURE, &mut totals);
     assert_eq!(totals[3], 4);
 }
