@@ -285,9 +285,9 @@ fn external_unwind_parallel_fragment() {
         let _left = left;
         panic!("external user panic");
     })));
-    assert!(matches!(ready(right.send::<Right>(&29)), Err(_)));
-    assert!(matches!(ready(other_left.recv::<Left>()), Err(_)));
-    assert!(matches!(ready(other_right.recv::<Right>()), Err(_)));
+    assert!(ready(right.send::<Right>(&29)).is_err());
+    assert!(ready(other_left.recv::<Left>()).is_err());
+    assert!(ready(other_right.recv::<Right>()).is_err());
     assert!(network.queue_is_empty());
     eprintln!(
         "Parallel: unwind wakes={}, cancels={}, requeues={}",

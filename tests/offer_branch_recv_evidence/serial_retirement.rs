@@ -1,7 +1,7 @@
 use super::common::{TestRx, TestTransport, TestTx};
 use super::scoped_action::ScopedAction;
 use core::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     future::Future,
     task::{Context, Poll, Waker},
 };
@@ -149,9 +149,7 @@ fn run_scenario(scenario: Scenario) {
     .unwrap();
     let mut root = rv.enter(sid, &p0).unwrap();
     let mut peer = rv.enter(sid, &project::<1>(&global)).unwrap();
-    let view = Rc::new(RefCell::new(Some(
-        rv.enter(sid, &project::<10>(&global)).unwrap(),
-    )));
+    let mut view = Some(rv.enter(sid, &project::<10>(&global)).unwrap());
     ready(root.send::<Keep>(&())).unwrap();
     ready(peer.recv::<Keep>()).unwrap();
     ready(peer.send::<Reply>(&42)).unwrap();
@@ -159,12 +157,19 @@ fn run_scenario(scenario: Scenario) {
     if scenario == Scenario::CompleteFragment {
         ready(second.send::<Other>(&())).unwrap();
     }
-    let entered = Rc::new(Cell::new(false));
-    let view_loan = view.clone();
-    let signaled = entered.clone();
+    let entered = Cell::new(false);
+    let signaled = &entered;
+    // Only DropView gives the task ownership. Cancelling it then drops the
+    // parked preview before its endpoint; the other scenarios retain the view.
+    let mut owned = if scenario == Scenario::DropView {
+        view.take()
+    } else {
+        None
+    };
+    let retained = view.as_mut();
     let mut task = Box::pin(async move {
-        let mut parent = view_loan.borrow_mut();
-        let preview = parent.as_mut().unwrap().offer().await.unwrap();
+        let endpoint = owned.as_mut().or(retained).unwrap();
+        let preview = endpoint.offer().await.unwrap();
         assert_eq!(preview.label(), 36);
         signaled.set(true);
         core::future::pending::<()>().await;
@@ -176,15 +181,8 @@ fn run_scenario(scenario: Scenario) {
             .is_pending()
     );
     assert!(entered.get());
-    let release = view.clone();
-    let discard_view = scenario == Scenario::DropView;
     let result = on_send.during(
-        move || {
-            drop(task);
-            if discard_view {
-                drop(release.borrow_mut().take());
-            }
-        },
+        move || drop(task),
         || on_requeue.during(move || drop(second), || ready(first.send::<Work>(&()))),
     );
     assert_eq!(restored.get(), 1);
@@ -192,7 +190,7 @@ fn run_scenario(scenario: Scenario) {
     match scenario {
         Scenario::CompleteFragment => {
             result.unwrap();
-            let payload = ready(view.borrow_mut().as_mut().unwrap().recv::<Reply>()).unwrap();
+            let payload = ready(view.as_mut().unwrap().recv::<Reply>()).unwrap();
             assert_eq!(payload, 42);
         }
         Scenario::RestoreError => {

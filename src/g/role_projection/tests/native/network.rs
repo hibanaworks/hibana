@@ -14,6 +14,7 @@ mod composed;
 mod failure;
 mod open_choice;
 mod peers;
+use super::preemption_program;
 mod preemption;
 
 const SID: SessionId = SessionId::new(9020);

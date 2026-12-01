@@ -352,21 +352,18 @@ where
     }
 }
 
+type ObservedPayload<'r> = (
+    Payload<'r>,
+    Option<FrameObservation>,
+    crate::transport::RecvResolution<'r>,
+);
+
 fn poll_recv_payload<'r, T>(
     pending: &mut PendingRecv,
     port: &Port<'r, T>,
     session_raw: u32,
     cx: &mut Context<'_>,
-) -> Poll<
-    Result<
-        (
-            Payload<'r>,
-            Option<FrameObservation>,
-            crate::transport::RecvResolution<'r>,
-        ),
-        TransportError,
-    >,
->
+) -> Poll<Result<ObservedPayload<'r>, TransportError>>
 where
     T: Transport + 'r,
 {

@@ -1,6 +1,5 @@
 //! A peer can finish while the original send still awaits its TCP receipt.
-#[path = "../preemption/program.rs"]
-mod program;
+use super::preemption_program as program;
 use super::{Broker, NetworkTransport, Process, inbox};
 use crate::g;
 use crate::{

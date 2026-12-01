@@ -6,6 +6,8 @@ use core::{
 };
 use std::rc::Rc;
 
+#[path = "../examples/support/in_memory.rs"]
+mod in_memory;
 #[path = "../examples/support/in_process.rs"]
 pub mod in_process;
 

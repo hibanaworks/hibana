@@ -73,7 +73,7 @@ impl Transport for Partial<'_> {
     where
         Self: 'a;
 
-    fn open<'a>(&'a self, port: PortOpen) -> (Tx, Rx) {
+    fn open(&self, port: PortOpen) -> (Tx, Rx) {
         let sid = port.session_id().raw();
         (
             Tx {

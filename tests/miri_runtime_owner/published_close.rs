@@ -41,7 +41,7 @@ impl Transport for Carrier {
     ) -> Option<&hibana::runtime::transport::EndpointBinding> {
         (role == 10).then_some(&self.1)
     }
-    fn open<'a>(&'a self, _: PortOpen) -> (Handle, Handle) {
+    fn open(&self, _: PortOpen) -> (Handle, Handle) {
         let handle = || {
             let id = self.0.next.get();
             self.0.next.set(id + 1);

@@ -368,7 +368,8 @@ mod tests {
         {
             *byte = rows.blob.byte_at(at);
         }
-        for mutation in 0..4 {
+        static INPUTS: [OnceLock<[u8; 2048]>; 4] = [const { OnceLock::new() }; 4];
+        for (mutation, input) in INPUTS.iter().enumerate() {
             let mut bytes = original;
             let mut columns = *rows.columns;
             let base = columns.lane_bits.offset as usize + first;
@@ -394,9 +395,8 @@ mod tests {
                 ),
                 "mutation {mutation} must reach the independent semantic validator"
             );
-            static INPUTS: [OnceLock<[u8; 2048]>; 4] = [const { OnceLock::new() }; 4];
             static TRUNCATED_COLUMNS: OnceLock<RoleImageColumns> = OnceLock::new();
-            let resident = INPUTS[mutation].get_or_init(|| bytes);
+            let resident = input.get_or_init(|| bytes);
             assert_eq!(resident, &bytes);
             let resident_columns = if mutation == 3 {
                 TRUNCATED_COLUMNS.get_or_init(|| columns)

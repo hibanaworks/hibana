@@ -23,8 +23,7 @@ use hibana::{
     },
 };
 
-#[path = "../../examples/support/in_memory.rs"]
-mod in_memory;
+use super::in_memory;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Behavior {

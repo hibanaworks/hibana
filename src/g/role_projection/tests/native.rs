@@ -28,6 +28,8 @@ mod composed;
 mod failure;
 mod network;
 mod preemption;
+#[path = "native/preemption/program.rs"]
+mod preemption_program;
 mod retirement;
 
 type Queued = g::Msg<5, u32>;

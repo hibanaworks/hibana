@@ -24,8 +24,7 @@ use std::{
     task::Wake,
 };
 
-#[path = "../../examples/support/in_memory.rs"]
-mod in_memory;
+use super::in_memory;
 
 #[derive(Clone)]
 struct CountPorts {
@@ -103,7 +102,10 @@ impl Transport for CountPorts {
 struct InterruptedWaiter;
 
 impl Wake for InterruptedWaiter {
-    fn wake(self: Arc<Self>) {}
+    fn wake(self: Arc<Self>) {
+        // Releasing the last waiter runs its interrupting destructor.
+        drop(self);
+    }
 }
 
 impl Drop for InterruptedWaiter {

@@ -152,12 +152,11 @@ impl Drop for StderrSwap {
             && std::env::var_os("TRYBUILD").is_some_and(|value| value == "overwrite");
         let mut failure = None;
         for (path, versioned_path, original) in self.originals.drain(..).rev() {
-            if overwrite {
-                if let Err(error) = std::fs::read_to_string(&path)
+            if overwrite
+                && let Err(error) = std::fs::read_to_string(&path)
                     .and_then(|blessed| install_snapshot(&versioned_path, &blessed))
-                {
-                    failure.get_or_insert((versioned_path, error));
-                }
+            {
+                failure.get_or_insert((versioned_path, error));
             }
             if let Err(error) = install_snapshot(&path, &original) {
                 failure.get_or_insert((path, error));

@@ -6,9 +6,7 @@ use crate::endpoint::proof_snapshot::{ViewTagObservation, view_tag};
 use core::{cell::Cell, future::poll_fn, pin::Pin};
 use std::{cell::RefCell, time::Instant};
 
-#[path = "preemption/program.rs"]
-mod program;
-use program::Global;
+use super::preemption_program::Global;
 
 const LANES: usize = g::ProgramProjection::<Global, 16>::SOURCE_EFF_LIST.len();
 const SID: SessionId = SessionId::new(9016);
