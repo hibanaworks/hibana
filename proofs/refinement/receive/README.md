@@ -31,6 +31,29 @@ entry, and the correspondence of all callbacks to the model remain proof
 obligations. The packet reports **0 of 12 end-to-end Rust effect classes closed**.
 A successful run here establishes the listed properties within their boundaries.
 
+## Accepted owned transfers
+
+`AcceptedTransfer.lean` carries over the accepted-send cut from
+`hibana-accepted-transfer-cut-verified-20261204.zip` (SHA-256
+`039aa51e60b39b8e58ab71a2fbdea84f991e5eb56967b0105216d84c582bf021`).
+It distinguishes transport acceptance, a local fault after acceptance, and
+a transport error with uncertain delivery. Under the retained-view and storage
+invariants, the model proves which phases can be restored after unwind, when
+cancellation is armed, which completion path consumes the plan, and when Drop
+can retire the original view. `StoredSendUnlink.lean` proves that dropping a
+parked frame unlinks its record from the current slab chain.
+
+The core test `accepted_owned_send_retires_once_after_success_or_local_failure`
+presents all three outcomes after an initial Pending. It checks the sender's
+first fault, the original tag before and after destruction, the absence of
+transport cancellation, and the peer's ability to receive and use the already
+delivered Endpoint in a separate runtime. The queue is a finite transport
+fixture. The allocation and header correspondence, callback behavior, and
+retirement-to-progress refinement for arbitrary Rust executions remain open.
+Both imported proof modules are replayed by `check.sh`.
+
+## Receive archive provenance
+
 The supplied `hibana-receive-traces-20261130.zip` has SHA-256
 `13d0e66d62b8a18675f1ef0f00bb2f79fc80f2e507e5ee452fd60986cdd7ce7a`.
 The complete original Git `proofs` tree is

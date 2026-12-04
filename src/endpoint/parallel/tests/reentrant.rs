@@ -83,6 +83,172 @@ impl Transport for DropOnSend {
     }
 }
 
+struct AfterAcceptance<'a> {
+    inner: TestTransport,
+    hook: &'a DropHook,
+    report_error: bool,
+    cancellations: &'a Cell<usize>,
+}
+
+impl Transport for AfterAcceptance<'_> {
+    type Tx<'a>
+        = TestTx
+    where
+        Self: 'a;
+    type Rx<'a>
+        = TestRx<'a>
+    where
+        Self: 'a;
+
+    fn initial_endpoint_binding(
+        &self,
+        session: SessionId,
+        role: u8,
+    ) -> Option<&crate::transport::EndpointBinding> {
+        self.inner.initial_endpoint_binding(session, role)
+    }
+
+    fn open(&self, port: PortOpen) -> (TestTx, TestRx<'_>) {
+        self.inner.open(port)
+    }
+
+    fn poll_send(
+        &self,
+        tx: &mut TestTx,
+        outgoing: Outgoing<'_>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), TransportError>> {
+        core::task::ready!(self.inner.poll_send(tx, outgoing, cx))?;
+        self.hook.fire();
+        if self.report_error {
+            return Poll::Ready(Err(TransportError::Failed));
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn cancel_send(&self, tx: &mut TestTx) {
+        self.cancellations.set(self.cancellations.get() + 1);
+        self.inner.cancel_send(tx);
+    }
+
+    fn poll_recv<'a>(
+        &'a self,
+        rx: &'a mut TestRx<'_>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<ReceivedFrame<'a>, TransportError>> {
+        self.inner.poll_recv(rx, cx)
+    }
+
+    fn requeue(&self, rx: &mut TestRx<'_>) -> Result<(), TransportError> {
+        self.inner.requeue(rx)
+    }
+}
+
+#[test]
+fn accepted_owned_send_retires_once_after_success_or_local_failure() {
+    use crate::{
+        endpoint::proof_snapshot::view_tag,
+        rendezvous::SessionFaultKind::{EndpointDropped, TransportClosed},
+    };
+    use core::{future::Future, task::Waker};
+
+    type Loan<'r> = g::Msg<1, crate::Endpoint<'r, 10>>;
+    type Read = g::Msg<2, u32>;
+    type Side = g::Msg<3, ()>;
+    let global = g::par(
+        g::seq(g::send::<0, 1, Loan>(), g::send::<10, 1, Read>()),
+        g::send::<2, 3, Side>(),
+    );
+    let (owner, worker, resource, side) = (
+        project::<0>(&global),
+        project::<1>(&global),
+        project::<10>(&global),
+        project::<2>(&global),
+    );
+    for fault in [None, Some(EndpointDropped), Some(TransportClosed)] {
+        let sid = SessionId::new(9871);
+        let network = TestTransport::new();
+        let hook = DropHook(Cell::new(None));
+        let cancellations = Cell::new(0);
+        let mut origin_slab = [0; 32 * 1024];
+        let mut peer_slab = [0; 32 * 1024];
+        let mut origin_storage = SessionKitStorage::uninit();
+        let mut peer_storage = SessionKitStorage::uninit();
+        let origin = origin_storage
+            .init()
+            .rendezvous(
+                &mut origin_slab,
+                AfterAcceptance {
+                    inner: network.clone(),
+                    hook: &hook,
+                    report_error: fault == Some(TransportClosed),
+                    cancellations: &cancellations,
+                },
+            )
+            .unwrap();
+        let peer = peer_storage
+            .init()
+            .rendezvous(&mut peer_slab, network.clone())
+            .unwrap();
+        let mut sender = origin.enter(sid, &owner).unwrap();
+        let resource = origin.enter(sid, &resource).unwrap();
+        let side = RefCell::new(Some(origin.enter(sid, &side).unwrap()));
+        let mut receiver = peer.enter(sid, &worker).unwrap();
+        let owner_tag = view_tag(&sender);
+        let resource_tag = view_tag(&resource);
+        let mut send = Box::pin(sender.send::<Loan>(resource));
+        let mut cx = Context::from_waker(Waker::noop());
+        network.pause_send(0);
+        assert!(send.as_mut().poll(&mut cx).is_pending());
+        assert!(network.queue_is_empty());
+        // SAFETY: sender retains the actor allocation for both observed tags.
+        assert!(unsafe { resource_tag.matches_header() });
+
+        if fault == Some(EndpointDropped) {
+            hook.arm(&side);
+        }
+        network.resume_send();
+        let Poll::Ready(sent) = send.as_mut().poll(&mut cx) else {
+            panic!("the transport finished the parked send");
+        };
+        assert_eq!(sent.is_ok(), fault.is_none());
+        if let Err(error) = sent {
+            assert!(!error.is_unavailable());
+        }
+        assert_eq!(side.borrow().is_none(), fault == Some(EndpointDropped));
+        // SAFETY: the original sender is still live and the calls have released
+        // their operation leases. Its erased transport is AfterAcceptance.
+        let cut = unsafe { owner_tag.actor_call_cut::<AfterAcceptance<'_>>() };
+        assert_eq!(cut.fault, fault);
+        // SAFETY: as above, including when the resource tag is already stale.
+        assert_eq!(unsafe { resource_tag.matches_header() }, fault.is_some());
+        assert_eq!(cancellations.get(), 0);
+
+        let mut received = Box::pin(receiver.recv::<Loan>());
+        let Poll::Ready(Ok(mut moved)) = received.as_mut().poll(&mut cx) else {
+            panic!("the independent runtime must receive the accepted Endpoint");
+        };
+        drop(received);
+        assert!(matches!(
+            Box::pin(moved.send::<Read>(&42)).as_mut().poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            Box::pin(receiver.recv::<Read>()).as_mut().poll(&mut cx),
+            Poll::Ready(Ok(42))
+        ));
+        drop(send);
+        // SAFETY: sender still retains the original pinned allocation.
+        assert!(!unsafe { resource_tag.matches_header() });
+        // SAFETY: sender's matching tag and concrete transport remain valid.
+        assert_eq!(
+            unsafe { owner_tag.snapshot::<AfterAcceptance<'_>>() }.live_views,
+            1
+        );
+        assert_eq!(cancellations.get(), 0);
+    }
+}
+
 #[hibana_runtime::main(crate::test_support::in_process::InProcess::default())]
 #[test]
 async fn a_reentrant_arm_drop_cancels_and_wakes_its_pending_sibling()

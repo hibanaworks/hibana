@@ -16,7 +16,8 @@ lean_bin="$(dirname "$(elan which lean)")"
 export LEAN_PATH="$out"
 cd "$out"
 for module in FreeGaps ParkedBytes LayoutHistory HeldSpan PublishedClose PublishedQueue Rollback \
-              SerialGraph SerialRetirement AccessOwners Retention Image OwnershipBridge; do
+              SerialGraph SerialRetirement AccessOwners Retention Image OwnershipBridge \
+              StoredSendUnlink AcceptedTransfer; do
   if [[ "$module" != Image ]]; then
     cp "$here/$module.lean" .
   fi
