@@ -281,9 +281,7 @@ impl CompiledProgramRef {
     /// A mandatory occurrence that cannot be revisited or omitted by a route.
     /// Parallel ancestry does not by itself make an occurrence conditional.
     pub(crate) const fn source_unconditional_once(&self, event: usize) -> bool {
-        if event >= self.columns.atom_count()
-            || self.source_roll_containing(event, event + 1).is_some()
-        {
+        if event >= self.columns.atom_count() || self.source_roll_head(event) != u16::MAX {
             return false;
         }
         if self.source_scopes == 0 {
@@ -302,7 +300,7 @@ impl CompiledProgramRef {
 
     /// A route can omit this occurrence, but no roll can execute it twice.
     pub(crate) const fn source_nonrepeating(&self, event: usize) -> bool {
-        event < self.columns.atom_count() && self.source_roll_containing(event, event + 1).is_none()
+        event < self.columns.atom_count() && self.source_roll_head(event) == u16::MAX
     }
 
     /// Nonrepeating occurrences whose route conditions are already required by
@@ -344,15 +342,7 @@ impl CompiledProgramRef {
     /// Dedicated repetition links skip binary scopes. The image constructor
     /// checks the links and event heads once.
     pub(crate) fn source_roll_ancestors(&self, event: usize) -> impl Iterator<Item = ScopeId> + '_ {
-        let offset = self.source_scopes as usize * 9 + self.columns.atom_count() * 2;
-        let mut scope = if self.source_scopes == 0
-            || event >= self.columns.atom_count()
-            || offset == self.source_order.len()
-        {
-            u16::MAX
-        } else {
-            self.source_order_u16(offset + event * 2)
-        };
+        let mut scope = self.source_roll_head(event);
         core::iter::from_fn(move || {
             if scope == u16::MAX {
                 return None;
@@ -363,18 +353,31 @@ impl CompiledProgramRef {
         })
     }
 
+    const fn source_roll_head(&self, event: usize) -> u16 {
+        let atoms = self.columns.atom_count();
+        let offset = self.source_scopes as usize * 9 + atoms * 2;
+        if event >= atoms || self.source_scopes == 0 || offset == self.source_order.len() {
+            return u16::MAX;
+        }
+        self.source_order_u16(offset + event * 2)
+    }
+
+    pub(crate) const fn source_innermost_roll_start(&self, event: usize) -> Option<u16> {
+        let scope = self.source_roll_head(event);
+        if scope == u16::MAX {
+            None
+        } else {
+            Some(self.source_order_u16(scope as usize * 9))
+        }
+    }
+
     /// Innermost repetition containing the complete source interval. Follow
     /// the checked repetition links rather than searching every scope marker.
     pub(crate) const fn source_roll_containing(&self, start: usize, end: usize) -> Option<ScopeId> {
-        let offset = self.source_scopes as usize * 9 + self.columns.atom_count() * 2;
-        if start >= end
-            || end > self.columns.atom_count()
-            || self.source_scopes == 0
-            || offset == self.source_order.len()
-        {
+        if start >= end || end > self.columns.atom_count() {
             return None;
         }
-        let mut scope = self.source_order_u16(offset + start * 2);
+        let mut scope = self.source_roll_head(start);
         while scope != u16::MAX {
             let row = scope as usize * 9;
             if end <= self.source_order_u16(row + 4) as usize {
@@ -388,12 +391,7 @@ impl CompiledProgramRef {
     /// End of the outermost roll enclosing one occurrence. All points
     /// from the occurrence to this exclusive bound are repeatable.
     pub(crate) const fn source_repeating_end(&self, event: usize) -> Option<usize> {
-        let atoms = self.columns.atom_count();
-        let links = self.source_scopes as usize * 9 + atoms * 2;
-        if event >= atoms || self.source_scopes == 0 || links == self.source_order.len() {
-            return None;
-        }
-        let mut scope = self.source_order_u16(links + event * 2);
+        let mut scope = self.source_roll_head(event);
         if scope == u16::MAX {
             return None;
         }

@@ -375,4 +375,26 @@ theorem checked_target_reduces_route_separation
 
 #print axioms checked_target_reduces_route_separation
 
+/-- The selected row is the first enclosing repetition in inner-to-outer
+    order. A cut includes both of its endpoint events. -/
+def InnermostRollCut (first stop : Nat → Nat) (before current selected : Nat) : Prop :=
+  (first selected ≤ before ∧ current < stop selected) ∧
+    ∀ inner, inner < selected → ¬ (first inner ≤ before ∧ current < stop inner)
+
+/-- A younger roll containing an earlier-to-current cut would already contain
+    the current event. Its known innermost roll therefore needs one check. -/
+theorem innermost_roll_entry_uses_start (first stop : Nat → Nat)
+    (before current selected : Nat) (ordered : before ≤ current)
+    (innermost : InnermostRollCut first stop current current selected) :
+    InnermostRollCut first stop before current selected ↔ first selected ≤ before := by
+  constructor
+  · intro covers
+    exact covers.1.1
+  · intro lower
+    refine ⟨⟨lower, innermost.1.2⟩, ?_⟩
+    intro inner younger covers
+    exact innermost.2 inner younger ⟨Nat.le_trans covers.1 ordered, covers.2⟩
+
+#print axioms innermost_roll_entry_uses_start
+
 end Hibana.RouteTopology

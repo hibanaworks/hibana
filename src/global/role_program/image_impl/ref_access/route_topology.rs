@@ -459,25 +459,14 @@ impl RoleImageRef {
                     next = u16::MAX;
                 }
                 let effect = rows.effects[step] as usize;
-                if let Some(roll) = self.program().source_roll_containing(effect, effect + 1) {
-                    let previous = if slot == 0 {
-                        None
+                if let Some(start) = self.program().source_innermost_roll_start(effect) {
+                    // The view/lane permutation orders these source rows. A
+                    // younger roll covering both rows would contain this one.
+                    let inside = if slot == 0 {
+                        false
                     } else {
-                        let step = read_u16(bytes, permutation + (slot - 1) * 2) as usize;
-                        if rows.keys[step] == key {
-                            Some(rows.effects[step] as usize)
-                        } else {
-                            None
-                        }
-                    };
-                    let inside = match previous {
-                        None => false,
-                        Some(before) => {
-                            match self.program().source_roll_containing(before, effect + 1) {
-                                Some(parent) => parent.same(roll),
-                                None => false,
-                            }
-                        }
+                        let prior = read_u16(bytes, permutation + (slot - 1) * 2) as usize;
+                        rows.keys[prior] == key && rows.effects[prior] >= start
                     };
                     if !inside {
                         next = slot as u16;
