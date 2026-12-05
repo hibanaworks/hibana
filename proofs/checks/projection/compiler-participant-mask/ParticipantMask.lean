@@ -353,6 +353,24 @@ theorem byte_insertion_refines_mask (bytes : Bytes) (role : Role) :
   funext query
   exact byte_insert_exact bytes role query
 
+private def recordLane (masks : Role → Bytes) (row : Role × Role) : Role → Bytes :=
+  fun view => if view = row.1 then byteInsert (masks view) row.2 else masks view
+
+/-- A single pass over a parallel arm sets precisely the lanes found by
+scanning that arm separately for each projected view. -/
+theorem lane_mask_fold_exact (rows : List (Role × Role)) (initial : Role → Bytes)
+    (view lane : Role) :
+    byteMember ((rows.foldl recordLane initial) view) lane =
+      (byteMember (initial view) lane ||
+        rows.any (fun row => decide (row.1 = view) && decide (row.2 = lane))) := by
+  induction rows generalizing initial with
+  | nil => simp
+  | cons row rest ih =>
+      simp only [List.foldl_cons, ih, List.any_cons]
+      by_cases owns : view = row.1
+      · simp [recordLane, owns, byte_insert_exact, Bool.or_assoc]
+      · simp [recordLane, owns, Ne.symm owns]
+
 theorem full_domain_counter_no_u8_wrap : 255 + 1 = (256 : Nat) ∧ 256 < 2 ^ 32 := by decide
 example : (255 : Nat) / 8 = 31 ∧ (255 : Nat) % 8 = 7 := by decide
 
@@ -367,4 +385,5 @@ example : (255 : Nat) / 8 = 31 ∧ (255 : Nat) % 8 = 7 := by decide
 #print axioms byte_insert_exact
 #print axioms byte_mask_test_exact
 #print axioms byte_insertion_refines_mask
+#print axioms lane_mask_fold_exact
 end Hibana.ParticipantMask

@@ -19,7 +19,7 @@ pub(super) struct ValidationRows<const E: usize> {
     pub(super) len: usize,
     source_len: usize,
     owned_receives: usize,
-    source_bounds: [u16; PROGRAM_IMAGE_ATOM_ONLY_EVENT_CAPACITY + 1],
+    source_bounds: [u16; PROGRAM_IMAGE_ATOM_ONLY_EVENT_CAPACITY],
 }
 
 impl<const E: usize> ValidationRows<E> {
@@ -36,18 +36,9 @@ impl<const E: usize> ValidationRows<E> {
             len: count,
             source_len: image.program.columns.atom_count(),
             owned_receives: 0,
-            source_bounds: [0; PROGRAM_IMAGE_ATOM_ONLY_EVENT_CAPACITY + 1],
+            source_bounds: [0; PROGRAM_IMAGE_ATOM_ONLY_EVENT_CAPACITY],
         };
         image.validate_actor_event_projection(&mut rows);
-        let mut source = 0;
-        let mut step = 0;
-        while source <= rows.source_len {
-            while step < count && (rows.effects[step] as usize) < source {
-                step += 1;
-            }
-            rows.source_bounds[source] = step as u16;
-            source += 1;
-        }
         rows
     }
 
@@ -292,7 +283,7 @@ impl RoleImageRef {
         }
         let mut previous = None;
         let mut counts = [0u16; 256];
-        let terminals = super::source_terminal_transfers(self.program);
+        let mut terminals = None;
         let mut index = 0;
         while index < count {
             let (step, retirement) = self.owned_receipt(index);
@@ -304,7 +295,17 @@ impl RoleImageRef {
                 invalid_resident_descriptor();
             };
             if let Some(witness) = retirement {
-                self.validate_receipt_retirement(role, witness, terminals[role as usize]);
+                let transfers = match &terminals {
+                    Some(transfers) => transfers,
+                    None => {
+                        terminals = Some(super::source_terminal_transfers(self.program));
+                        match &terminals {
+                            Some(transfers) => transfers,
+                            None => crate::invariant(),
+                        }
+                    }
+                };
+                self.validate_receipt_retirement(role, witness, transfers[role as usize]);
             }
             if let Some((prior_role, prior_step)) = previous
                 && (role < prior_role || (role == prior_role && step <= prior_step))
@@ -383,7 +384,8 @@ impl RoleImageRef {
         let count_owned = self.columns.owned_receipt_count != 0;
         let lanes = self.lanes();
         let mut event = 0;
-        while event < self.program.columns.atom_count() {
+        while event < rows.source_len {
+            rows.source_bounds[event] = index as u16;
             let (from, to, label) = self.program.event_message(event);
             let [sender, receiver] = match self.program.actor_binding_at(event) {
                 Some(binding) => binding,
@@ -419,7 +421,6 @@ impl RoleImageRef {
                 if lane != self.program.event_lane(event) {
                     invalid_resident_descriptor();
                 }
-                let _ = lanes.event_conflict_for_index(index);
                 let _ = lanes.dependency_for_index(index);
                 let view = if matches!(direction, RoleLocalDirection::Recv) {
                     if count_owned && self.program.event_endpoint(event).is_some() {

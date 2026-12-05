@@ -196,8 +196,7 @@ impl RoleImageRef {
         let rows = validation::ValidationRows::<E>::new(self);
         self.validate_resident_events(&rows);
         self.validate_route_commit_chains();
-        self.validate_parallel_borrow_masks(&rows);
-        if self.parallel_reentry_is_borrowable(&rows) {
+        if self.validate_parallel_borrow_masks(&rows) {
             self.lookup_indexes |= PARALLEL_REENTRY_INDEX;
         }
         self.validate_route_topology(&rows);

@@ -33,38 +33,6 @@ const fn sibling_masks_disjoint(mut left: &[u8], mut right: &[u8]) -> bool {
 }
 
 impl RoleImageRef {
-    /// Reset tokens are needed when a view can borrow a parallel fragment
-    /// inside a repeated region. A participant may hold separate endpoints
-    /// for the different fragments. Use source scopes and validated local rows.
-    pub(super) const fn parallel_reentry_is_borrowable<const E: usize>(
-        &self,
-        rows: &ValidationRows<E>,
-    ) -> bool {
-        if self.columns.roll_scopes.len == 0 {
-            return false;
-        }
-        let mut marker = 0;
-        while marker < self.program.source_scope_marker_count() {
-            if let Some((start, _, end)) = self.program.source_parallel_at(marker)
-                && rows.bound(start) < rows.bound(end)
-                && let Some(scope) = self.program.source_roll_containing(start, end)
-            {
-                let mut slot = 0;
-                while let Some(row) = self.roll_scope_row(slot) {
-                    if row.scope().raw() == scope.raw() {
-                        return true;
-                    }
-                    slot += 1;
-                }
-                // Resident validation requires a local row for every
-                // source repetition containing a local operation.
-                invalid_resident_descriptor();
-            }
-            marker += 1;
-        }
-        false
-    }
-
     const fn mask_byte(&self, offset: usize) -> u8 {
         if offset >= self.columns.lane_bits.len as usize {
             invalid_resident_descriptor();
@@ -104,89 +72,127 @@ impl RoleImageRef {
         end
     }
 
+    /// Check each arm against the union of its validated local rows.
+    /// The same source walk also establishes whether a borrow needs roll resets.
     pub(super) const fn validate_parallel_borrow_masks<const E: usize>(
         &self,
         rows: &ValidationRows<E>,
-    ) {
+    ) -> bool {
         let mut offset = self.mask_table_start();
+        let mask_column = self.columns.lane_bits;
+        let table = self
+            .blob
+            .as_slice()
+            .split_at(mask_column.offset as usize)
+            .1
+            .split_at(mask_column.len as usize)
+            .0;
         let mut marker = 0;
-        while marker < self.program.source_scope_marker_count() {
+        let marker_count = self.program.source_scope_marker_count();
+        let mut reentry = false;
+        let mut lanes = [[0u8; 32]; 256];
+        let mut lengths = [0u8; 256];
+        while marker < marker_count {
             if let Some((start, split, stop)) = self.program.source_parallel_at(marker) {
-                let ranges = [(start, split), (split, stop)];
-                let marker_start = offset;
-                let mut split_offset = offset;
-                let mut arm = 0;
-                while arm < 2 {
-                    if arm == 1 {
-                        split_offset = offset;
+                let first = rows.bound(start);
+                let middle = rows.bound(split);
+                let end = rows.bound(stop);
+                if first != end {
+                    if !reentry
+                        && self.columns.roll_scopes.len != 0
+                        && self.program.source_roll_containing(start, stop).is_some()
+                    {
+                        // The resident roll pass already checked complete
+                        // coverage of source rolls enclosing a local row.
+                        reentry = true;
                     }
-                    let (start, stop) = ranges[arm];
-                    let first = rows.bound(start);
-                    let end = rows.bound(stop);
-                    let mut views = [0u8; 32];
-                    let mut event = first;
-                    while event < end {
-                        let view = (rows.keys[event] >> 8) as u8;
-                        views[view as usize / 8] |= 1 << (view % 8);
-                        event += 1;
+                    let marker_start = offset;
+                    let left = Self::validate_parallel_arm(
+                        table,
+                        (start, split),
+                        (&rows.keys, first..middle),
+                        (&mut lanes, &mut lengths),
+                        offset,
+                    );
+                    offset = Self::validate_parallel_arm(
+                        table,
+                        (split, stop),
+                        (&rows.keys, middle..end),
+                        (&mut lanes, &mut lengths),
+                        left,
+                    );
+                    let (left_masks, rest) = table.split_at(left);
+                    if !sibling_masks_disjoint(
+                        left_masks.split_at(marker_start).1,
+                        rest.split_at(offset - left).0,
+                    ) {
+                        invalid_resident_descriptor();
                     }
-                    let mut view_byte = 0;
-                    while view_byte < views.len() {
-                        let mut remaining = views[view_byte];
-                        while remaining != 0 {
-                            let view = view_byte * 8 + remaining.trailing_zeros() as usize;
-                            let mut bits = [0u8; 32];
-                            let mut len = 0;
-                            let mut event = first;
-                            while event < end {
-                                let actual = rows.keys[event] >> 8;
-                                let lane = rows.keys[event] as u8;
-                                if actual as usize == view {
-                                    bits[lane as usize / 8] |= 1 << (lane % 8);
-                                    let bound = lane as usize / 8 + 1;
-                                    if bound > len {
-                                        len = bound;
-                                    }
-                                }
-                                event += 1;
-                            }
-                            if self.mask_byte(offset) as usize != view
-                                || self.mask_u16(offset + 1) as usize != start
-                                || self.mask_u16(offset + 3) as usize != stop
-                                || self.mask_byte(offset + 5) as usize != len
-                            {
-                                invalid_resident_descriptor();
-                            }
-                            let mut byte = 0;
-                            while byte < len {
-                                if self.mask_byte(offset + HEADER_BYTES + byte) != bits[byte] {
-                                    invalid_resident_descriptor();
-                                }
-                                byte += 1;
-                            }
-                            offset += HEADER_BYTES + len;
-                            remaining &= remaining - 1;
-                        }
-                        view_byte += 1;
-                    }
-                    arm += 1;
-                }
-                let table = self
-                    .blob
-                    .as_slice()
-                    .split_at(self.columns.lane_bits.offset as usize)
-                    .1;
-                let marker_bytes = table.split_at(offset).0.split_at(marker_start).1;
-                let (left, right) = marker_bytes.split_at(split_offset - marker_start);
-                if !sibling_masks_disjoint(left, right) {
-                    invalid_resident_descriptor();
                 }
             }
             marker += 1;
         }
-        if offset != self.columns.lane_bits.len as usize {
+        if offset != table.len() {
             invalid_resident_descriptor();
         }
+        reentry
+    }
+
+    const fn validate_parallel_arm(
+        table: &[u8],
+        (start, stop): (usize, usize),
+        (keys, range): (&[u16], core::ops::Range<usize>),
+        (lanes, lengths): (&mut [[u8; 32]; 256], &mut [u8; 256]),
+        mut offset: usize,
+    ) -> usize {
+        if range.start == range.end {
+            return offset;
+        }
+        let mut views = [0u32; 8];
+        let mut step = range.start;
+        while step < range.end {
+            let key = keys[step];
+            let view = (key >> 8) as usize;
+            let lane = key as u8 as usize;
+            let byte = lane / 8;
+            let len = byte as u8 + 1;
+            lanes[view][byte] |= 1 << (lane % 8);
+            if lengths[view] < len {
+                lengths[view] = len;
+            }
+            views[view / 32] |= 1 << (view % 32);
+            step += 1;
+        }
+        let mut view_word = 0;
+        while view_word < views.len() {
+            let mut remaining = views[view_word];
+            while remaining != 0 {
+                let view = view_word * 32 + remaining.trailing_zeros() as usize;
+                let len = lengths[view] as usize;
+                let end = offset + HEADER_BYTES + len;
+                if end > table.len()
+                    || table[offset] as usize != view
+                    || u16::from_le_bytes([table[offset + 1], table[offset + 2]]) as usize != start
+                    || u16::from_le_bytes([table[offset + 3], table[offset + 4]]) as usize != stop
+                    || table[offset + 5] as usize != len
+                {
+                    invalid_resident_descriptor();
+                }
+                let mut byte = 0;
+                while byte < len {
+                    if table[offset + HEADER_BYTES + byte] != lanes[view][byte] {
+                        invalid_resident_descriptor();
+                    }
+                    lanes[view][byte] = 0;
+                    byte += 1;
+                }
+                lengths[view] = 0;
+                offset = end;
+                remaining &= remaining - 1;
+            }
+            view_word += 1;
+        }
+        offset
     }
 
     /// Lookup is construction-time work, once for the final flattened borrow.
