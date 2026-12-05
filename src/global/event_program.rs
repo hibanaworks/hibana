@@ -71,12 +71,17 @@ pub(super) fn row_partition_point(mut high: usize, before: impl Fn(usize) -> boo
 }
 
 impl LocalEventProgram {
+    /// First local operation whose source effect is at or after the boundary.
+    pub(crate) fn source_effect_start(&self, effect: usize) -> usize {
+        row_partition_point(self.local_len(), |slot| {
+            self.rows().local_step_effect(slot).dense_ordinal() < effect
+        })
+    }
+
     /// Rows are constructor-checked in source order. A framed message names
     /// its source effect directly; only its co-resident facets can match.
     pub(crate) fn source_effect_candidates(&self, effect: usize) -> core::ops::Range<usize> {
-        let start = row_partition_point(self.local_len(), |slot| {
-            self.rows().local_step_effect(slot).dense_ordinal() < effect
-        });
+        let start = self.source_effect_start(effect);
         let mut low = start;
         while low < self.local_len() && self.rows().local_step_effect(low).dense_ordinal() == effect
         {

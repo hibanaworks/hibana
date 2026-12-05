@@ -125,6 +125,10 @@ impl EventCursor {
             .event_program()
             .source_effect_candidates(usize::from(frame_label))
     }
+    pub(crate) fn source_effect_start(&self, effect: usize) -> usize {
+        self.machine().event_program().source_effect_start(effect)
+    }
+
     /// Current typestate index.
     #[inline(always)]
     pub(crate) fn index(&self) -> usize {

@@ -198,12 +198,18 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
         if source.is_empty() {
             return None;
         }
-        (0..self.progress.cursor.local_steps_len()).find_map(|index| {
-            let row = self.progress.cursor.event_row_at(index)?;
-            (row.logical_role() == self.public_header.role()
-                && source.contains(&row.effect().dense_ordinal()))
-            .then_some(usize::from(row.atom().lane))
-        })
+        let cursor = &self.progress.cursor;
+        let first = cursor.source_effect_start(source.start);
+        for index in first..cursor.local_steps_len() {
+            let row = cursor.event_row_at(index)?;
+            if row.effect().dense_ordinal() >= source.end {
+                break;
+            }
+            if row.logical_role() == self.public_header.role() {
+                return Some(usize::from(row.atom().lane));
+            }
+        }
+        None
     }
 
     pub(in crate::endpoint::kernel) fn view_event_is_enabled(
@@ -229,31 +235,24 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
         .is_some()
     }
 
-    pub(in crate::endpoint::kernel) fn view_event_admission(
+    fn view_event_admission(
         &self,
-        index: usize,
+        row: LocalEventRow,
         previews: &mut dyn FnMut(crate::global::const_dsl::ScopeId) -> Option<u8>,
-    ) -> Option<(
-        usize,
-        Result<(), crate::global::typestate::EventAdmissionError>,
-    )> {
-        let row = self.progress.cursor.event_row_at(index)?;
-        if row.logical_role() != self.public_header.role()
-            || !self.region.contains(row.effect().dense_ordinal())
-        {
-            return None;
-        }
-        let event = row.commit_meta();
+    ) -> Result<(), EventAdmissionError> {
         let conflict = row.conflict();
-        let admission = self.event_enabled(index, event, &mut |scope, view| match view {
-            // A fresh preview can select another arm, but cannot
-            // change which arm completed the preceding roll visit.
-            EventArmView::Committed => self.selected_arm_for_scope(scope),
-            EventArmView::Preview => {
-                previews(scope).or_else(|| self.selected_arm_for_recv_event(conflict, scope, view))
-            }
-        });
-        Some((event.eff_index.dense_ordinal(), admission.map(|_| ())))
+        self.event_enabled(
+            row.index(),
+            row.commit_meta(),
+            &mut |scope, view| match view {
+                // A fresh preview can select another arm, but cannot
+                // change which arm completed the preceding roll visit.
+                EventArmView::Committed => self.selected_arm_for_scope(scope),
+                EventArmView::Preview => previews(scope)
+                    .or_else(|| self.selected_arm_for_recv_event(conflict, scope, view)),
+            },
+        )
+        .map(|_| ())
     }
 
     fn parallel_region_covers_frontier(
@@ -266,9 +265,20 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
         // Repeating a completed group and taking its sequential continuation
         // are alternatives. Independent siblings still belong to the frontier.
         for index in 0..self.progress.cursor.local_steps_len() {
-            let Some((event, admission)) = self.view_event_admission(index, previews) else {
+            let Some(row) = self.progress.cursor.event_row_at(index) else {
                 continue;
             };
+            let event = row.effect().dense_ordinal();
+            if row.logical_role() != self.public_header.role() || !self.region.contains(event) {
+                continue;
+            }
+            let in_group = source.contains(&event);
+            // Once one row witnesses the group, only outside admissions can
+            // change this frontier decision.
+            if inside && in_group {
+                continue;
+            }
+            let admission = self.view_event_admission(row, previews);
             // A borrow performs no operation. This view can borrow its next
             // fragment while another held view supplies its prefix; the send
             // or receive still waits for that prefix through event_enabled.
@@ -282,7 +292,7 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
             ) {
                 continue;
             }
-            if source.contains(&event) {
+            if in_group {
                 inside = true;
             } else if admission.is_err()
                 && self.context.program.source_precedes(source.end - 1, event)

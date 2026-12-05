@@ -188,4 +188,31 @@ theorem a_selected_group_retains_its_materialized_input
 
 #print axioms equal_endpoint_arms_cover_every_group_event
 #print axioms a_selected_group_retains_its_materialized_input
+
+private inductive FrontierRow where
+  | inside (admitted : Bool)
+  | outside (competing : Bool)
+
+private def scanFrontier : Bool → List FrontierRow → Bool
+  | witness, [] => witness
+  | witness, .inside admitted :: rows => scanFrontier (witness || admitted) rows
+  | witness, .outside competing :: rows => !competing && scanFrontier witness rows
+
+private def scanWithWitness : Bool → List FrontierRow → Bool
+  | witness, [] => witness
+  | true, .inside _ :: rows => scanWithWitness true rows
+  | false, .inside admitted :: rows => scanWithWitness admitted rows
+  | witness, .outside competing :: rows => !competing && scanWithWitness witness rows
+
+/-- After finding one admissible row in the fork, later in-fork admissions
+cannot change whether an outside operation competes with the borrow. -/
+theorem one_inside_witness_suffices (witness : Bool) (rows : List FrontierRow) :
+    scanWithWitness witness rows = scanFrontier witness rows := by
+  induction rows generalizing witness with
+  | nil => rfl
+  | cons row rows ih =>
+    cases row <;> cases witness <;> simp [scanFrontier, scanWithWitness, ih]
+
+#print axioms one_inside_witness_suffices
+
 end ParallelLocalFork
