@@ -105,6 +105,43 @@ theorem ignoring_completed_prefix_rows_preserves_unfinished_rows
 
 #print axioms ignoring_completed_prefix_rows_preserves_unfinished_rows
 
+/-- A completed nonrepeating row cannot contribute work to its arm in a
+future cut. Dropping such rows preserves all unfinished or repeatable rows,
+including a parallel rolled sibling that has completed a visit. -/
+theorem retiring_finished_rows_preserves_arm_work
+    {α : Type} (rows : List α) (complete repeatable : α → Bool) :
+    ((rows.filter fun row => !(complete row && !repeatable row)).filter
+      fun row => !complete row || repeatable row) =
+      rows.filter (fun row => !complete row || repeatable row) := by
+  simp only [List.filter_filter]
+  apply List.filter_congr
+  intro row _
+  cases complete row <;> cases repeatable row <;> simp
+
+#print axioms retiring_finished_rows_preserves_arm_work
+
+def nextLocalFork (current : Candidate) (successors : List (Candidate × Bool)) :
+    Candidate :=
+  ((successors.find? fun (candidate, afterPrefix) =>
+      afterPrefix && eligible true candidate).map Prod.fst).getD current
+
+/-- Retain the current associative group when its surviving arm contributes
+only pieces of the same fork. A new fork requires a separate local prefix. -/
+theorem current_fork_without_later_prefix
+    (current : Candidate) (successors : List (Candidate × Bool))
+    (sameFork : ∀ entry ∈ successors, entry.2 = false) :
+    nextLocalFork current successors = current := by
+  unfold nextLocalFork
+  have absent : successors.find? (fun entry => entry.2 && eligible true entry.1) = none := by
+    rw [List.find?_eq_none]
+    intro entry member
+    simp [sameFork entry member]
+  simp [absent]
+
+#print axioms current_fork_without_later_prefix
+
+
+
 /-- When selecting a parallel borrow, an outside row waiting for a peer in a
 strict source suffix contributes no immediate operation. Removing these rows
 preserves the order and multiplicity of every admitted row and every row

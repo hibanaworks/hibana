@@ -27,13 +27,15 @@ impl EventCursor {
         selected_arm_for_scope: &mut dyn FnMut(ScopeId) -> Option<u8>,
     ) -> bool {
         use crate::{eff::EventPayload, global::role_program::RoleLocalDirection};
-        for idx in self.pending_event_steps(0..self.local_steps_len()) {
+        if source.is_empty() {
+            return true;
+        }
+        let first = self.source_effect_start(source.start);
+        let finish = self.source_effect_start(source.end);
+        for idx in self.pending_event_steps(first..finish) {
             let (eff, direction) =
                 crate::invariant_some(self.machine().event_program().operation_at(idx));
             let receiving = direction == RoleLocalDirection::Recv;
-            if !source.contains(&eff.dense_ordinal()) {
-                continue;
-            }
             let atom = self.program_ref().event_atom_at(eff.dense_ordinal());
             let owns_step = (if receiving { atom.to } else { atom.from }) == role;
             // A borrow must end before its parent endpoint can be moved.

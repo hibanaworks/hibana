@@ -86,8 +86,9 @@ impl<'r, const ROLE: u8> Endpoint<'r, ROLE> {
     /// own fragments and run alongside it.
     /// When requesting multiple fragments, a source `par` with only one local
     /// arm is skipped to reach a nested local fork. A one-fragment borrow can
-    /// retain that outer scope explicitly. Sequential prefixes still have to
-    /// complete before the nested fork can be borrowed.
+    /// retain that outer scope explicitly. When a nonrepeating sibling is
+    /// complete, a multi-fragment borrow can reach a new fork after the
+    /// remaining arm's completed sequential prefix.
     /// A fragment may wait for a preceding operation on another held endpoint.
     /// Borrowing it leaves that dependency in place for its sends and receives.
     /// Adjacent `par` groups are flattened. Sequential prefixes and enclosing

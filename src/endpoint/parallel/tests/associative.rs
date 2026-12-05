@@ -152,6 +152,83 @@ async fn a_sequential_prefix_keeps_its_later_parallel_phase()
 
 #[hibana_runtime::main(crate::test_support::in_process::InProcess::default())]
 #[test]
+async fn a_finished_alternative_sibling_exposes_the_remaining_parallel_fork()
+-> core::result::Result<(), hibana::EndpointError> {
+    type Ready = g::Msg<160, ()>;
+    type First = g::Msg<161, ()>;
+    type Second = g::Msg<162, ()>;
+    type Third = g::Msg<163, ()>;
+    type Plain = g::Msg<164, ()>;
+    type Settings = g::Msg<165, ()>;
+    type Accepted = g::Msg<166, ()>;
+
+    let global = g::par(
+        g::seq(
+            g::send::<1, 0, Ready>(),
+            g::par(
+                g::send::<0, 1, First>(),
+                g::par(g::send::<0, 1, Second>(), g::send::<0, 1, Third>()),
+            ),
+        ),
+        g::route(
+            g::seq(g::send::<0, 2, Plain>(), g::send::<2, 0, Accepted>()),
+            g::seq(g::send::<0, 2, Settings>(), g::send::<2, 0, Accepted>()),
+        ),
+    );
+    let a_program = project::<0>(&global);
+    let b_program = project::<1>(&global);
+    let c_program = project::<2>(&global);
+    let mut slab = [0; 64 * 1024];
+    let mut storage = SessionKitStorage::uninit();
+    let network = TestTransport::new();
+    let rv = storage
+        .init()
+        .rendezvous(&mut slab, network.clone())
+        .unwrap();
+    let sid = SessionId::new(1672);
+    let mut a = rv.enter(sid, &a_program).unwrap();
+    let mut b = rv.enter(sid, &b_program).unwrap();
+    let mut c = rv.enter(sid, &c_program).unwrap();
+
+    assert!(a.par::<3>().is_err());
+    a.send::<Plain>(&()).await?;
+    c.offer().await?.recv::<Plain>().await?;
+    c.send::<Accepted>(&()).await?;
+    a.recv::<Accepted>().await?;
+    assert!(a.par::<3>().is_err());
+
+    b.send::<Ready>(&()).await?;
+    a.recv::<Ready>().await?;
+    let [mut first, mut second, mut third] = a.par()?;
+    let [mut first_in, mut second_in, mut third_in] = b.par()?;
+    async {
+        async {
+            first.send::<First>(&()).await?;
+        };
+        async {
+            second.send::<Second>(&()).await?;
+        };
+        async {
+            third.send::<Third>(&()).await?;
+        };
+        async {
+            first_in.recv::<First>().await?;
+        };
+        async {
+            second_in.recv::<Second>().await?;
+        };
+        async {
+            third_in.recv::<Third>().await?;
+        };
+        Ok(())
+    }
+    .await?;
+    assert!(network.queue_is_empty());
+    Ok(())
+}
+
+#[hibana_runtime::main(crate::test_support::in_process::InProcess::default())]
+#[test]
 async fn a_repeated_parallel_fragment_keeps_its_iteration_boundary()
 -> core::result::Result<(), hibana::EndpointError> {
     type A = g::Msg<158, u32>;

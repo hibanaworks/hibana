@@ -212,6 +212,28 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
         None
     }
 
+    /// Completion retires a nonrepeating arm for this view. An arm with
+    /// reentry can still take part in the enclosing fork after a visit ends.
+    fn parallel_arm_has_work(&self, source: core::ops::Range<usize>) -> bool {
+        let cursor = &self.progress.cursor;
+        let role = self.public_header.role();
+        if !cursor.is_view_complete(role, source.clone(), false, &mut |scope| {
+            self.selected_arm_for_scope(scope)
+        }) {
+            return true;
+        }
+        let first = cursor.source_effect_start(source.start);
+        let end = cursor.source_effect_start(source.end);
+        (first..end).any(|index| {
+            let row = crate::invariant_some(cursor.event_row_at(index));
+            row.logical_role() == role
+                && !self
+                    .context
+                    .program
+                    .source_nonrepeating(row.effect().dense_ordinal())
+        })
+    }
+
     pub(in crate::endpoint::kernel) fn view_event_is_enabled(
         &self,
         index: usize,
@@ -361,12 +383,22 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
         {
             return Err(SendError::PhaseInvariant);
         }
+        let multiple = regions.len() > 1;
         let ((start, split, end), origin, left, right) = {
             let mut previews = self.preview_queries();
             let mut repeated = None;
+            let mut waiting_continuation = None;
             let current =
                 (0..self.context.program.source_scope_marker_count()).find_map(|marker| {
                     let (start, split, end) = self.context.program.source_parallel_at(marker)?;
+                    if let Some((parent, (first, finish))) = waiting_continuation {
+                        if start >= finish {
+                            return Some(parent);
+                        }
+                        if start <= first || end > finish || self.arm_lane(first..start).is_none() {
+                            return None;
+                        }
+                    }
                     let parent = self.region.bounds();
                     if start < parent.start || end > parent.end {
                         return None;
@@ -389,7 +421,7 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
                     let left = self.arm_lane(start..split);
                     let right = self.arm_lane(split..end);
                     if (left.is_none() && right.is_none())
-                        || (regions.len() > 1 && (left.is_none() || right.is_none()))
+                        || (multiple && (left.is_none() || right.is_none()))
                     {
                         // A source par with only one local arm introduces no
                         // local fork. Explicit one-fragment borrows can retain
@@ -431,13 +463,32 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
                         return None;
                     }
                     if origin.is_none() {
+                        if multiple && waiting_continuation.is_none() {
+                            let remaining = match (
+                                self.parallel_arm_has_work(start..split),
+                                self.parallel_arm_has_work(split..end),
+                            ) {
+                                (true, false) => Some((start, split)),
+                                (false, true) => Some((split, end)),
+                                _ => None,
+                            };
+                            if let Some(remaining) = remaining {
+                                // A local sequential prefix separates a new
+                                // fork from this partially completed group.
+                                waiting_continuation = Some((candidate, remaining));
+                                return None;
+                            }
+                        }
                         Some(candidate)
                     } else {
                         repeated = Some(candidate);
                         None
                     }
                 });
-            current.or(repeated).ok_or(SendError::PhaseInvariant)?
+            current
+                .or_else(|| waiting_continuation.map(|(group, _)| group))
+                .or(repeated)
+                .ok_or(SendError::PhaseInvariant)?
         };
 
         // Preserve the current forward group before choosing an alternative
