@@ -252,4 +252,78 @@ theorem route_arm_entry_from_suffix (receiveAt : Nat → Bool) (wanted : Bool)
 
 #print axioms route_arm_entry_from_suffix
 
+structure BinaryInterval where
+  start : Nat
+  split : Nat
+  stop : Nat
+
+def FitsInArm (inner outer : BinaryInterval) : Prop :=
+  outer.start ≤ inner.start ∧ inner.stop ≤ outer.stop ∧
+    (inner.stop ≤ outer.split ∨ outer.split ≤ inner.start)
+
+def CoversPair (before after : Nat) (row : BinaryInterval) : Prop :=
+  row.start ≤ before ∧ after < row.stop
+
+def CutsPair (before after : Nat) (row : BinaryInterval) : Prop :=
+  before < row.split ∧ row.split ≤ after ∧ after < row.stop
+
+theorem parent_contains_without_cut (inner outer : BinaryInterval) (before after : Nat)
+    (fits : FitsInArm inner outer) (covered : CoversPair before after inner) :
+    CoversPair before after outer ∧ ¬ CutsPair before after outer := by
+  rcases fits with ⟨left, right, arm⟩
+  rcases covered with ⟨first, last⟩
+  refine ⟨⟨by omega, by omega⟩, ?_⟩
+  intro ⟨cutBefore, cutAfter, _⟩
+  rcases arm with inLeft | inRight <;> omega
+
+def OuterChain (inner : BinaryInterval) : List BinaryInterval → Prop
+  | [] => True
+  | outer :: rest => FitsInArm inner outer ∧ OuterChain outer rest
+
+def allCuts (before after : Nat) : List BinaryInterval → Option BinaryInterval
+  | [] => none
+  | row :: rest =>
+      if before < row.split ∧ row.split ≤ after ∧ after < row.stop then some row
+      else allCuts before after rest
+
+def firstCommonCut (before after : Nat) : List BinaryInterval → Option BinaryInterval
+  | [] => none
+  | row :: rest =>
+      if after < row.stop then
+        if before < row.split ∧ row.split ≤ after then some row else none
+      else firstCommonCut before after rest
+
+theorem outer_chain_excludes_cuts (before after : Nat) (inner : BinaryInterval)
+    (rest : List BinaryInterval) (nested : OuterChain inner rest)
+    (covered : CoversPair before after inner) : allCuts before after rest = none := by
+  induction rest generalizing inner with
+  | nil => rfl
+  | cons outer rest ih =>
+      obtain ⟨parentCovers, noCut⟩ :=
+        parent_contains_without_cut inner outer before after nested.1 covered
+      change ¬ (before < outer.split ∧ outer.split ≤ after ∧ after < outer.stop) at noCut
+      rw [allCuts, if_neg noCut]
+      exact ih outer nested.2 parentCovers
+
+/-- Climb binary ancestors of the earlier event only until the later event
+    also belongs to the current interval. An outer ancestor cannot cut them. -/
+theorem first_common_cut_exact (before after : Nat) (inner : BinaryInterval)
+    (rest : List BinaryInterval) (nested : OuterChain inner rest)
+    (starts : ∀ row ∈ inner :: rest, row.start ≤ before) :
+    firstCommonCut before after (inner :: rest) = allCuts before after (inner :: rest) := by
+  induction rest generalizing inner with
+  | nil =>
+      by_cases covered : after < inner.stop <;> simp [firstCommonCut, allCuts, covered]
+  | cons outer rest ih =>
+      by_cases covered : after < inner.stop
+      · have outerCuts := outer_chain_excludes_cuts before after inner (outer :: rest)
+          nested ⟨starts inner (by simp), covered⟩
+        simp only [firstCommonCut, covered, if_true]
+        rw [allCuts, outerCuts]
+        simp [covered]
+      · simp [firstCommonCut, allCuts, covered]
+        exact ih outer nested.2 (fun row present => starts row (by simp [present]))
+
+#print axioms first_common_cut_exact
+
 end Hibana.RouteTopology

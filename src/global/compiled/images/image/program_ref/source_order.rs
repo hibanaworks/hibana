@@ -187,6 +187,12 @@ impl<const E: usize> SourceOrderIndex<E> {
                         index.parents[slot] = current_roll;
                         current_roll = slot as u16;
                     } else {
+                        if current != u16::MAX {
+                            let split = index.ranges[current as usize][1];
+                            if point < split as usize && split < index.ranges[slot][2] {
+                                return None;
+                            }
+                        }
                         index.parents[slot] = current;
                         current = slot as u16;
                     }

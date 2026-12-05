@@ -227,6 +227,44 @@ fn source_order_without_scopes_has_no_parallel_regions() {
 }
 
 #[test]
+fn source_order_rejects_a_binary_child_crossing_its_parent_split() {
+    use crate::g;
+    use crate::global::compiled::images::image::columns::PROGRAM_IMAGE_SCOPE_MARKER_STRIDE;
+    use crate::global::compiled::{images::SourceOrderIndex, lowering::CompiledProgramImage};
+
+    type Step = g::Send<0, 1, g::Msg<1, ()>>;
+    type Steps = g::Par<g::Par<Step, Step>, g::Seq<Step, Step>>;
+    const SOURCE: g::ProgramSourceData<16> = g::ProgramSourceData::lower::<Steps>();
+    const PLAN: ProgramImagePlan = ProgramImagePlan::from_source(&SOURCE);
+    const SUMMARY: CompiledProgramImage = CompiledProgramImage::scan_const(SOURCE.eff_list());
+    static BYTES: ProgramImageBytes<256> =
+        ProgramImageBytes::from_source_if_fits(&SOURCE, PLAN.columns()).expect("test image fits");
+    let image = BYTES.compiled_ref(&SUMMARY, PLAN.columns());
+    let count = image.source_scope_marker_count();
+    let markers = PLAN.columns().scope_markers_for(count);
+    let stride = PROGRAM_IMAGE_SCOPE_MARKER_STRIDE;
+    let offset = |scope, tag| {
+        let index = (0..count)
+            .find(|&index| {
+                image
+                    .source_marker_at(index)
+                    .is_some_and(|(id, _, marker)| id == scope && marker & 3 == tag)
+            })
+            .unwrap();
+        markers.offset as usize + index * stride
+    };
+    let inner_exit = offset(ScopeId::parallel(1), 2);
+    let outer_split = offset(ScopeId::parallel(0), 1);
+    let mut bytes = image.blob.as_slice().to_vec();
+    assert!(SourceOrderIndex::<16>::from_bytes(PLAN.columns(), count, &bytes).is_some());
+    // Preserve marker order while moving the outer split inside the child.
+    assert_eq!(outer_split, inner_exit + stride);
+    bytes[outer_split..outer_split + 2].copy_from_slice(&1u16.to_le_bytes());
+    bytes[inner_exit..outer_split + stride].rotate_left(stride);
+    assert!(SourceOrderIndex::<16>::from_bytes(PLAN.columns(), count, &bytes).is_none());
+}
+
+#[test]
 fn source_order_matches_the_typed_tree_at_nested_and_adjacent_boundaries() {
     use crate::{
         g,

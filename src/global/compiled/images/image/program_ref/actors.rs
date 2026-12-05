@@ -143,27 +143,40 @@ impl CompiledProgramRef {
         before: usize,
         after: usize,
     ) -> Option<(ScopeId, usize)> {
-        if before >= after || after >= self.columns.atom_count() || self.source_scopes == 0 {
+        if before >= after || after >= self.columns.atom_count() {
+            return None;
+        }
+        let Some(row) = self.source_separating_binary_row(before, after) else {
+            return None;
+        };
+        let bytes = self.source_order.as_slice();
+        if bytes[row + 8] == ScopeKind::Route as u8 {
+            Some((
+                ScopeId::route((row / 9) as u16),
+                source_order_word(bytes, row + 2) as usize,
+            ))
+        } else {
+            None
+        }
+    }
+
+    const fn source_separating_binary_row(&self, before: usize, after: usize) -> Option<usize> {
+        if self.source_scopes == 0 {
             return None;
         }
         let bytes = self.source_order.as_slice();
         let mut scope = source_order_word(bytes, self.source_scopes as usize * 9 + before * 2);
-        let after_scope = source_order_word(bytes, self.source_scopes as usize * 9 + after * 2);
         while scope != u16::MAX {
             let row = scope as usize * 9;
-            let split = source_order_word(bytes, row + 2) as usize;
-            if before < split
-                && split <= after
-                && after < source_order_word(bytes, row + 4) as usize
-            {
-                return if bytes[row + 8] == ScopeKind::Route as u8 {
-                    Some((ScopeId::route(scope), split))
+            if after < source_order_word(bytes, row + 4) as usize {
+                // Every enclosing binary scope keeps this entire scope in
+                // one arm, so only this first common scope can separate.
+                let split = source_order_word(bytes, row + 2) as usize;
+                return if before < split && split <= after {
+                    Some(row)
                 } else {
                     None
                 };
-            }
-            if scope == after_scope {
-                return None;
             }
             scope = source_order_word(bytes, row + 6);
         }
@@ -527,27 +540,10 @@ impl CompiledProgramRef {
         if before >= after || after >= self.columns.atom_count() {
             return Some(after);
         }
-        if self.source_scopes == 0 {
+        let Some(row) = self.source_separating_binary_row(before, after) else {
             return None;
-        }
-        let bytes = self.source_order.as_slice();
-        let mut scope = source_order_word(bytes, self.source_scopes as usize * 9 + before * 2);
-        let after_scope = source_order_word(bytes, self.source_scopes as usize * 9 + after * 2);
-        while scope != u16::MAX {
-            let row = scope as usize * 9;
-            let split = source_order_word(bytes, row + 2) as usize;
-            if before < split
-                && split <= after
-                && after < source_order_word(bytes, row + 4) as usize
-            {
-                return Some(source_order_word(bytes, row) as usize);
-            }
-            if scope == after_scope {
-                return None;
-            }
-            scope = source_order_word(bytes, row + 6);
-        }
-        None
+        };
+        Some(source_order_word(self.source_order.as_slice(), row) as usize)
     }
 
     #[cfg(any(kani, all(test, hibana_repo_tests)))]
