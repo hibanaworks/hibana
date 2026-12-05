@@ -76,9 +76,8 @@ impl<'r> ResidentOperation<'r> {
             retired_next: core::cell::Cell::new(None),
             state: core::cell::UnsafeCell::new(OperationIo {
                 public_active_op: PublicActiveOp::Idle,
-                public_offer_state: OfferState::new(),
+                pending_io: PendingIo::Empty,
                 public_route_branch: None,
-                public_send_state: SendState::Done,
             }),
         }
     }
@@ -188,16 +187,65 @@ pub(crate) struct EndpointIo<'r, T: Transport + 'r> {
 
 pub(crate) struct OperationIo<'r> {
     pub(in crate::endpoint) public_active_op: PublicActiveOp,
-    pub(in crate::endpoint) public_offer_state: OfferState<'r>,
+    pub(in crate::endpoint::kernel) pending_io: PendingIo<'r>,
     pub(in crate::endpoint) public_route_branch: Option<MaterializedRouteBranch<'r>>,
-    pub(in crate::endpoint) public_send_state: SendState<'r>,
+}
+
+/// The current poll may detach this owner while holding the actor's kernel
+/// borrow. A parked branch remains a separate I/O owner because a branch send
+/// can be pending while its preview is retained.
+pub(in crate::endpoint::kernel) enum PendingIo<'r> {
+    Empty,
+    Send(SendState<'r>),
+    Offer(OfferState<'r>),
+}
+
+impl<'r> PendingIo<'r> {
+    pub(in crate::endpoint::kernel) fn take(&mut self) -> Self {
+        core::mem::replace(self, Self::Empty)
+    }
+
+    pub(in crate::endpoint::kernel) fn take_send(&mut self) -> Option<SendState<'r>> {
+        match self.take() {
+            Self::Empty => None,
+            Self::Send(state) => Some(state),
+            Self::Offer(_) => crate::invariant(),
+        }
+    }
+
+    pub(in crate::endpoint::kernel) fn take_offer(&mut self) -> Option<OfferState<'r>> {
+        match self.take() {
+            Self::Empty => None,
+            Self::Offer(state) => Some(state),
+            Self::Send(_) => crate::invariant(),
+        }
+    }
+
+    pub(in crate::endpoint::kernel) fn store(&mut self, state: Self) {
+        if !matches!(self, Self::Empty) {
+            crate::invariant();
+        }
+        *self = state;
+    }
 }
 
 #[cfg(all(test, any(hibana_repo_tests, hibana_generated_protocols)))]
 impl OperationIo<'_> {
+    pub(crate) fn proof_preparing_send(&self) -> Option<(u8, crate::eff::EventPayload)> {
+        let PendingIo::Send(SendState::Preparing {
+            logical_label,
+            payload_kind,
+            ..
+        }) = &self.pending_io
+        else {
+            return None;
+        };
+        Some((*logical_label, *payload_kind))
+    }
+
     /// Read the existing pending plan; this observation never prepares a send.
     pub(crate) fn proof_prepared_send(&self) -> Option<(usize, u8, u8)> {
-        let SendState::Sending { pending } = &self.public_send_state else {
+        let PendingIo::Send(SendState::Sending { pending }) = &self.pending_io else {
             return None;
         };
         let event = pending.commit_plan.as_ref()?.proof.progress.event()?;

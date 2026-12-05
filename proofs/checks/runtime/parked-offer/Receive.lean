@@ -92,3 +92,68 @@ theorem receive_poll_trace_ignores_remembered_port (key : Option Nat)
 #print axioms receive_poll_trace_ignores_remembered_port
 
 end ParkedReceive
+
+/-! Pending send and offer owners occupy the same slot. A parked branch is
+independently retained across detaching, restoring or cancelling either
+owner. The actions model slot accesses after operation-lease validation. -/
+namespace PendingOperationStorage
+
+inductive Pending (S O : Type) where
+  | empty
+  | send (owner : S)
+  | offer (owner : O)
+
+inductive Access (S O : Type) where
+  | storeSend (owner : S)
+  | storeOffer (owner : O)
+  | takeSend
+  | takeOffer
+  | takePending
+
+def expand : Pending S O → Option S × Option O
+  | .empty => (none, none)
+  | .send owner => (some owner, none)
+  | .offer owner => (none, some owner)
+
+/-- Take operations expose the prior owner as well as the new resident slot.
+    Cleanup can subsequently cancel or restore exactly that owner. -/
+def access (p : Pending S O) (action : Access S O) :
+    Option (Pending S O × Pending S O) :=
+  match action with
+  | .storeSend owner =>
+      match p with
+      | .empty => some (.empty, .send owner)
+      | _ => none
+  | .storeOffer owner =>
+      match p with
+      | .empty => some (.empty, .offer owner)
+      | _ => none
+  | .takeSend =>
+      match p with
+      | .offer _ => none
+      | _ => some (p, .empty)
+  | .takeOffer =>
+      match p with
+      | .send _ => none
+      | _ => some (p, .empty)
+  | .takePending => some (p, .empty)
+
+def splitAccess (p : Option S × Option O) (action : Access S O) :
+    Option ((Option S × Option O) × (Option S × Option O)) :=
+  match action, p with
+  | .storeSend owner, (none, none) => some ((none, none), (some owner, none))
+  | .storeOffer owner, (none, none) => some ((none, none), (none, some owner))
+  | .takeSend, (owner, none) => some ((owner, none), (none, none))
+  | .takeOffer, (none, owner) => some ((none, owner), (none, none))
+  | .takePending, _ => some (p, (none, none))
+  | _, _ => none
+
+theorem slot_access_preserves_ownership (p : Pending S O) (action : Access S O)
+    (branch : Option B) :
+    (access p action).map (fun (taken, next) => (expand taken, (expand next, branch))) =
+      (splitAccess (expand p) action).map (fun (taken, next) => (taken, (next, branch))) := by
+  cases p <;> cases action <;> rfl
+
+#print axioms slot_access_preserves_ownership
+
+end PendingOperationStorage

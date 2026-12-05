@@ -541,13 +541,7 @@ where
     }
 
     pub(in crate::endpoint) fn finish_operation_io(&mut self) {
-        self.terminal_clear_public_send_state();
-        self.terminal_clear_public_recv_state();
-        self.terminal_clear_public_offer_state();
-        self.terminal_clear_public_branch_recv_state();
-        if let Some(branch) = self.operation.public_route_branch.take() {
-            branch.discard_terminal();
-        }
+        self.discard_operation_io();
         self.clear_public_op_terminal();
     }
 }

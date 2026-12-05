@@ -4,7 +4,7 @@ use core::task::Poll;
 
 use super::{
     core::{
-        OperationKernel, PublicActiveOp, PublicOpEdge, SendCommitOutcome, SendState,
+        OperationKernel, PendingIo, PublicActiveOp, PublicOpEdge, SendCommitOutcome, SendState,
         kernel_branch_recv, kernel_prepare_send, kernel_recv, kernel_send,
     },
     offer::OfferState,
@@ -51,10 +51,11 @@ impl<'r, T: Transport + 'r> Drop for DetachedSend<'_, '_, 'r, T> {
             SendState::Done => false,
         };
         if restore {
-            core::mem::swap(
-                &mut self.kernel.operation.public_send_state,
-                &mut self.state,
-            );
+            let state = core::mem::replace(&mut self.state, SendState::Done);
+            self.kernel
+                .operation
+                .pending_io
+                .store(PendingIo::Send(state));
         }
     }
 }
@@ -95,11 +96,16 @@ where
         if let Some(branch) = self.operation.public_route_branch.as_ref() {
             let label = branch.branch_meta.label;
             self.clear_endpoint_waiter(waiters);
-            self.operation.public_offer_state = OfferState::new();
+            if !matches!(self.operation.pending_io, PendingIo::Empty) {
+                crate::invariant();
+            }
             return Poll::Ready(self.publish_public_route_branch(label));
         }
-        let mut offer_state =
-            core::mem::replace(&mut self.operation.public_offer_state, OfferState::new());
+        let mut offer_state = self
+            .operation
+            .pending_io
+            .take_offer()
+            .unwrap_or_else(OfferState::new);
         let poll = self.poll_offer_state(&mut offer_state, cx);
         self.reconcile_retirements();
         let poll = match self.session_fault() {
@@ -108,12 +114,13 @@ where
         };
         match poll {
             Poll::Pending => {
-                self.operation.public_offer_state = offer_state;
+                self.operation
+                    .pending_io
+                    .store(PendingIo::Offer(offer_state));
                 Poll::Pending
             }
             Poll::Ready(Ok(label)) => {
                 self.clear_endpoint_waiter(waiters);
-                self.operation.public_offer_state = OfferState::new();
                 if self.operation.public_route_branch.is_none() {
                     crate::invariant();
                 }
@@ -123,7 +130,6 @@ where
                 offer_state.discard_terminal();
                 self.clear_endpoint_waiter(waiters);
                 let _ = self.transition_public_op(PublicOpEdge::FinishOffer);
-                self.operation.public_offer_state = OfferState::new();
                 self.poison_for_recv_error(&err);
                 Poll::Ready(Err(err))
             }
@@ -260,7 +266,7 @@ where
             PublicOpEdge::FinishSend
         };
         let _ = self.transition_public_op(edge);
-        self.operation.public_send_state = SendState::Done;
+        drop(self.operation.pending_io.take_send());
         match result {
             Ok(outcome) => {
                 if branch_send {
@@ -286,7 +292,7 @@ where
         &mut self,
         f: impl FnOnce(&mut Self, &mut SendState<'r>) -> R,
     ) -> (R, SendState<'r>) {
-        let state = core::mem::replace(&mut self.operation.public_send_state, SendState::Done);
+        let state = crate::invariant_some(self.operation.pending_io.take_send());
         let mut detached = DetachedSend {
             kernel: self,
             state,
@@ -307,7 +313,7 @@ where
         let branch_send = self.begin_public_send_poll(waiters)?;
         let (poll, state) =
             self.with_detached_send(|kernel, state| kernel_prepare_send(kernel, state, &mut None));
-        self.operation.public_send_state = state;
+        self.operation.pending_io.store(PendingIo::Send(state));
         match poll {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(())) => {
@@ -331,7 +337,7 @@ where
             self.with_detached_send(|kernel, state| kernel_send(kernel, state, &mut None, cx));
         match poll {
             Poll::Pending => {
-                self.operation.public_send_state = send_state;
+                self.operation.pending_io.store(PendingIo::Send(send_state));
                 Poll::Pending
             }
             Poll::Ready(result) => {

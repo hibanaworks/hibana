@@ -1,5 +1,5 @@
 use super::{
-    CommitEventRow, CursorInvariantError, OperationKernel, PublicActiveOp, PublicOpEdge,
+    CommitEventRow, CursorInvariantError, OperationKernel, PendingIo, PublicActiveOp, PublicOpEdge,
     PublicOpLease, ResidentActor, ResidentView, Transport,
 };
 use crate::eff::{EffIndex, EventPayload};
@@ -44,7 +44,8 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
                 // of the other resident operations. The current mutable cell
                 // was excluded before creating this shared reference.
                 let operation = unsafe { &*operation.state.get() };
-                let super::SendState::Sending { pending } = &operation.public_send_state else {
+                let PendingIo::Send(super::SendState::Sending { pending }) = &operation.pending_io
+                else {
                     continue;
                 };
                 let Some(plan) = pending.commit_plan.as_ref() else {

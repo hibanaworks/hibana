@@ -623,15 +623,7 @@ unsafe fn snapshot_from_handle<T: crate::transport::Transport>(
                         view: view.public_header.role(),
                         lane,
                         phase: state.public_active_op,
-                        preparing: match state.public_send_state {
-                            super::kernel::SendState::Preparing {
-                                logical_label,
-                                payload_kind,
-                                ..
-                            } => Some((logical_label, payload_kind)),
-                            super::kernel::SendState::Sending { .. }
-                            | super::kernel::SendState::Done => None,
-                        },
+                        preparing: state.proof_preparing_send(),
                         prepared_send: state.proof_prepared_send(),
                         offered_event: state
                             .public_route_branch

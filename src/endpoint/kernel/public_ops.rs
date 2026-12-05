@@ -1,7 +1,7 @@
 //! Public endpoint operation lifecycle: preview reset, terminal clear, and waiter ownership.
 
 use super::{
-    core::{OperationKernel, PublicActiveOp, PublicOpEdge, SendState},
+    core::{OperationKernel, PendingIo, PublicActiveOp, PublicOpEdge, SendState},
     lane_port,
     offer::{BranchKind, OfferState},
 };
@@ -115,9 +115,9 @@ where
     pub(in crate::endpoint) fn reset_public_offer_state(&mut self, waiters: &mut WaiterTransfer) {
         self.clear_endpoint_waiter(waiters);
         let _ = self.transition_public_op(PublicOpEdge::FinishOffer);
-        let mut state =
-            core::mem::replace(&mut self.operation.public_offer_state, OfferState::new());
-        self.restore_detached_offer_state(&mut state);
+        if let Some(mut state) = self.operation.pending_io.take_offer() {
+            self.restore_detached_offer_state(&mut state);
+        }
     }
 
     #[inline]
@@ -145,20 +145,9 @@ where
     }
 
     #[inline]
-    pub(in crate::endpoint) fn terminal_clear_public_offer_state(&mut self) {
-        self.clear_public_op_if_current(PublicActiveOp::Offer);
-        let mut state =
-            core::mem::replace(&mut self.operation.public_offer_state, OfferState::new());
-        state.discard_terminal();
-        if let Some(branch) = self.operation.public_route_branch.take() {
-            branch.discard_terminal();
-        }
-    }
-
-    #[inline]
     #[must_use]
     pub(in crate::endpoint) fn init_public_offer_state(&mut self) -> super::core::PublicOpLease {
-        let lease = match self.operation.public_active_op {
+        match self.operation.public_active_op {
             PublicActiveOp::Idle => self.transition_public_op(PublicOpEdge::BeginOffer),
             PublicActiveOp::Poisoned => super::core::PublicOpLease::Faulted,
             PublicActiveOp::Send
@@ -171,15 +160,7 @@ where
                 self.public_op_busy_fault();
                 super::core::PublicOpLease::Rejected
             }
-        };
-        match lease {
-            super::core::PublicOpLease::Held => {}
-            super::core::PublicOpLease::Rejected | super::core::PublicOpLease::Faulted => {
-                return lease;
-            }
         }
-        self.operation.public_offer_state = OfferState::new();
-        lease
     }
 
     #[inline]
@@ -294,11 +275,13 @@ where
                 ));
             }
         }
-        self.operation.public_send_state = SendState::Preparing {
-            logical_label,
-            payload_kind,
-            input: Some(acquisition.input),
-        };
+        self.operation
+            .pending_io
+            .store(PendingIo::Send(SendState::Preparing {
+                logical_label,
+                payload_kind,
+                input: Some(acquisition.input),
+            }));
         (acquisition.acquired)();
         Ok(())
     }
@@ -321,16 +304,9 @@ where
             | PublicActiveOp::BranchRecv
             | PublicActiveOp::SendPayload => self.public_op_busy_fault(),
         }
-        let state = core::mem::replace(&mut self.operation.public_send_state, SendState::Done);
-        self.cancel_detached_send_state(state);
-    }
-
-    #[inline]
-    pub(in crate::endpoint) fn terminal_clear_public_send_state(&mut self) {
-        self.clear_public_op_if_current(PublicActiveOp::Send);
-        self.clear_public_op_if_current(PublicActiveOp::BranchSend);
-        let state = core::mem::replace(&mut self.operation.public_send_state, SendState::Done);
-        self.cancel_detached_send_state(state);
+        if let Some(state) = self.operation.pending_io.take_send() {
+            self.cancel_detached_send_state(state);
+        }
     }
 
     #[inline]
@@ -375,11 +351,6 @@ where
     }
 
     #[inline]
-    pub(in crate::endpoint) fn terminal_clear_public_recv_state(&mut self) {
-        self.clear_public_op_if_current(PublicActiveOp::Recv);
-    }
-
-    #[inline]
     #[must_use]
     pub(in crate::endpoint) fn begin_public_branch_recv_state(
         &mut self,
@@ -406,14 +377,6 @@ where
             return;
         }
         self.park_public_route_branch(PublicOpEdge::FinishBranchRecv);
-    }
-
-    #[inline]
-    pub(in crate::endpoint) fn terminal_clear_public_branch_recv_state(&mut self) {
-        self.clear_public_op_if_current(PublicActiveOp::BranchRecv);
-        if let Some(branch) = self.operation.public_route_branch.take() {
-            branch.discard_terminal();
-        }
     }
 
     #[inline]
@@ -466,19 +429,30 @@ where
         drop(retirement_access);
     }
 
+    pub(in crate::endpoint::kernel) fn discard_operation_io(&mut self) {
+        self.clear_public_op_if_current(PublicActiveOp::Send);
+        self.clear_public_op_if_current(PublicActiveOp::BranchSend);
+        self.clear_public_op_if_current(PublicActiveOp::Recv);
+        self.clear_public_op_if_current(PublicActiveOp::Offer);
+        self.clear_public_op_if_current(PublicActiveOp::BranchRecv);
+
+        match self.operation.pending_io.take() {
+            PendingIo::Send(state) => self.cancel_detached_send_state(state),
+            PendingIo::Offer(mut state) => state.discard_terminal(),
+            PendingIo::Empty => {}
+        }
+        if let Some(branch) = self.operation.public_route_branch.take() {
+            branch.discard_terminal();
+        }
+    }
+
     #[inline]
     pub(in crate::endpoint::kernel) fn fail_session(
         &mut self,
         cause: SessionFaultKind,
     ) -> SessionFaultKind {
         let cause = self.poison_session(cause);
-        self.terminal_clear_public_send_state();
-        self.terminal_clear_public_recv_state();
-        self.terminal_clear_public_offer_state();
-        self.terminal_clear_public_branch_recv_state();
-        if let Some(branch) = self.operation.public_route_branch.take() {
-            branch.discard_terminal();
-        }
+        self.discard_operation_io();
         self.operation.public_active_op = self.operation.public_active_op.fault();
         self.retire_transport_handles();
         cause
