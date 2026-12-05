@@ -163,19 +163,14 @@ pub(crate) const fn roll_reentry_endpoint_conflict<const E: usize>(
             while head < body_end {
                 if outbound_roll_head(eff_list, actors, &paths, body_start, head) {
                     let key = outbound[head];
-                    let mut low = 0;
-                    let mut high = eff_list.len();
-                    while low < high {
-                        let mid = low + (high - low) / 2;
-                        if outbound[sorted[mid]] < key {
-                            low = mid + 1;
-                        } else {
-                            high = mid;
-                        }
-                    }
+                    let mut low = selector_lower_bound(
+                        &outbound,
+                        sorted.split_at(eff_list.len()).0,
+                        (key, body_end),
+                    );
                     while low < eff_list.len() && outbound[sorted[low]] == key {
                         let later = sorted[low];
-                        if later >= body_end && paths.separation(head, later).is_none() {
+                        if paths.separation(head, later).is_none() {
                             return Some((head, later));
                         }
                         low += 1;
@@ -245,49 +240,86 @@ const fn outbound_roll_head<const E: usize>(
     !paths.guards_every_path(&mut guarded_arms, candidate)
 }
 
-// A bounded heap sort groups equal public send contracts once for all scopes.
-// Event indices remain exact, so no hashing or collision assumption is used.
+// Still contains the exact source ordinal for every operation. In a stable
+// sort, keys that compare equal retain increasing source ordinals.
 const fn sorted_selector_events<const E: usize>(keys: &[u64; E], len: usize) -> [usize; E] {
     let mut order = [0usize; E];
-    let mut i = 0;
-    while i < len {
-        order[i] = i;
-        i += 1;
+    let mut scratch = [0usize; E];
+    let mut count = 0;
+    let mut changed_bits = 0;
+    while count < len {
+        order[count] = count;
+        changed_bits |= keys[count] ^ keys[0];
+        count += 1;
     }
-    let mut root = len / 2;
-    while root > 0 {
-        root -= 1;
-        sift_selector_heap(keys, &mut order, root, len);
+    let mut shift = 0;
+    let mut in_scratch = false;
+    while changed_bits != 0 {
+        if changed_bits & 255 != 0 {
+            if in_scratch {
+                selector_digit(keys, &scratch, &mut order, len, shift);
+            } else {
+                selector_digit(keys, &order, &mut scratch, len, shift);
+            }
+            in_scratch = !in_scratch;
+        }
+        shift += 8;
+        changed_bits >>= 8;
     }
-    let mut end = len;
-    while end > 1 {
-        end -= 1;
-        order.swap(end, 0);
-        sift_selector_heap(keys, &mut order, 0, end);
-    }
-    order
+    if in_scratch { scratch } else { order }
 }
 
-const fn sift_selector_heap<const E: usize>(
+const fn selector_digit<const E: usize>(
     keys: &[u64; E],
-    order: &mut [usize; E],
-    mut root: usize,
-    end: usize,
+    input: &[usize; E],
+    output: &mut [usize; E],
+    len: usize,
+    shift: u32,
 ) {
-    loop {
-        let mut child = root * 2 + 1;
-        if child >= end {
-            return;
+    let mut offsets = [0usize; 256];
+    let mut high = 0;
+    let mut i = 0;
+    while i < len {
+        let bucket = ((keys[input[i]] >> shift) & 255) as usize;
+        offsets[bucket] += 1;
+        if high < bucket {
+            high = bucket;
         }
-        if child + 1 < end && keys[order[child]] < keys[order[child + 1]] {
-            child += 1;
-        }
-        if keys[order[root]] >= keys[order[child]] {
-            return;
-        }
-        order.swap(root, child);
-        root = child;
+        i += 1;
     }
+    let mut start = 0;
+    let mut bucket = 0;
+    while bucket <= high {
+        let size = offsets[bucket];
+        offsets[bucket] = start;
+        start += size;
+        bucket += 1;
+    }
+    i = 0;
+    while i < len {
+        let event = input[i];
+        let digit = ((keys[event] >> shift) & 255) as usize;
+        output[offsets[digit]] = event;
+        offsets[digit] += 1;
+        i += 1;
+    }
+}
+
+const fn selector_lower_bound(keys: &[u64], order: &[usize], target: (u64, usize)) -> usize {
+    let (key, floor) = target;
+    let mut low = 0;
+    let mut high = order.len();
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let event = order[mid];
+        let actual = keys[event];
+        if actual < key || (actual == key && event < floor) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    low
 }
 
 const fn parallel_endpoint_selector_conflicts<const E: usize>(
@@ -313,27 +345,19 @@ const fn parallel_endpoint_selector_conflicts<const E: usize>(
     let mut left = left_start;
     while left < left_end && left < len {
         let key = outbound[left];
-        let mut low = 0;
-        let mut high = len;
-        while low < high {
-            let mid = low + (high - low) / 2;
-            if outbound[sorted[mid]] < key {
-                low = mid + 1;
-            } else {
-                high = mid;
-            }
-        }
-        while low < len && outbound[sorted[low]] == key {
+        let mut low = selector_lower_bound(outbound, sorted.split_at(len).0, (key, right_start));
+        while low < len {
             let event = sorted[low];
-            if event >= right_start && event < right_end {
-                let [left_role, left_lane] = destinations[left];
-                let [right_role, right_lane] = destinations[event];
-                // Repeated contracts for the same logical destination can
-                // be used in disjoint borrowed lanes. The send preview must
-                // still refuse any unsplit view covering both occurrences.
-                if left_role != right_role || left_lane == right_lane {
-                    return true;
-                }
+            if outbound[event] != key || event >= right_end {
+                break;
+            }
+            let [left_role, left_lane] = destinations[left];
+            let [right_role, right_lane] = destinations[event];
+            // Repeated contracts for the same logical destination can
+            // be used in disjoint borrowed lanes. The send preview must
+            // still refuse any unsplit view covering both occurrences.
+            if left_role != right_role || left_lane == right_lane {
+                return true;
             }
             low += 1;
         }

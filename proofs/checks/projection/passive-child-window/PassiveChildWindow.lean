@@ -162,3 +162,90 @@ example : search id 0 0 0 1 = 0 := by decide
 #print axioms stable_window_exact
 
 end Hibana.PassiveChildWindow
+
+namespace Hibana.SelectorWindow
+open PassiveChildWindow
+
+def indexKey (width key source : Nat) : Nat := key * width + source
+
+theorem packed_lt_iff (width key source wanted floor : Nat)
+    (sourceBound : source < width) (floorBound : floor ≤ width) :
+    indexKey width key source < indexKey width wanted floor ↔
+      key < wanted ∨ key = wanted ∧ source < floor := by
+  unfold indexKey
+  constructor
+  · intro small
+    by_cases lower : key < wanted
+    · exact Or.inl lower
+    · by_cases same : key = wanted
+      · subst key
+        exact Or.inr ⟨rfl, by omega⟩
+      · have upper : wanted + 1 ≤ key := by omega
+        have adjacent := Nat.mul_le_mul_right width upper
+        rw [Nat.add_mul, Nat.one_mul] at adjacent
+        omega
+  · rintro (lower | ⟨same, before⟩)
+    · have upper : key + 1 ≤ wanted := by omega
+      have adjacent := Nat.mul_le_mul_right width upper
+      rw [Nat.add_mul, Nat.one_mul] at adjacent
+      omega
+    · subst key
+      omega
+
+/-- In a stable outbound-selector index, all entries with one selector and
+    source event in a parallel arm form a single half-open range. -/
+theorem source_arm_is_one_window
+    (count width wanted start stop : Nat) (key source : Nat → Nat)
+    (allSource : ∀ row < count, source row < width)
+    (bounds : start ≤ stop ∧ stop ≤ width)
+    (sorted : Sorted (fun row => indexKey width (key row) (source row)) count) :
+    ∃ lo hi, lo ≤ hi ∧ hi ≤ count ∧
+      ∀ row, row < count →
+        (lo ≤ row ∧ row < hi ↔ key row = wanted ∧ start ≤ source row ∧ source row < stop) := by
+  let t := fun row => indexKey width (key row) (source row)
+  let lowKey := indexKey width wanted start
+  let highKey := indexKey width wanted stop
+  let lo := search t lowKey 0 count (count + 1)
+  let hi := search t highKey 0 count (count + 1)
+  obtain ⟨loCount, loBefore, loAfter⟩ := initial_search_lower_bound t lowKey count sorted
+  obtain ⟨hiCount, hiBefore, hiAfter⟩ := initial_search_lower_bound t highKey count sorted
+  change lo ≤ count at loCount
+  change ∀ i, i < lo → t i < lowKey at loBefore
+  change ∀ i, lo ≤ i → i < count → lowKey ≤ t i at loAfter
+  change hi ≤ count at hiCount
+  change ∀ i, i < hi → t i < highKey at hiBefore
+  change ∀ i, hi ≤ i → i < count → highKey ≤ t i at hiAfter
+  have keyOrder : lowKey ≤ highKey := by
+    exact Nat.add_le_add_left bounds.1 (wanted * width)
+  refine ⟨lo, hi, ?_, hiCount, ?_⟩
+  · apply Nat.le_of_not_gt
+    intro wrong
+    have a := loBefore hi wrong
+    have b := hiAfter hi (by omega) (by omega)
+    omega
+  · intro row inside
+    have afterLow : lo ≤ row ↔ ¬ t row < lowKey := by
+      constructor
+      · intro after bad
+        have enough := loAfter row after inside
+        omega
+      · intro enough
+        exact Nat.le_of_not_gt (fun before => enough (loBefore row before))
+    have beforeHigh : row < hi ↔ t row < highKey := by
+      refine ⟨hiBefore row, ?_⟩
+      intro before
+      apply Nat.lt_of_not_ge
+      intro after
+      have tooFar := hiAfter row after inside
+      omega
+    rw [afterLow, beforeHigh]
+    change (¬ indexKey width (key row) (source row) < indexKey width wanted start) ∧
+      indexKey width (key row) (source row) < indexKey width wanted stop ↔ _
+    rw [packed_lt_iff _ _ _ _ _ (allSource row inside) (Nat.le_trans bounds.1 bounds.2),
+      packed_lt_iff _ _ _ _ _ (allSource row inside) bounds.2]
+    omega
+
+#print axioms packed_lt_iff
+#print axioms source_arm_is_one_window
+
+end Hibana.SelectorWindow
