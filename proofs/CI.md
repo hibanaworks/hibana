@@ -58,6 +58,13 @@ distinct public selector once directly and once after an offer. Source aliases
 of that selector reference those observations. Every source question and its
 resolver history are retained. Lean proves that equivalent public selectors
 match the same candidate occurrences and checks the full answer matrix.
+Scoped scripts keep both arms of a source `par` executable when they reuse a
+send contract. The whole-Endpoint inventory uses a measured offer when it
+selects an occurrence that the direct typed send cannot select. For every
+omitted whole prefix, Lean requires an earlier measured cut with an enabled
+send whose matching opposite arm makes the whole call ambiguous. It checks
+all direct and parked answers at that cut and retains their resolver inputs.
+Scoped executions and their admission probes still cover the continuation.
 The delegated-file catalog includes a repeated request with parallel replies to
 the file view and its physical holder, both reply orders and two visits. The
 real Endpoint regression additionally retains the next send Future before the

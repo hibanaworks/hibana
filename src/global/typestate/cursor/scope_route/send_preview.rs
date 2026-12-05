@@ -700,7 +700,8 @@ impl EventCursor {
             },
         };
         // A route resolver may select a different row in the same scope.
-        // Check sibling contracts before it can run.
+        // Check possible rows before it runs, using the same visit-relative
+        // choice knowledge as the initial send admission.
         if indexed.len() > 1 {
             let candidates = self
                 .enclosing_route_scope_rows_at(idx)
@@ -708,6 +709,24 @@ impl EventCursor {
             if self
                 .outbound_candidates(selector, indexed.filter(|row| candidates.contains(row)))
                 .any(|row| {
+                    let conflict = self.machine().event_conflict_for_index(row);
+                    let mut selected = |scope| {
+                        self.selected_arm_for_reentry_preview_conflict(
+                            scope,
+                            conflict,
+                            committed_arm_for_scope,
+                        )
+                    };
+                    if matches!(
+                        self.event_conflict_row_admission_with_preview(
+                            conflict,
+                            conflict,
+                            &mut selected,
+                        ),
+                        super::ConflictAdmission::Excluded { .. }
+                    ) {
+                        return false;
+                    }
                     let (effect, _) =
                         crate::invariant_some(self.machine().event_program().operation_at(row));
                     self.has_parallel_send_contract(selector, effect.dense_ordinal())

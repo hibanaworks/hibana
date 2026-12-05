@@ -1879,6 +1879,20 @@ private def movedUnrelatedResource : Source := .seq
 def shapeWordPrefixes (word : List Nat) : List (List Nat) :=
   (List.range (word.length + 1)).map (word.take ·)
 
+def shapePrefixHasBlockedSend (blocked : Std.HashSet (List Nat × List (List Nat)))
+    (word : List Nat) (inputs : List (List Nat)) : Bool :=
+  (List.range word.length).any fun index =>
+    blocked.contains (word.take (index + 1), inputs.take (index + 1))
+
+theorem a_blocked_prefix_witness_includes_the_refused_send
+    (blocked : Std.HashSet (List Nat × List (List Nat)))
+    (word : List Nat) (inputs : List (List Nat))
+    (missing : shapePrefixHasBlockedSend blocked word inputs = true) :
+    ∃ cut, 0 < cut ∧ cut ≤ word.length ∧
+      blocked.contains (word.take cut, inputs.take cut) = true := by
+  obtain ⟨index, inside, denied⟩ := List.any_eq_true.mp missing
+  exact ⟨index + 1, by omega, Nat.succ_le_of_lt (List.mem_range.mp inside), denied⟩
+
 theorem shapeWordPrefixes_contains_empty (word : List Nat) :
     [] ∈ shapeWordPrefixes word := by
   exact List.mem_map.mpr ⟨0, by simp, by simp⟩
@@ -2124,6 +2138,10 @@ def shapeCheckPublicCuts (name : Nat) (catalog images states questions output : 
     let readyRows ← match ProtocolCutEvidence.fixtureReadyRows image state.cut.target.view frames query.receive candidates with
       | .ok rows => pure rows
       | .error error => throw (IO.userError error)
+    let readyRows ← if query.receive then pure readyRows else
+      match state.cut.wholeSendCandidates? image choreo state.progress query.origin readyRows with
+      | some rows => pure rows
+      | none => throw (IO.userError "invalid whole send selector")
     let points ← readyRows.mapM fun row => do
       let some origin := image.eventEffIndex? row | throw (IO.userError "ready row has no source occurrence")
       let some lane := image.eventLane? row | throw (IO.userError "ready row has no lane")
@@ -2732,6 +2750,7 @@ def main (args : List String) : IO UInt32 := do
     unless !questions.isEmpty do throw (IO.userError "empty operation query matrix")
     let mut missing : Std.HashSet (List Nat × List (List Nat)) := {}
     for key in prefixes do missing := missing.insert key
+    let mut blockedSends : Std.HashSet (List Nat × List (List Nat)) := {}
     let mut ended := false
     while !ended do
       let mut attemptGroups : List (List Nat × List ShapeAttempt) := []
@@ -2758,8 +2777,6 @@ def main (args : List String) : IO UInt32 := do
         let attempts := ((shapeExpandRows observed.prefix observed.prefixChoices questions observed.answers.toList).zip
           observed.cuts.toList).map fun (attempt, cuts) => { attempt with cuts }
         attemptGroups := (observed.prefix, attempts) :: attemptGroups
-      if ended && !missing.isEmpty then
-        throw (IO.userError s!"shape {input.name}: incomplete probe inventory; missing prefix or input history")
       if attemptGroups.isEmpty then break
       attemptGroups := attemptGroups.reverse
       let mut groups : Array ShapeQueryGroup := #[]
@@ -2784,9 +2801,10 @@ def main (args : List String) : IO UInt32 := do
           shapeStateQuery (shapePreparedGroupStates (ShapePlan.of candidate) group) request
       unless answers.length == attemptGroups.length do
         throw (IO.userError "incomplete source query answers")
-      for ((_, attempts), validity) in attemptGroups.zip answers do
+      for ((word, attempts), validity) in attemptGroups.zip answers do
         unless validity == [true] do
           throw (IO.userError s!"shape {input.name}: replayed inputs have no coherent source execution")
+        let mut sendSteps : Std.HashMap (Nat × List Nat) (Bool × Bool) := {}
         for attempt in attempts do
           checked := checked + 1
           if !attempt.prefix.isEmpty then continuations := continuations + 1
@@ -2800,9 +2818,11 @@ def main (args : List String) : IO UInt32 := do
                 parkedChecked := parkedChecked + 1
                 pure [(true, attempt.cuts.2, accepted)]
             | _ => throw (IO.userError "duplicate parked preview observation")
+          let mut sendAccepted := false
+          let mut requiresBorrow := false
           for (parked, contextId, accepted) in [(false, attempt.cuts.1, attempt.accepted)] ++ parked do
-            let permitted ← match contextId with
-              | none => pure false -- No affine handle exists to construct this call.
+            let (permitted, siblingConflict) ← match contextId with
+              | none => pure (false, false) -- No affine handle exists to construct this call.
               | some (id, commit) =>
                   let some context := contexts[id]? | throw (IO.userError "missing whole-call cut")
                   unless context.prefix == attempt.prefix && context.prefixChoices == attempt.prefixChoices &&
@@ -2884,9 +2904,13 @@ def main (args : List String) : IO UInt32 := do
                     throw (IO.userError "a direct call contains unclaimed preview evidence")
                   let some queued := frames[id]? | throw (IO.userError "missing whole-call FIFO")
                   usedContexts := usedContexts.insert id
-                  let ready ← match ProtocolCutEvidence.fixtureReadyRows image view queued attempt.receive candidates with
+                  let enabled ← match ProtocolCutEvidence.fixtureReadyRows image view queued attempt.receive candidates with
                     | .ok rows => pure rows
                     | .error error => throw (IO.userError error)
+                  let ready ← if attempt.receive then pure enabled else
+                    match context.state.cut.wholeSendCandidates? image choreo context.state.progress attempt.event enabled with
+                    | some rows => pure rows
+                    | none => throw (IO.userError "invalid whole send selector")
                   let permitted := context.payloadAvailable && !ready.isEmpty
                   if permitted == accepted then
                     let exact := match commit with
@@ -2895,13 +2919,27 @@ def main (args : List String) : IO UInt32 := do
                           image.eventEffIndex? row == some origin && image.eventLane? row == some lane)
                     unless exact do
                       throw (IO.userError s!"shape {input.name}: whole call committed the wrong source occurrence or lane: event={attempt.event} cut={id} committed={commit} ready={ready}")
-                  pure permitted
+                  pure (permitted, context.payloadAvailable && !enabled.isEmpty && ready.isEmpty)
+            sendAccepted := sendAccepted || permitted
+            requiresBorrow := requiresBorrow || siblingConflict
             if permitted != accepted then
               if runtimeOnly + modelOnly < 10 then
                 IO.println s!"shape {input.name} parked={parked} choice={attempt.choice} prefix={attempt.prefix} event={attempt.event} receive={attempt.receive}: model={permitted} runtime={accepted}"
               if accepted then runtimeOnly := runtimeOnly + 1 else modelOnly := modelOnly + 1
               if parked then
                 if accepted then parkedRuntimeOnly := parkedRuntimeOnly + 1 else parkedModelOnly := parkedModelOnly + 1
+          if !attempt.receive then
+            let command := 2 * attempt.event
+            let input := if shapeRecordsResolverInput source command then attempt.choice else []
+            let (accepted, conflict) := (sendSteps.get? (command, input)).getD (false, false)
+            sendSteps := sendSteps.insert (command, input) (accepted || sendAccepted, conflict || requiresBorrow)
+        let some first := attempts.head? | throw (IO.userError "empty prefix group")
+        for ((command, input), (accepted, conflict)) in sendSteps.toList do
+          if conflict && !accepted then
+            blockedSends := blockedSends.insert (word ++ [command], first.prefixChoices ++ [input])
+    for (word, history) in missing.toList do
+      unless shapePrefixHasBlockedSend blockedSends word history do
+        throw (IO.userError s!"shape {input.name}: incomplete probe inventory; missing prefix={word} inputs={history}")
     unless usedContexts.size == contexts.size do throw (IO.userError "unreferenced whole-call evidence")
     unless parkedRuntimeOnly == 0 && parkedModelOnly == 0 do
       IO.println s!"Parked previews/source mismatch: runtime-only={parkedRuntimeOnly} model-only={parkedModelOnly}"

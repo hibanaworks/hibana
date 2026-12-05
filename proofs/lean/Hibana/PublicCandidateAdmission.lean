@@ -9,6 +9,64 @@ the source occurrence are selected by the choreography. -/
 def publicMessageContract (message : Message) (receive : Bool) : Nat × Payload × EndpointKey :=
   (message.label, message.payload, if receive then message.receiver else message.sender)
 
+/-- The same send contract cannot select between opposite branches of a
+parallel fork visible to the handle. Source-order reuse has no such conflict. -/
+def oppositeParallelArms (first second : List ParallelArm) : Bool :=
+  first.any fun a => second.any fun b => a.parallel == b.parallel && a.arm != b.arm
+
+def unambiguousSendCandidates (arms : Nat → List ParallelArm)
+    (live candidates : List Nat) : List Nat :=
+  candidates.filter fun row => !live.any (fun other => oppositeParallelArms (arms row) (arms other))
+
+theorem unambiguous_send_candidates_unchanged (arms : Nat → List ParallelArm)
+    (live candidates : List Nat)
+    (separate : ∀ row ∈ candidates, ∀ other ∈ live,
+      oppositeParallelArms (arms row) (arms other) = false) :
+    unambiguousSendCandidates arms live candidates = candidates := by
+  apply List.filter_eq_self.mpr
+  intro row member
+  have clear : live.any (fun other => oppositeParallelArms (arms row) (arms other)) = false := by
+    apply Bool.eq_false_iff.mpr
+    intro conflict
+    obtain ⟨other, included, found⟩ := List.any_eq_true.mp conflict
+    simp [separate row member other included] at found
+  simp [clear]
+
+theorem unambiguous_send_candidates_empty (arms : Nat → List ParallelArm)
+    (live candidates : List Nat) :
+    unambiguousSendCandidates arms live candidates = [] ↔
+      ∀ row ∈ candidates, ∃ other ∈ live,
+        oppositeParallelArms (arms row) (arms other) = true := by
+  simp only [unambiguousSendCandidates, List.filter_eq_nil_iff]
+  apply forall_congr'
+  intro row
+  apply imp_congr_right
+  intro _
+  rw [← List.any_eq_true]
+  cases live.any (fun other => oppositeParallelArms (arms row) (arms other)) <;> decide
+
+/-- A whole typed send must resolve to a source arm in addition to having an
+enabled occurrence. A live offer identifies its exact occurrence for resumption.
+Without one, live aliases may conflict even if they cannot make progress
+themselves. Completion removes an alias only when the projection cannot reenter. -/
+def PublicOperationCut.wholeSendCandidates? (cut : PublicOperationCut)
+    (image : RustDescriptorImage) (choreo : Choreo) (before : ActorProgressObservation)
+    (origin : Nat) (ready : List Nat) : Option (List Nat) := do
+  if !cut.target.whole || ready.isEmpty then return ready
+  let offered := (cut.slots.find? fun slot => slot.key == (cut.target.view, cut.target.lane)).bind
+    (·.offeredEvent)
+  if let some event := offered then
+    let resumed := ready.filter fun row => image.eventEffIndex? row == some event
+    if !resumed.isEmpty then return resumed
+  let matching ← cut.matchingContractRows? image origin false
+  let routes ← image.decodeRoutes?
+  let repeatable := image.rollScopeCount != 0 || routes.any (·.reentry == .rolled)
+  let sourceArms := choreo.globalEventParallelArms.toArray
+  let arms := fun row => ((image.eventEffIndex? row).bind (sourceArms[·]?)).getD []
+  let completed := before.progress.toArray
+  let live := matching.filter fun row => repeatable || !(completed[row]?.getD false)
+  pure (unambiguousSendCandidates arms live ready)
+
 /-- The handle's copied epoch identifies a preparation for this borrow, not
 another visit counter. Source ranges and completion come from the canonical
 choreography. Once consumed, the old borrow cannot prepare that visit again. -/

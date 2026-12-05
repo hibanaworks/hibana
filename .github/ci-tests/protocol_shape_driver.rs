@@ -1341,6 +1341,7 @@ async fn qualify(programs: Programs, scenario: Scenario<'_>) {
         .unwrap();
         let mut cuts = Vec::new();
         let mut next_calls = Vec::new();
+        let mut send_steps = BTreeMap::new();
         let mut separator = "";
         let mut commands = prefix.to_vec();
         for choice in choices {
@@ -1368,7 +1369,7 @@ async fn qualify(programs: Programs, scenario: Scenario<'_>) {
                     };
                     let view = if receive { message.to } else { message.from };
                     let selector = (receive, view, message.contract, message.endpoint);
-                    let (accepted, parked_answer, cut) = match calls.entry(selector) {
+                    let (accepted, parked_answer, parked_accepted, cut) = match calls.entry(selector) {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {
                             commands.push(command);
@@ -1401,18 +1402,27 @@ async fn qualify(programs: Programs, scenario: Scenario<'_>) {
                                 cut_writer.record(actual_cut),
                                 cut_writer.record(parked_cut)
                             );
+                            let parked_accepted = label.is_some() && parked == Outcome::Accepted;
                             let parked_answer = label.map_or_else(
                                 || "[]".into(),
-                                |label| format!("[[{label},{}]]", parked == Outcome::Accepted),
+                                |label| format!("[[{label},{parked_accepted}]]"),
                             );
                             measured += 1;
-                            entry.insert((accepted, parked_answer, cut))
+                            entry.insert((accepted, parked_answer, parked_accepted, cut))
                         }
                     };
                     questions += 1;
                     write!(observations, "{separator}[{accepted},{parked_answer}]").unwrap();
                     separator = ",";
                     cuts.push(cut.clone());
+                    if !receive {
+                        let input = retained_input(programs.resolver_roles, command, choice);
+                        let (direct, parked) = send_steps
+                            .entry((2 * u16::from(message.event), input))
+                            .or_insert((false, false));
+                        *direct |= *accepted;
+                        *parked |= *parked_accepted;
+                    }
                     if *accepted && prefix_visits == 1 && key.len() < 4 {
                         next_calls.push((
                             command,
@@ -1423,15 +1433,9 @@ async fn qualify(programs: Programs, scenario: Scenario<'_>) {
             }
         }
         writeln!(observations, "],\"cuts\":[{}]}}", cuts.join(",")).unwrap();
-        next_calls
+        (next_calls, send_steps)
     };
-    let mut prefixes = std::collections::BTreeMap::new();
-    for (command, input) in probe_prefix(&[], &[], &[]).await {
-        let index = 2 * u16::from(command.message.event) + u16::from(command.receive);
-        prefixes
-            .entry((vec![index], vec![input]))
-            .or_insert_with(|| vec![command]);
-    }
+    let mut prefixes = std::collections::BTreeMap::from([((Vec::new(), Vec::new()), Vec::new())]);
     let mut seen = std::collections::BTreeSet::new();
     for line in traces.lines() {
         assert!(seen.insert(line), "duplicate generated trace");
@@ -1514,12 +1518,47 @@ async fn qualify(programs: Programs, scenario: Scenario<'_>) {
         "source plans and catalog words differ"
     );
     let mut checked_prefixes = std::collections::BTreeSet::new();
-    while let Some(((key, history), prefix)) = prefixes.pop_first() {
+    let mut blocked_sends = std::collections::BTreeSet::new();
+    let mut send_offers = std::collections::BTreeSet::new();
+    while let Some(((key, history), mut prefix)) = prefixes.pop_first() {
         assert!(
             checked_prefixes.insert((key.clone(), history.clone())),
             "duplicate prefix replay"
         );
-        for (command, input) in probe_prefix(&prefix, &key, &history).await {
+        // Scoped scripts already retain these continuations with real par
+        // borrows. A whole replay cannot enter a suffix through a refused send.
+        // Lean independently checks the refusal and every omitted prefix.
+        if (1..=key.len())
+            .any(|end| blocked_sends.contains(&(key[..end].to_vec(), history[..end].to_vec())))
+        {
+            continue;
+        }
+        // A measured offer can distinguish an occurrence that a typed send
+        // alone cannot address. Replay that exact public sequence in descendants.
+        for (index, command) in prefix.iter_mut().enumerate() {
+            if !command.receive && !command.preview {
+                let end = index + 1;
+                command.preview = send_offers.contains(&(key[..end].to_vec(), history[..end].to_vec()));
+            }
+        }
+        let (next_calls, send_steps) = probe_prefix(&prefix, &key, &history).await;
+        for ((command, input), (direct, parked)) in send_steps {
+            if !direct {
+                let mut next = key.clone();
+                next.push(command);
+                let mut next_history = history.clone();
+                next_history.push(input);
+                let next = (next, next_history);
+                if prefixes.contains_key(&next) {
+                    if parked {
+                        send_offers.insert(next);
+                    } else {
+                        blocked_sends.insert(next);
+                    }
+                }
+            }
+        }
+        for (command, input) in next_calls {
             let mut next = key.clone();
             next.push(2 * u16::from(command.message.event) + u16::from(command.receive));
             let mut next_history = history.clone();

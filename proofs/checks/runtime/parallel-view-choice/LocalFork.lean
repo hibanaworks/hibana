@@ -274,4 +274,37 @@ theorem opposite_arm_within_borrow
 
 #print axioms opposite_arm_within_borrow
 
+/-- An unfinished selection constrains the current visit. A completed
+reentrant selection can be replaced by the candidate's prospective arm. -/
+def prospectiveArm (selected : Option Bool) (completed candidate : Bool) : Option Bool :=
+  selected.bind fun arm => if completed && arm != candidate then none else some arm
+
+def routeCompatible (selected : Option Bool) (completed candidate : Bool) : Bool :=
+  (prospectiveArm selected completed candidate).all (· == candidate)
+
+theorem unfinished_selection_excludes_the_other_arm (selected : Bool) :
+    routeCompatible (some selected) false (!selected) = false := by
+  cases selected <;> decide
+
+theorem completed_selection_leaves_either_arm_possible (selected candidate : Bool) :
+    routeCompatible (some selected) true candidate = true := by
+  cases selected <;> cases candidate <;> decide
+
+/-- Every ambiguity witness must itself remain possible under the current
+choices. Parallel aliases in an excluded route cannot witness a conflict. -/
+theorem ambiguity_requires_a_possible_row {Row : Type}
+    (rows : List Row) (possible parallelAlias : Row → Bool) :
+    (rows.filter possible).any parallelAlias = true ↔
+      ∃ row ∈ rows, possible row = true ∧ parallelAlias row = true := by
+  simp only [List.any_eq_true, List.mem_filter]
+  constructor
+  · rintro ⟨row, ⟨present, allowed⟩, alias⟩
+    exact ⟨row, present, allowed, alias⟩
+  · rintro ⟨row, present, allowed, alias⟩
+    exact ⟨row, ⟨present, allowed⟩, alias⟩
+
+#print axioms unfinished_selection_excludes_the_other_arm
+#print axioms completed_selection_leaves_either_arm_possible
+#print axioms ambiguity_requires_a_possible_row
+
 end ParallelLocalFork
