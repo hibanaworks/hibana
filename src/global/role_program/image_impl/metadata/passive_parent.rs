@@ -56,7 +56,8 @@ pub(in crate::global::role_program::image_impl) const fn passive_parent_rows_are
     let mut lane_step_end = 0usize;
     let mut row = 0usize;
     while row < arm_count {
-        let Some(metadata) = decode_route_arm_lane_metadata(bytes, columns.route_arms, row, lane_step_end)
+        let Some(metadata) =
+            decode_route_arm_lane_metadata(bytes, columns.route_arms, row, lane_step_end)
         else {
             return false;
         };

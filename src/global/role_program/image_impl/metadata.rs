@@ -478,11 +478,15 @@ pub(super) const fn lane_columns_are_coherent<const N: usize>(
             ) {
                 return false;
             }
-            let metadata =
-                match decode_route_arm_lane_metadata(bytes, columns.route_arms, row_index, lane_step_start) {
-                    Some(metadata) => metadata,
-                    None => return false,
-                };
+            let metadata = match decode_route_arm_lane_metadata(
+                bytes,
+                columns.route_arms,
+                row_index,
+                lane_step_start,
+            ) {
+                Some(metadata) => metadata,
+                None => return false,
+            };
             if !arm_bitmap_matches_lane_steps(
                 bytes,
                 columns,

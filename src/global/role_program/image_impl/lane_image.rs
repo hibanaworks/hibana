@@ -564,7 +564,11 @@ impl<'a> RoleLaneImage<'a> {
         let row_idx = route_arm_row_index(slot, arm);
         // Image construction already certified the event range. Read
         // its word directly without decoding the unrelated child/lane word.
-        match self.read_u32(self.columns.route_arms, row_idx, ROLE_IMAGE_ROUTE_ARM_STRIDE) {
+        match self.read_u32(
+            self.columns.route_arms,
+            row_idx,
+            ROLE_IMAGE_ROUTE_ARM_STRIDE,
+        ) {
             Some(raw) => PackedLaneRange::from_raw(raw),
             None => invalid_resident_descriptor(),
         }

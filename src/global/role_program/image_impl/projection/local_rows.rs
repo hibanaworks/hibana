@@ -269,7 +269,10 @@ impl<const E: usize> LocalRows<'_, E> {
                     let mut slot = start;
                     while slot < finish
                         && !super::super::retirement::returns_to_entry(
-                            &rows.program, bounds, rows.transfers[slot] as usize, entry,
+                            &rows.program,
+                            bounds,
+                            rows.transfers[slot] as usize,
+                            entry,
                         )
                     {
                         slot += 1;
@@ -285,7 +288,8 @@ impl<const E: usize> LocalRows<'_, E> {
                                 &rows.program,
                                 (scope, bounds, transfer, entry),
                                 (rows.actor, rows.receive_end),
-                            ) && rows.directions[event] & (1 << RoleLocalDirection::Recv as u8) != 0
+                            ) && rows.directions[event] & (1 << RoleLocalDirection::Recv as u8)
+                                != 0
                             {
                                 let step = self.range(effects, event, event + 1).end() - 1;
                                 earliest = transfer;

@@ -601,8 +601,7 @@ fn resident_route_commit_decision_match_is_exact() {
             .with_route_reentry(right_mark);
 
         assert!(
-            left.same_route_decision(right)
-                == (left_scope == right_scope && left_arm == right_arm)
+            left.same_route_decision(right) == (left_scope == right_scope && left_arm == right_arm)
         );
     }
 }
