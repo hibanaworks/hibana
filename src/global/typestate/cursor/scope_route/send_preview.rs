@@ -699,20 +699,19 @@ impl EventCursor {
                 None => self.index(),
             },
         };
-        // A route resolver may select a different row in the same scope.
-        // Check callable rows before it runs. A matching contract behind a
-        // predecessor in another arm cannot make the present send ambiguous.
-        if indexed.len() > 1 {
+        // The resolver may select any eligible alternative in the outer route.
+        // Reject before calling it only when every eligible row has a live
+        // duplicate in an opposite parallel arm.
+        let shared_contract = indexed.len() > 1;
+        if shared_contract {
             let candidates = self
-                .enclosing_route_scope_rows_at(idx)
+                .send_preview_scope_at_depth_for_decision(idx, 0)
+                .and_then(|scope| self.route_scope_rows(scope))
                 .map_or(idx..idx + 1, |route| route.start()..route.end());
-            if self
+            let mut eligible = self
                 .outbound_candidates(selector, indexed.filter(|row| candidates.contains(row)))
-                .any(|index| {
+                .filter_map(|index| {
                     let row = crate::invariant_some(self.event_row_at(index));
-                    if !self.has_parallel_send_contract(selector, row.effect().dense_ordinal()) {
-                        return false;
-                    }
                     let conflict = row.conflict();
                     let mut arms = |scope, view| match view {
                         EventArmView::Committed => committed_arm_for_scope(scope),
@@ -723,8 +722,12 @@ impl EventCursor {
                         ),
                     };
                     self.event_eligibility(row, ScopeId::none(), &mut arms)
-                        .is_ok()
-                })
+                        .ok()
+                        .map(|_| row.effect().dense_ordinal())
+                });
+            if let Some(first) = eligible.next()
+                && self.has_parallel_send_contract(selector, first)
+                && eligible.all(|event| self.has_parallel_send_contract(selector, event))
             {
                 return Err(SendPreviewError::Unavailable);
             }
@@ -760,6 +763,13 @@ impl EventCursor {
                 committed_arm_for_scope,
                 selected_arm_for_scope,
             )? {
+                // An eligible alternative allowed resolution. Only the row
+                // actually selected can authorize a whole send.
+                if shared_contract
+                    && self.has_parallel_send_contract(selector, result.0.eff_index.dense_ordinal())
+                {
+                    return Err(SendPreviewError::Unavailable);
+                }
                 return Ok(result);
             }
         }
