@@ -99,9 +99,7 @@ pub(crate) const fn validate_parallel_endpoint_selectors<const E: usize>(
         if marker.event.is_primary_enter()
             && matches!(marker.scope_id.kind(), Some(ScopeKind::Parallel))
         {
-            let Some((left_start, left_end, right_start, right_end)) =
-                parallel_arm_ranges_from_enter(markers, idx)
-            else {
+            let Some(arms) = parallel_arm_ranges_from_enter(markers, idx) else {
                 return false;
             };
             if parallel_endpoint_selector_conflicts(
@@ -109,10 +107,7 @@ pub(crate) const fn validate_parallel_endpoint_selectors<const E: usize>(
                 &destinations,
                 &sorted,
                 eff_list.len(),
-                left_start,
-                left_end,
-                right_start,
-                right_end,
+                arms,
             ) {
                 return false;
             }
@@ -300,10 +295,7 @@ const fn parallel_endpoint_selector_conflicts<const E: usize>(
     destinations: &[[u8; 2]; E],
     sorted: &[usize; E],
     len: usize,
-    left_start: usize,
-    left_end: usize,
-    right_start: usize,
-    right_end: usize,
+    (left_start, left_end, right_start, right_end): (usize, usize, usize, usize),
 ) -> bool {
     // Identical inbound evidence can only occur in the ranges' intersection.
     let first = if left_start > right_start {
@@ -640,10 +632,7 @@ mod pruning_tests {
                                 &destinations,
                                 &sorted_selector_events(&outbound, events.len()),
                                 events.len(),
-                                left_start,
-                                left_end,
-                                right_start,
-                                right_end
+                                (left_start, left_end, right_start, right_end)
                             ),
                             expected
                         );

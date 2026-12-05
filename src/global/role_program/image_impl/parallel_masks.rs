@@ -124,7 +124,7 @@ impl MaskRows {
                 *cursor = 2 * (marker + 1);
                 continue;
             };
-            let (start, stop) = if *cursor % 2 == 0 {
+            let (start, stop) = if (*cursor).is_multiple_of(2) {
                 (left_start, left_stop)
             } else {
                 (right_start, right_stop)
