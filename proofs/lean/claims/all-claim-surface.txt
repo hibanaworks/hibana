@@ -18442,6 +18442,22 @@ Hibana.trace_checker_sound : ∀ (graph : Hibana.EventGraph) (state : Hibana.Com
 @Hibana.unambiguous_ready_arm_mask_is_accepted : ∀ {mask : Nat},
   @LE.le.{0} Nat instLENat mask (@OfNat.ofNat.{0} Nat (nat_lit 2) (instOfNatNat (nat_lit 2))) →
     @Eq.{1} Bool (@Option.isSome.{0} (Option.{0} Hibana.RouteArm) (Hibana.decodeSingleReadyArmMask? mask)) true
+Hibana.unambiguous_send_candidates_empty : ∀ (arms : Nat → List.{0} Hibana.ParallelArm)
+  (live candidates : List.{0} Nat),
+  Iff (@Eq.{1} (List.{0} Nat) (Hibana.unambiguousSendCandidates arms live candidates) (@List.nil.{0} Nat))
+    (∀ (row : Nat),
+      @Membership.mem.{0, 0} Nat (List.{0} Nat) (@List.instMembership.{0} Nat) candidates row →
+        @Exists.{1} Nat fun other =>
+          And (@Membership.mem.{0, 0} Nat (List.{0} Nat) (@List.instMembership.{0} Nat) live other)
+            (@Eq.{1} Bool (Hibana.oppositeParallelArms (arms row) (arms other)) true))
+Hibana.unambiguous_send_candidates_unchanged : ∀ (arms : Nat → List.{0} Hibana.ParallelArm)
+  (live candidates : List.{0} Nat),
+  (∀ (row : Nat),
+      @Membership.mem.{0, 0} Nat (List.{0} Nat) (@List.instMembership.{0} Nat) candidates row →
+        ∀ (other : Nat),
+          @Membership.mem.{0, 0} Nat (List.{0} Nat) (@List.instMembership.{0} Nat) live other →
+            @Eq.{1} Bool (Hibana.oppositeParallelArms (arms row) (arms other)) false) →
+    @Eq.{1} (List.{0} Nat) (Hibana.unambiguousSendCandidates arms live candidates) candidates
 @Hibana.unchanged_headers_preserve_resource_tags : ∀ {before after : Hibana.ActorProgressObservation},
   @Eq.{1} Nat after.actor before.actor →
     @Eq.{1} Nat after.run before.run →

@@ -37,13 +37,24 @@ theorem unambiguous_send_candidates_empty (arms : Nat → List ParallelArm)
     unambiguousSendCandidates arms live candidates = [] ↔
       ∀ row ∈ candidates, ∃ other ∈ live,
         oppositeParallelArms (arms row) (arms other) = true := by
-  simp only [unambiguousSendCandidates, List.filter_eq_nil_iff]
-  apply forall_congr'
-  intro row
-  apply imp_congr_right
-  intro _
-  rw [← List.any_eq_true]
-  cases live.any (fun other => oppositeParallelArms (arms row) (arms other)) <;> decide
+  constructor
+  · intro empty row candidate
+    cases conflict : live.any (fun other => oppositeParallelArms (arms row) (arms other)) with
+    | true => exact List.any_eq_true.mp conflict
+    | false =>
+        have admitted : row ∈ unambiguousSendCandidates arms live candidates :=
+          List.mem_filter.mpr ⟨candidate, by simp [conflict]⟩
+        simp [empty] at admitted
+  · intro allConflict
+    cases remaining : unambiguousSendCandidates arms live candidates with
+    | nil => rfl
+    | cons row rest =>
+        have admitted : row ∈ unambiguousSendCandidates arms live candidates := by
+          rw [remaining]
+          simp
+        obtain ⟨candidate, allowed⟩ := List.mem_filter.mp admitted
+        have conflict := List.any_eq_true.mpr (allConflict row candidate)
+        simp [conflict] at allowed
 
 /-- A whole typed send must resolve to a source arm in addition to having an
 enabled occurrence. A live offer identifies its exact occurrence for resumption.
