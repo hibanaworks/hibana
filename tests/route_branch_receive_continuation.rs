@@ -18,6 +18,78 @@ use hibana::{
 
 #[hibana_runtime::main(crate::in_process::InProcess::default())]
 #[test]
+async fn an_exact_receive_outlives_a_nested_outbound_preview() -> Result<(), EndpointError> {
+    type Open = g::Msg<1, ()>;
+    type Accepted = g::Msg<2, ()>;
+    type Stopped = g::Msg<3, ()>;
+    type Failed = g::Msg<4, ()>;
+    type Finish = g::Msg<5, ()>;
+    type Abandon = g::Msg<6, ()>;
+    type Ended = g::Msg<7, ()>;
+    type Done = g::Msg<8, ()>;
+    type Independent = g::Msg<9, ()>;
+    let body = g::route(
+        g::seq(
+            g::send::<1, 0, Accepted>(),
+            g::route(g::send::<0, 1, Finish>(), g::send::<0, 1, Abandon>()),
+        ),
+        g::seq(
+            g::route(g::send::<1, 0, Stopped>(), g::send::<1, 0, Failed>()),
+            g::send::<0, 1, Abandon>(),
+        ),
+    );
+    let worker = g::route(
+        g::seq(
+            g::send::<0, 1, Open>(),
+            g::seq(body, g::send::<1, 0, Ended>()),
+        ),
+        g::send::<0, 1, Done>(),
+    )
+    .roll();
+    let global = g::par(worker, g::send::<0, 1, Independent>());
+    let producer_program = project::<0>(&global);
+    let ingress_program = project::<1>(&global);
+    let network = TestTransport::new();
+    let mut slab = [0; 32 * 1024];
+    let mut storage = SessionKitStorage::uninit();
+    let rv = storage
+        .init()
+        .rendezvous(&mut slab, network.clone())
+        .unwrap();
+    let sid = SessionId::new(996);
+    let mut producer = rv.enter(sid, &producer_program).unwrap();
+    let mut ingress = rv.enter(sid, &ingress_program).unwrap();
+    async {
+        let [mut producer, mut producer_side] = producer.par()?;
+        let [mut ingress, mut ingress_side] = ingress.par()?;
+        async {
+            producer.send::<Open>(&()).await?;
+            producer.recv::<Stopped>().await?;
+            producer.send::<Abandon>(&()).await?;
+            producer.recv::<Ended>().await?;
+            producer.send::<Done>(&()).await
+        };
+        async {
+            ingress.offer().await?.recv::<Open>().await?;
+            ingress.send::<Stopped>(&()).await?;
+            ingress.offer().await?.recv::<Abandon>().await?;
+            ingress.send::<Ended>(&()).await?;
+            ingress.offer().await?.recv::<Done>().await?;
+            Ok::<_, EndpointError>(())
+        };
+        async {
+            producer_side.send::<Independent>(&()).await?;
+            ingress_side.recv::<Independent>().await?;
+            Ok::<_, EndpointError>(())
+        };
+    }
+    .await?;
+    assert!(network.queue_is_empty());
+    Ok(())
+}
+
+#[hibana_runtime::main(crate::in_process::InProcess::default())]
+#[test]
 async fn an_old_rolled_outcome_cannot_wait_during_the_writers_own_amendment()
 -> Result<(), EndpointError> {
     type Loan<'r> = g::Msg<1, Endpoint<'r, 3>>;

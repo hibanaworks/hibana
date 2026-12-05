@@ -488,7 +488,8 @@ where
                     ));
                 }
                 ResolveTokenOutcome::Resolved(resolved) => {
-                    if stage.facts.profile.is_controller()
+                    if stage.selection().observed_target_index().is_none()
+                        && stage.facts.profile.is_controller()
                         && let Some(child) = self
                             .progress
                             .cursor

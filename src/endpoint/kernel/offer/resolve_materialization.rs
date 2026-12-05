@@ -33,7 +33,11 @@ where
                 return Poll::Ready(Err(RecvError::SessionFault(kind)));
             }
             let selected_arm = route_token.arm().as_u8();
-            if state.facts.profile.is_controller()
+            // Selecting an exact arrived receive already chose the event.
+            // A controller's outbound search can see a head for another
+            // visit and would replace the receive with that preview.
+            if state.selection().observed_target_index().is_none()
+                && state.facts.profile.is_controller()
                 && let Some(event) =
                     self.controller_arm_outbound_preview(state.selection(), selected_arm)
             {
