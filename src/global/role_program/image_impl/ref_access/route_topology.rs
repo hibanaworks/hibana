@@ -1,6 +1,6 @@
 use super::{RoleImageRef, invalid_resident_descriptor, validation::ValidationRows};
 use crate::global::const_dsl::ScopeId;
-use crate::global::role_program::RoleLocalDirection;
+use crate::global::role_program::{ROLE_IMAGE_ROUTE_ARM_STRIDE, RoleLocalDirection};
 
 const fn read_u16(bytes: &[u8], offset: usize) -> u16 {
     bytes[offset] as u16 | (bytes[offset + 1] as u16) << 8
@@ -375,109 +375,106 @@ impl RoleImageRef {
     }
 
     pub(super) const fn validate_route_topology<const E: usize>(&self, rows: &ValidationRows<E>) {
-        let count = self.local_step_count();
+        let count = rows.len;
+        let has_routes = self.columns.route_scopes.len != 0;
         let bytes = self.blob.as_slice();
         let successors = self.lane_successor_start();
         let mut next = [count; 256];
         let mut step = count;
         while step != 0 {
             step -= 1;
-            let lane = self.blob.byte_at(self.columns.lanes.offset as usize + step) as usize;
+            let lane = rows.keys[step] as u8 as usize;
             if read_u16(bytes, successors + step * 2) as usize != next[lane] {
                 invalid_resident_descriptor();
             }
             next[lane] = step;
         }
-        let mut last_view = [None; 256];
+        let mut last_view = [u16::MAX; 256];
         let permutation = self.view_lane_index_start();
         let predecessors = self.predecessor_start();
         let mut step = 0;
-        let mut previous_key = None;
+        let mut previous_key = 0;
         while step < count {
             let indexed = read_u16(bytes, permutation + step * 2) as usize;
             if indexed >= count {
                 invalid_resident_descriptor();
             }
             let key = (rows.keys[indexed] as u32) << 16 | indexed as u32;
-            if let Some(previous) = previous_key
-                && key <= previous
-            {
+            if step != 0 && key <= previous_key {
                 invalid_resident_descriptor();
             }
-            previous_key = Some(key);
-            if self.columns.route_scopes.len == 0 {
+            previous_key = key;
+            if !has_routes {
                 step += 1;
                 continue;
             }
             let view = (rows.keys[step] >> 8) as usize;
             let effect = rows.effects[step] as usize;
             let mut expected = last_view[view];
-            while let Some(prior) = expected {
+            while expected != u16::MAX {
                 let Some(cut) = self
                     .program()
-                    .source_predecessor_cut(rows.effects[prior] as usize, effect)
+                    .source_predecessor_cut(rows.effects[expected as usize] as usize, effect)
                 else {
                     break;
                 };
                 let mut candidate = rows.bound(cut);
-                expected = None;
+                expected = u16::MAX;
                 while candidate != 0 {
                     candidate -= 1;
                     if (rows.keys[candidate] >> 8) as usize == view {
-                        expected = Some(candidate);
+                        expected = candidate as u16;
                         break;
                     }
                 }
             }
-            let raw = read_u16(bytes, predecessors + step * 2);
-            let actual = if raw == u16::MAX {
-                None
-            } else {
-                Some(raw as usize)
-            };
-            if !matches!((actual, expected), (None, None))
-                && !matches!((actual, expected), (Some(a), Some(b)) if a == b)
-            {
+            if read_u16(bytes, predecessors + step * 2) != expected {
                 invalid_resident_descriptor();
             }
-            last_view[view] = Some(step);
+            last_view[view] = step as u16;
             step += 1;
         }
-        if self.columns.route_scopes.len != 0 {
+        if has_routes {
             self.validate_offer_alternatives(rows);
         }
         if self.columns.roll_scopes.len != 0 {
+            let Some(starts) = self.program().source_roll_starts() else {
+                invalid_resident_descriptor();
+            };
             let heads = self.columns.roll_offer_heads().start;
             let mut next = u16::MAX;
             let mut key = u16::MAX;
             let mut slot = count;
+            let mut step = if slot == 0 {
+                0
+            } else {
+                read_u16(bytes, permutation + (slot - 1) * 2) as usize
+            };
             while slot != 0 {
                 slot -= 1;
-                let step = read_u16(bytes, permutation + slot * 2) as usize;
                 if rows.keys[step] != key {
                     key = rows.keys[step];
                     next = u16::MAX;
                 }
-                let effect = rows.effects[step] as usize;
-                if let Some(start) = self.program().source_innermost_roll_start(effect) {
-                    // The view/lane permutation orders these source rows. A
-                    // younger roll covering both rows would contain this one.
-                    let inside = if slot == 0 {
-                        false
-                    } else {
-                        let prior = read_u16(bytes, permutation + (slot - 1) * 2) as usize;
-                        rows.keys[prior] == key && rows.effects[prior] >= start
-                    };
-                    if !inside {
-                        next = slot as u16;
-                    }
+                let prior = if slot == 0 {
+                    step
+                } else {
+                    read_u16(bytes, permutation + (slot - 1) * 2) as usize
+                };
+                let start = starts.at(rows.effects[step]);
+                // A younger roll covering both rows would contain this one.
+                if start != u16::MAX
+                    && (slot == 0 || rows.keys[prior] != key || rows.effects[prior] < start)
+                {
+                    next = slot as u16;
                 }
                 if read_u16(bytes, heads + slot * 2) != next {
                     invalid_resident_descriptor();
                 }
+                step = prior;
             }
         }
-        if self.columns.route_scopes.len != 0 {
+        if has_routes {
             self.validate_route_arm_entries(rows);
         }
     }
@@ -494,31 +491,37 @@ impl RoleImageRef {
             opposite[step] = first[1 - receive];
             first[receive] = step as u16;
         }
-        let entries = self.columns.route_entry_steps().start;
+        // Construction already checked the arm event word, including the
+        // canonical empty encoding, bounds and the paired column lengths.
+        let entries = self.columns.route_entry_steps();
         let bytes = self.blob.as_slice();
-        let mut slot = 0;
-        while slot < self.columns.route_scopes.len as usize {
-            let mut arm = 0;
-            while arm < 2 {
-                let row = self.route_arm_event_row_by_slot(slot, arm);
-                let mut expected = [u16::MAX; 2];
-                if !row.is_absent_or_zero_len() {
-                    let start = row.start();
-                    let receive =
-                        matches!(rows.directions[start], RoleLocalDirection::Recv) as usize;
-                    expected[receive] = start as u16;
-                    let other = opposite[start];
-                    if (other as usize) < row.end() {
-                        expected[1 - receive] = other;
-                    }
-                }
-                let at = entries + (slot * 2 + arm as usize) * 4;
-                if read_u16(bytes, at) != expected[1] || read_u16(bytes, at + 2) != expected[0] {
-                    invalid_resident_descriptor();
-                }
-                arm += 1;
+        let mut arm = self.columns.route_arms.offset as usize;
+        let mut at = entries.start;
+        while at < entries.end {
+            let len = read_u16(bytes, arm) as usize;
+            let mut expected = u32::MAX;
+            if len != 0 {
+                let start = read_u16(bytes, arm + 2) as usize;
+                let other = opposite[start];
+                let other = if (other as usize) < start + len {
+                    other
+                } else {
+                    u16::MAX
+                };
+                let (recv, send) = if matches!(rows.directions[start], RoleLocalDirection::Recv) {
+                    (start as u16, other)
+                } else {
+                    (other, start as u16)
+                };
+                expected = recv as u32 | (send as u32) << 16;
             }
-            slot += 1;
+            let actual =
+                u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+            if actual != expected {
+                invalid_resident_descriptor();
+            }
+            arm += ROLE_IMAGE_ROUTE_ARM_STRIDE;
+            at += 4;
         }
     }
 }

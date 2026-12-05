@@ -33,6 +33,23 @@ const fn source_order_word(bytes: &[u8], offset: usize) -> u16 {
     bytes[offset] as u16 | (bytes[offset + 1] as u16) << 8
 }
 
+/// The sealed roll head column and its source scope records.
+pub(crate) struct SourceRollStarts<'a> {
+    bytes: &'a [u8],
+    heads: usize,
+}
+
+impl SourceRollStarts<'_> {
+    pub(crate) const fn at(&self, event: u16) -> u16 {
+        let scope = source_order_word(self.bytes, self.heads + event as usize * 2);
+        if scope == u16::MAX {
+            u16::MAX
+        } else {
+            source_order_word(self.bytes, scope as usize * 9)
+        }
+    }
+}
+
 impl CompiledProgramRef {
     #[inline(always)]
     pub(crate) const fn has_actor_bindings(&self) -> bool {
@@ -362,12 +379,13 @@ impl CompiledProgramRef {
         self.source_order_u16(offset + event * 2)
     }
 
-    pub(crate) const fn source_innermost_roll_start(&self, event: usize) -> Option<u16> {
-        let scope = self.source_roll_head(event);
-        if scope == u16::MAX {
-            None
+    pub(crate) const fn source_roll_starts(&self) -> Option<SourceRollStarts<'_>> {
+        let bytes = self.source_order.as_slice();
+        let heads = self.source_scopes as usize * 9 + self.columns.atom_count() * 2;
+        if heads < bytes.len() {
+            Some(SourceRollStarts { bytes, heads })
         } else {
-            Some(self.source_order_u16(scope as usize * 9))
+            None
         }
     }
 
