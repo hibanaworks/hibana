@@ -2,7 +2,7 @@ use super::super::{
     EventCursor, PackedEventConflict, ScopeId, SendMeta, SendPreviewError, StateIndex,
     state_index_to_usize,
 };
-use crate::global::typestate::{EventCommitMeta, MessageSelector};
+use crate::global::typestate::{EventArmView, EventCommitMeta, MessageSelector};
 
 #[derive(Clone, Copy)]
 struct SendPreviewRouteArm {
@@ -700,36 +700,30 @@ impl EventCursor {
             },
         };
         // A route resolver may select a different row in the same scope.
-        // Check possible rows before it runs, using the same visit-relative
-        // choice knowledge as the initial send admission.
+        // Check callable rows before it runs. A matching contract behind a
+        // predecessor in another arm cannot make the present send ambiguous.
         if indexed.len() > 1 {
             let candidates = self
                 .enclosing_route_scope_rows_at(idx)
                 .map_or(idx..idx + 1, |route| route.start()..route.end());
             if self
                 .outbound_candidates(selector, indexed.filter(|row| candidates.contains(row)))
-                .any(|row| {
-                    let conflict = self.machine().event_conflict_for_index(row);
-                    let mut selected = |scope| {
-                        self.selected_arm_for_reentry_preview_conflict(
+                .any(|index| {
+                    let row = crate::invariant_some(self.event_row_at(index));
+                    if !self.has_parallel_send_contract(selector, row.effect().dense_ordinal()) {
+                        return false;
+                    }
+                    let conflict = row.conflict();
+                    let mut arms = |scope, view| match view {
+                        EventArmView::Committed => committed_arm_for_scope(scope),
+                        EventArmView::Preview => self.selected_arm_for_reentry_preview_conflict(
                             scope,
                             conflict,
                             committed_arm_for_scope,
-                        )
-                    };
-                    if matches!(
-                        self.event_conflict_row_admission_with_preview(
-                            conflict,
-                            conflict,
-                            &mut selected,
                         ),
-                        super::ConflictAdmission::Excluded { .. }
-                    ) {
-                        return false;
-                    }
-                    let (effect, _) =
-                        crate::invariant_some(self.machine().event_program().operation_at(row));
-                    self.has_parallel_send_contract(selector, effect.dense_ordinal())
+                    };
+                    self.event_eligibility(row, ScopeId::none(), &mut arms)
+                        .is_ok()
                 })
             {
                 return Err(SendPreviewError::Unavailable);

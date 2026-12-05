@@ -111,3 +111,86 @@ async fn a_received_endpoint_does_not_enable_the_later_resolver_before_its_recei
 
     Ok(())
 }
+
+#[hibana_runtime::main(crate::test_support::in_process::InProcess::default())]
+#[test]
+async fn a_later_parallel_contract_cannot_reject_the_delegated_choice_entry()
+-> core::result::Result<(), hibana::EndpointError> {
+    type Loan<'r> = g::Msg<0, Endpoint<'r, 3>>;
+    type Shared = g::Msg<1, ()>;
+    type NotifyOwner = g::Msg<2, ()>;
+    type NotifyPeer = g::Msg<4, ()>;
+    type OtherStart = g::Msg<6, ()>;
+    type OtherNotice = g::Msg<7, ()>;
+    let global = g::seq(
+        g::send::<0, 1, Loan>(),
+        g::seq(
+            g::route(
+                g::seq(
+                    g::send::<3, 2, Shared>(),
+                    g::seq(
+                        g::send::<3, 0, NotifyOwner>(),
+                        g::seq(
+                            g::send::<3, 2, Shared>(),
+                            g::seq(g::send::<1, 2, NotifyPeer>(), g::send::<2, 3, Shared>()),
+                        ),
+                    ),
+                ),
+                g::seq(
+                    g::send::<3, 2, OtherStart>(),
+                    g::seq(
+                        g::send::<3, 0, OtherNotice>(),
+                        g::par(
+                            g::seq(g::send::<3, 2, Shared>(), g::send::<2, 3, Shared>()),
+                            g::seq(g::send::<3, 2, Shared>(), g::send::<2, 3, Shared>()),
+                        ),
+                    ),
+                ),
+            ),
+            g::send::<1, 0, Loan>(),
+        ),
+    );
+    let owner_program = project::<0>(&global);
+    let worker_program = project::<1>(&global);
+    let peer_program = project::<2>(&global);
+    let resource_program = project::<3>(&global);
+    let network = TestTransport::new();
+    let mut slabs = [[0; 32 * 1024]; 3];
+    let [owner_slab, worker_slab, peer_slab] = &mut slabs;
+    let [mut owner_storage, mut worker_storage, mut peer_storage] =
+        [const { SessionKitStorage::uninit() }; 3];
+    let owner_runtime = owner_storage
+        .init()
+        .rendezvous(owner_slab, network.clone())
+        .unwrap();
+    let worker_runtime = worker_storage
+        .init()
+        .rendezvous(worker_slab, network.clone())
+        .unwrap();
+    let peer_runtime = peer_storage
+        .init()
+        .rendezvous(peer_slab, network.clone())
+        .unwrap();
+    let session = SessionId::new(1702);
+    let mut owner = owner_runtime.enter(session, &owner_program).unwrap();
+    let mut worker = worker_runtime.enter(session, &worker_program).unwrap();
+    let mut peer = peer_runtime.enter(session, &peer_program).unwrap();
+    let resource = owner_runtime.enter(session, &resource_program).unwrap();
+
+    owner.send::<Loan>(resource).await?;
+    let mut resource = worker.recv::<Loan>().await?;
+    resource.send::<Shared>(&()).await?;
+    peer.offer().await?.recv::<Shared>().await?;
+    resource.send::<NotifyOwner>(&()).await?;
+    owner.offer().await?.recv::<NotifyOwner>().await?;
+    resource.send::<Shared>(&()).await?;
+    peer.recv::<Shared>().await?;
+    worker.send::<NotifyPeer>(&()).await?;
+    peer.recv::<NotifyPeer>().await?;
+    peer.send::<Shared>(&()).await?;
+    resource.recv::<Shared>().await?;
+    worker.send::<Loan>(resource).await?;
+    let _returned = owner.recv::<Loan>().await?;
+    assert!(network.queue_is_empty());
+    Ok(())
+}
