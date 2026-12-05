@@ -380,6 +380,8 @@ impl RoleImageRef {
         let bytes = self.blob.as_slice();
         let successors = self.lane_successor_start();
         let mut next = [count; 256];
+        let mut opposite = [u16::MAX; E];
+        let mut first = [u16::MAX; 2];
         let mut step = count;
         while step != 0 {
             step -= 1;
@@ -388,6 +390,11 @@ impl RoleImageRef {
                 invalid_resident_descriptor();
             }
             next[lane] = step;
+            if has_routes {
+                let receive = matches!(rows.directions[step], RoleLocalDirection::Recv) as usize;
+                opposite[step] = first[1 - receive];
+                first[receive] = step as u16;
+            }
         }
         let mut last_view = [u16::MAX; 256];
         let permutation = self.view_lane_index_start();
@@ -475,22 +482,15 @@ impl RoleImageRef {
             }
         }
         if has_routes {
-            self.validate_route_arm_entries(rows);
+            self.validate_route_arm_entries(rows, &opposite);
         }
     }
 
-    const fn validate_route_arm_entries<const E: usize>(&self, rows: &ValidationRows<E>) {
-        // Cache the first row of either direction in the suffix. An arm needs
-        // only its first row and that row's first opposite direction.
-        let mut opposite = [u16::MAX; E];
-        let mut first = [u16::MAX; 2];
-        let mut step = rows.len;
-        while step != 0 {
-            step -= 1;
-            let receive = matches!(rows.directions[step], RoleLocalDirection::Recv) as usize;
-            opposite[step] = first[1 - receive];
-            first[receive] = step as u16;
-        }
+    const fn validate_route_arm_entries<const E: usize>(
+        &self,
+        rows: &ValidationRows<E>,
+        opposite: &[u16; E],
+    ) {
         // Construction already checked the arm event word, including the
         // canonical empty encoding, bounds and the paired column lengths.
         let entries = self.columns.route_entry_steps();
@@ -515,8 +515,10 @@ impl RoleImageRef {
                 };
                 expected = recv as u32 | (send as u32) << 16;
             }
-            let actual =
-                u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+            let actual = bytes[at] as u32
+                | (bytes[at + 1] as u32) << 8
+                | (bytes[at + 2] as u32) << 16
+                | (bytes[at + 3] as u32) << 24;
             if actual != expected {
                 invalid_resident_descriptor();
             }
