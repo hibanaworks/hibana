@@ -36,6 +36,86 @@ theorem symbolic_owner_flow_preserves_an_untouched_resource
         exact untouched entry (List.mem_cons_of_mem head member)
       simpa only [ownerAfterBindings, if_neg atHead] using (ih (owner := owner) atTail)
 
+/-- On a selected path the last transfer supplies the owner of its resource.
+An earlier prefix matters only when the rest never transfers that key. -/
+theorem symbolic_owner_flow_uses_last_transfer
+    (key : EndpointKey) (owner : OwnerExpr) (bindings : List (Nat × SymbolicBinding)) :
+    ownerAfterBindings key owner bindings =
+      (bindings.reverse.findSome? fun (_, binding) =>
+        if binding.message.payload = .endpoint key then some binding.receiver else none).getD owner := by
+  induction bindings generalizing owner with
+  | nil => rfl
+  | cons head tail ih =>
+      rw [List.reverse_cons, List.findSome?_append]
+      simp only [ownerAfterBindings, ih]
+      cases tail.reverse.findSome? (fun (_, binding) =>
+        if binding.message.payload = .endpoint key then some binding.receiver else none) <;>
+        by_cases transferred : head.2.message.payload = .endpoint key <;>
+        simp [transferred]
+
+/-- A projected concrete receiver can replace the ownership query at its
+transfer. Folding those bindings retains the physical owner after every
+selected prefix, even if a receiving endpoint is itself delegated later. -/
+theorem projected_transfer_receivers_preserve_owner
+    (key : EndpointKey) (assignment : EndpointKey → Nat) (owner : OwnerExpr)
+    (bindings : List (Nat × SymbolicBinding)) (receiver : Nat → Nat)
+    (projected : ∀ entry ∈ bindings, receiver entry.1 = entry.2.receiver.eval assignment) :
+    bindings.foldl (fun holder entry =>
+      if entry.2.message.payload = .endpoint key then receiver entry.1 else holder)
+      (owner.eval assignment) = (ownerAfterBindings key owner bindings).eval assignment := by
+  induction bindings generalizing owner with
+  | nil => rfl
+  | cons entry rest ih =>
+      have atHead := projected entry List.mem_cons_self
+      have atTail : ∀ next ∈ rest, receiver next.1 = next.2.receiver.eval assignment :=
+        fun next member => projected next (List.mem_cons_of_mem _ member)
+      by_cases transferred : entry.2.message.payload = .endpoint key
+      · simpa only [List.foldl_cons, ownerAfterBindings, if_pos transferred, atHead] using
+          ih entry.2.receiver atTail
+      · simpa only [List.foldl_cons, ownerAfterBindings, if_neg transferred] using ih owner atTail
+
+/-- A selected suffix that restores the entry owner after a departure must
+contain a return of that exact resource. This uses the source transfer fold,
+including the instantiated owner of the receiver, rather than its role. -/
+theorem restored_owner_requires_a_selected_return
+    (key : EndpointKey) (assignment : EndpointKey → Nat) (entry : Nat)
+    (remaining : List (Nat × SymbolicBinding)) (departed : OwnerExpr)
+    (away : departed.eval assignment ≠ entry)
+    (restored : (ownerAfterBindings key departed remaining).eval assignment = entry) :
+    ∃ transfer ∈ remaining, transfer.2.message.payload = .endpoint key ∧
+      transfer.2.receiver.eval assignment = entry := by
+  induction remaining generalizing departed with
+  | nil => exact False.elim (away restored)
+  | cons head tail ih =>
+      by_cases moves : head.2.message.payload = .endpoint key
+      · by_cases returns : head.2.receiver.eval assignment = entry
+        · exact ⟨head, List.mem_cons_self, moves, returns⟩
+        · have rest : (ownerAfterBindings key head.2.receiver tail).eval assignment = entry := by
+            simpa only [ownerAfterBindings, if_pos moves] using restored
+          obtain ⟨transfer, member, payload, receiver⟩ := ih _ returns rest
+          exact ⟨transfer, List.mem_cons_of_mem _ member, payload, receiver⟩
+      · have rest : (ownerAfterBindings key departed tail).eval assignment = entry := by
+          simpa only [ownerAfterBindings, if_neg moves] using restored
+        obtain ⟨transfer, member, payload, receiver⟩ := ih _ away rest
+        exact ⟨transfer, List.mem_cons_of_mem _ member, payload, receiver⟩
+
+/-- Past the last possible use of another outgoing resource, a temporary
+departure has a return and no such use can occur in its return interval.
+The bound may include unselected arms and other components of the same role. -/
+theorem late_temporary_departure_cannot_seed_obstruction
+    (key : EndpointKey) (assignment : EndpointKey → Nat) (entry departure : Nat)
+    (remaining : List (Nat × SymbolicBinding)) (departed : OwnerExpr)
+    (possibleUses : List Nat) (beforeDeparture : ∀ use ∈ possibleUses, use < departure)
+    (away : departed.eval assignment ≠ entry)
+    (restored : (ownerAfterBindings key departed remaining).eval assignment = entry) :
+    ∃ transfer ∈ remaining, transfer.2.message.payload = .endpoint key ∧
+      transfer.2.receiver.eval assignment = entry ∧
+      ∀ use ∈ possibleUses, ¬ (departure ≤ use ∧ use ≤ transfer.1) := by
+  obtain ⟨transfer, member, payload, receiver⟩ :=
+    restored_owner_requires_a_selected_return key assignment entry remaining departed away restored
+  exact ⟨transfer, member, payload, receiver,
+    fun use member range => (Nat.not_le_of_gt (beforeDeparture use member)) range.1⟩
+
 /-- Once a resource reaches a sink, a source-conformant suffix cannot hand it
 off again. `legal` ties each handoff's sender to the preceding ownership fold;
 `sink` excludes that actor from every possible outgoing handoff in the suffix.

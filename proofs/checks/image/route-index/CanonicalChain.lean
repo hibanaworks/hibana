@@ -111,4 +111,57 @@ theorem root_first_offset_from_own_path_length
 
 #print axioms root_first_offset_from_own_path_length
 
+/-- Validation of a complete parent path implicitly bounds its length by the
+number of local scopes: every row names a distinct member of those slots. -/
+private theorem nodup_length_le_slots (chain slots : List Nat)
+    (distinct : chain.Nodup) (resident : ∀ node ∈ chain, node ∈ slots) :
+    chain.length ≤ slots.length := by
+  induction chain generalizing slots with
+  | nil => simp
+  | cons head tail ih =>
+      obtain ⟨headFresh, tailDistinct⟩ := List.nodup_cons.mp distinct
+      have headResident := resident head (by simp)
+      have remaining : ∀ node ∈ tail, node ∈ slots.erase head := by
+        intro node member
+        have different : node ≠ head := by
+          intro eq
+          subst node
+          exact headFresh member
+        apply (List.mem_erase_of_ne different).mpr
+        exact resident node (List.mem_cons_of_mem _ member)
+      have bound := ih (slots.erase head) tailDistinct remaining
+      have erased := List.length_erase_of_mem headResident
+      have nonempty := List.length_pos_of_mem headResident
+      simp only [List.length_cons]
+      omega
+
+theorem sealed_chain_fits_local_scopes (slots : List Nat) (path : ToRoot parent node chain)
+    (resident : ∀ key ∈ chain, key ∈ slots) :
+    chain.length ≤ slots.length :=
+  nodup_length_le_slots chain slots (no_duplicate_scope path) resident
+
+/-- The old iterator limits the supplied decision, ancestors and terminal
+marker to one plus the local scope count. A sealed span has room for all of
+them. Without a span, a raw decision consumes the only step in an empty image. -/
+theorem sealed_guard_rows_need_no_per_row_bound (supplied : α)
+    (ancestors : List α) (scopes : Nat) (localSpan : Bool)
+    (certified : if localSpan then ancestors.length + 1 ≤ scopes else ancestors = []) :
+    ((some supplied :: ancestors.map some) ++ [none]).take (scopes + 1) =
+      (some supplied :: ancestors.map some) ++
+        (if localSpan || decide (0 < scopes) then [none] else []) := by
+  cases localSpan
+  · simp only [Bool.false_eq_true, ↓reduceIte] at certified
+    subst ancestors
+    cases scopes <;> simp
+  · simp only [↓reduceIte] at certified
+    have within :
+        ((some supplied :: ancestors.map some) ++ [none]).length ≤ scopes + 1 := by
+      simp only [List.length_append, List.length_cons, List.length_map, List.length_nil]
+      omega
+    rw [List.take_of_length_le within]
+    simp
+
+#print axioms sealed_chain_fits_local_scopes
+#print axioms sealed_guard_rows_need_no_per_row_bound
+
 end Hibana.CanonicalRouteChain

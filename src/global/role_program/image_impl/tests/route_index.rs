@@ -155,6 +155,8 @@ fn sorted_route_certificate_checks_complete_raw_rows_and_bounds() {
 
 #[test]
 fn projected_route_index_matches_scan_for_every_decodable_scope_id() {
+    use crate::global::event_program::LocalEventProgram;
+
     let global = g::seq(
         g::route(
             g::route(g::send::<0, 1, Msg<1, ()>>(), g::send::<0, 1, Msg<2, ()>>()),
@@ -165,11 +167,12 @@ fn projected_route_index_matches_scan_for_every_decodable_scope_id() {
     );
     let program: RoleProgram<0> = project(&global);
     let rows = program.role_image_ref();
+    let events = LocalEventProgram::from_rows(rows);
     assert_eq!(rows.columns().route_scopes.len, 3);
     for raw in 0..=u16::MAX {
         if let Some(scope) = ScopeId::decode_raw(raw) {
             assert_eq!(
-                rows.route_scope_slot(scope),
+                events.route_scope_slot(scope),
                 rows.lanes().route_scope_slot(scope)
             );
         }

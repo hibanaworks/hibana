@@ -40,6 +40,56 @@ theorem source_order_strictly_increases_event
         next notBothRight => contradiction
   | roll body bodyIH => exact bodyIH ordered
 
+/-- If two distinct occurrences are structurally unordered, no chain of
+actor-local edges within the visit can order them through intermediate events. -/
+theorem source_order_is_transitive
+    {source : Source} {first middle last : Nat}
+    (firstEdge : source.before first middle = true)
+    (suffix : source.before middle last = true) :
+    source.before first last = true := by
+  induction source generalizing first middle last with
+  | send message => simp [Source.before] at firstEdge
+  | seq left right leftIH rightIH =>
+      have ascending := source_order_strictly_increases_event firstEdge
+      have continued := source_order_strictly_increases_event suffix
+      by_cases lastLeft : last < left.eventCount
+      · have firstLeft : first < left.eventCount := by omega
+        have middleLeft : middle < left.eventCount := by omega
+        simp [Source.before, firstLeft, middleLeft, lastLeft] at firstEdge suffix ⊢
+        exact leftIH firstEdge suffix
+      · by_cases firstLeft : first < left.eventCount
+        · have notRight : ¬left.eventCount ≤ first := by omega
+          have lastRight : left.eventCount ≤ last := by omega
+          simp [Source.before, firstLeft, lastLeft, notRight, lastRight]
+        · have middleLeft : ¬middle < left.eventCount := by omega
+          have firstRight : left.eventCount ≤ first := by omega
+          have middleRight : left.eventCount ≤ middle := by omega
+          have lastRight : left.eventCount ≤ last := by omega
+          simp [Source.before, firstLeft, middleLeft, lastLeft, firstRight, middleRight,
+            lastRight] at firstEdge suffix ⊢
+          exact rightIH firstEdge suffix
+  | par left right leftIH rightIH | route resolver left right leftIH rightIH =>
+      have ascending := source_order_strictly_increases_event firstEdge
+      have continued := source_order_strictly_increases_event suffix
+      by_cases middleLeft : middle < left.eventCount
+      · have firstLeft : first < left.eventCount := by omega
+        have middleNotRight : ¬left.eventCount ≤ middle := by omega
+        by_cases lastLeft : last < left.eventCount
+        · simp [Source.before, firstLeft, middleLeft, lastLeft] at firstEdge suffix ⊢
+          exact leftIH firstEdge suffix
+        · simp [Source.before, middleLeft, lastLeft, middleNotRight] at suffix
+      · have middleRight : left.eventCount ≤ middle := by omega
+        have lastLeft : ¬last < left.eventCount := by omega
+        have lastRight : left.eventCount ≤ last := by omega
+        by_cases firstLeft : first < left.eventCount
+        · have firstNotRight : ¬left.eventCount ≤ first := by omega
+          simp [Source.before, firstLeft, middleLeft, firstNotRight] at firstEdge
+        · have firstRight : left.eventCount ≤ first := by omega
+          simp [Source.before, firstLeft, middleLeft, lastLeft, firstRight, middleRight,
+            lastRight] at firstEdge suffix ⊢
+          exact rightIH firstEdge suffix
+  | roll body bodyIH => exact bodyIH firstEdge suffix
+
 /-- Co-resident logical sender and receiver are two distinct operations.
 Sharing an actor never collapses their send-before-receive dependency. -/
 theorem actor_order_has_source_order_or_message_halves

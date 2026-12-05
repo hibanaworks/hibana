@@ -209,17 +209,6 @@ impl EventCursor {
         self.route_scope_resolver(scope_id).is_some()
     }
 
-    #[inline(never)]
-    fn reentry_committed_arm_complete(
-        &self,
-        scope_id: ScopeId,
-        arm: u8,
-        arm_for_scope: &mut dyn FnMut(ScopeId) -> Option<u8>,
-    ) -> bool {
-        self.route_scope_reentry(scope_id)
-            && self.selected_route_arm_event_row_done(scope_id, arm, arm_for_scope)
-    }
-
     fn send_preview_arm_for_scope_with_reentry_path(
         &self,
         scope: ScopeId,
@@ -235,7 +224,7 @@ impl EventCursor {
             if self
                 .preview_conflict_arm(preview_conflict, scope)
                 .is_some_and(|preview_arm| preview_arm != committed_arm)
-                && self.reentry_committed_arm_complete(
+                && self.reentrant_route_arm_event_row_done(
                     scope,
                     committed_arm,
                     committed_arm_for_scope,
@@ -315,7 +304,11 @@ impl EventCursor {
                 )
             && let Some(committed) = (ctx.committed_arm_for_scope)(scope_id)
             && committed != arm
-            && self.reentry_committed_arm_complete(scope_id, committed, ctx.committed_arm_for_scope)
+            && self.reentrant_route_arm_event_row_done(
+                scope_id,
+                committed,
+                ctx.committed_arm_for_scope,
+            )
         {
             *idx = entry_idx;
             if let Some(lane) = self.send_preview_lane_at(*idx) {

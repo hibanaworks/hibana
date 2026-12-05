@@ -276,6 +276,7 @@ fn current_visit_admission_matches_unfactored_nested_and_owned_reentry() {
                                     step,
                                     ScopeId::none(),
                                     lane,
+                                    cursor.event_row_at(index).unwrap().conflict(),
                                     &mut |scope, view| choice(scope, view),
                                 );
                                 assert_eq!(

@@ -55,11 +55,7 @@ fn collected_resource_catalog_contains_each_transferred_complete_key() {
         }
     }
     assert_eq!(found, usize::from(query.same(first) || query.same(second)));
-    let ownership = Query::new(
-        &source,
-        scratch.symbols.split_at(scratch.symbol_len).0,
-        &scratch.initial,
-    );
+    let ownership = Query::from_facts(&source, &scratch, 0);
     assert_eq!(ownership.is_delegated(query), found == 1);
 }
 
@@ -91,7 +87,7 @@ fn normalization_reuses_only_established_complete_key_equations() {
         label: 1,
         payload: super::super::Payload::Wire { schema: 0 },
     });
-    let query = Query::new(&source, &scratch.symbols, &scratch.initial);
+    let query = Query::from_facts(&source, &scratch, 0);
     assert!(matches!(query.normalize(Atom::Initial(first)),Atom::Actor(found) if found==actor));
     assert!(matches!(query.normalize(Atom::Initial(second)),Atom::Actor(found) if found==actor));
     if other.same(first) || other.same(second) {

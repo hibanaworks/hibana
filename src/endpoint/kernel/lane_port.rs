@@ -439,7 +439,7 @@ where
             .payload
             .initial()
             .encode_into(pending.meta.eff_index, &mut unit_payload)?;
-        return kernel.revalidate_send(io);
+        return kernel.revalidate_send_after_callback(io);
     }
     let rv = kernel.port_for_lane(lane_idx).rendezvous();
     let Some(mut scratch_lease) = rv.try_scratch_lease() else {
@@ -457,12 +457,12 @@ where
         )?
     };
     // Encoding can run caller code that drops a sibling or faults this run.
-    // Recheck the prepared event before giving its bytes to the transport.
-    core::task::ready!(kernel.revalidate_send(io))?;
+    // Apply callback effects before giving its bytes to the transport.
+    core::task::ready!(kernel.revalidate_send_after_callback(io))?;
     // A synchronous recorder can retire a sibling before the wire accepts
     // the frame. Apply those retirements before borrowing the Tx handle.
     if kernel.port_for_lane(lane_idx).tap().push(observation) {
-        core::task::ready!(kernel.revalidate_send(io))?;
+        core::task::ready!(kernel.revalidate_send_after_callback(io))?;
     }
     let pending = &mut io.transport;
     let port = kernel.port_for_lane(lane_idx);

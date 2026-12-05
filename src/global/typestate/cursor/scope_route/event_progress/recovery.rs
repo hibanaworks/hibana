@@ -1,4 +1,5 @@
 //! Read-only recovery admission over the projected resource receipt index.
+use super::super::ConflictAdmission;
 use super::{EventAdmissionError, EventArmView, EventCursor, OperationBorrow, ScopeId};
 use crate::global::{
     role_program::{PackedLaneRange, RoleLocalDirection},
@@ -180,22 +181,25 @@ impl EventCursor {
     /// A hypothetical visit reads enclosing choices first. An excluded
     /// outer arm then excludes its whole subtree without assigning any of
     /// its inner choices. Only guards from the sealed operation row are used.
-    fn visit_excludes_row(
+    pub(super) fn visit_conflict_admission(
         &self,
         guard: PackedEventConflict,
         selected: &mut dyn FnMut(ScopeId) -> Option<u8>,
-    ) -> bool {
+    ) -> ConflictAdmission {
         if let Some(chain) = self.route_commit_range_for_conflict(guard) {
-            return self.route_commit_rows(chain).any(|row| {
+            for row in self.route_commit_rows(chain) {
                 let Some(crate::global::typestate::LocalConflict::RouteArm { scope, arm }) =
                     row.to_conflict()
                 else {
                     crate::invariant()
                 };
-                selected(scope).is_some_and(|choice| choice != arm)
-            });
+                if selected(scope).is_some_and(|choice| choice != arm) {
+                    return ConflictAdmission::Excluded { scope, arm };
+                }
+            }
+            return ConflictAdmission::Allowed;
         }
-        !self.event_conflict_row_allows(guard, ScopeId::none(), None, selected)
+        self.event_conflict_row_admission(guard, ScopeId::none(), None, selected)
     }
 
     fn reentry_wait_on_path(
@@ -242,9 +246,12 @@ impl EventCursor {
                 continue;
             }
             if self.event_lane_at(pending).is_none()
-                || self.visit_excludes_row(
-                    self.machine().event_conflict_for_index(pending),
-                    &mut committed,
+                || !matches!(
+                    self.visit_conflict_admission(
+                        self.machine().event_conflict_for_index(pending),
+                        &mut committed,
+                    ),
+                    ConflictAdmission::Allowed
                 )
                 || self.event_actor_is_local(pending, &mut committed) == Some(false)
                 || self
@@ -289,11 +296,14 @@ impl EventCursor {
                 || self
                     .program_ref()
                     .source_precedes(before.dense_ordinal(), event.eff_index.dense_ordinal()))
-                && !self.visit_excludes_row(
-                    self.machine().event_conflict_for_index(prior),
-                    &mut |scope| {
-                        selected(scope).or_else(|| self.preview_conflict_arm(conflict, scope))
-                    },
+                && matches!(
+                    self.visit_conflict_admission(
+                        self.machine().event_conflict_for_index(prior),
+                        &mut |scope| {
+                            selected(scope).or_else(|| self.preview_conflict_arm(conflict, scope))
+                        },
+                    ),
+                    ConflictAdmission::Allowed
                 )
                 && self.event_actor_is_local(prior, &mut selected) != Some(false)
             {
@@ -517,15 +527,19 @@ fn excluded_parent_prunes_unvisited_child_for_every_partial_choice() {
             for inner in [None, Some(0), Some(1)] {
                 let mut reads = std::vec::Vec::new();
                 let mut selected = |scope| if scope == parent { outer } else { inner };
-                let excluded = cursor.visit_excludes_row(row, &mut |scope| {
+                let admission = cursor.visit_conflict_admission(row, &mut |scope| {
                     reads.push(scope);
                     selected(scope)
                 });
                 assert_eq!(
-                    excluded,
-                    !cursor.event_conflict_row_allows(row, ScopeId::none(), None, &mut selected,)
+                    matches!(admission, ConflictAdmission::Allowed),
+                    cursor.event_conflict_row_allows(row, ScopeId::none(), None, &mut selected,)
                 );
                 if outer.is_some_and(|arm| arm != parent_arm) {
+                    assert!(
+                        matches!(admission, ConflictAdmission::Excluded { scope, arm }
+                        if scope == parent && arm == parent_arm)
+                    );
                     assert_eq!(reads, [parent]);
                 } else {
                     assert_eq!(reads, [parent, child]);

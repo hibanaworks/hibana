@@ -671,4 +671,42 @@ theorem an_accepted_roll_preserves_each_instantiated_resource_owner
           have equal : owner = finalOwner := by simpa only [first, last, beq_iff_eq] using equation
           exact congrArg some equal.symm
 
+/-- A prefix query beyond a fully validated roll can continue folding
+handoffs from its entry owner. The result agrees under the same solved
+issuance and selected path. Queries within the roll still use its prefix. -/
+theorem skipping_completed_roll_preserves_suffix_owner
+    {resources : List EndpointKey} {owners : OwnerMap} {path : List Selection}
+    {body : Source} {start : Nat} {run : Elaboration} {issuance : List Issuance}
+    {key : EndpointKey} (suffix : List (Nat × SymbolicBinding))
+    (accepted : elaborate resources owners path (.roll body) start = some run)
+    (solved : run.equations.all (equationAccepted issuance) = true)
+    (member : key ∈ resources) :
+    instantiate issuance (ownerAfterBindings key (run.owners key) suffix) =
+      instantiate issuance (ownerAfterBindings key (owners key) suffix) := by
+  have same := an_accepted_roll_preserves_each_instantiated_resource_owner accepted solved member
+  generalize (run.owners key) = finish at same ⊢
+  generalize (owners key) = entry at same ⊢
+  clear accepted solved
+  induction suffix generalizing finish entry with
+  | nil => exact same
+  | cons head tail ih =>
+      by_cases moves : head.2.message.payload = .endpoint key
+      · simp only [ownerAfterBindings, if_pos moves]
+      · simpa only [ownerAfterBindings, if_neg moves] using ih finish entry same
+
+/-- A resource whose continuation has no handoff still has the roll's entry
+owner. The constructor may skip reentry departure checks for that resource. -/
+theorem roll_with_no_later_handoff_retains_its_entry_owner
+    {resources : List EndpointKey} {owners : OwnerMap} {path : List Selection}
+    {body : Source} {start : Nat} {run : Elaboration} {issuance : List Issuance}
+    {key : EndpointKey} (suffix : List (Nat × SymbolicBinding))
+    (accepted : elaborate resources owners path (.roll body) start = some run)
+    (solved : run.equations.all (equationAccepted issuance) = true)
+    (member : key ∈ resources)
+    (untouched : ∀ entry ∈ suffix, entry.2.message.payload ≠ .endpoint key) :
+    instantiate issuance (ownerAfterBindings key (run.owners key) suffix) =
+      instantiate issuance (owners key) := by
+  rw [symbolic_owner_flow_preserves_an_untouched_resource untouched]
+  exact an_accepted_roll_preserves_each_instantiated_resource_owner accepted solved member
+
 end Hibana

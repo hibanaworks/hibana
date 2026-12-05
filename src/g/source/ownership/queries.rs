@@ -1,6 +1,6 @@
 //! Source-prefix ownership queries. These run during projection
 //! checking, never on the production runtime's hot path.
-use super::{EndpointKey, Payload, Source};
+use super::{ActorPair, EndpointKey, Payload, Source};
 
 #[cfg(kani)]
 #[path = "queries/kani.rs"]
@@ -31,65 +31,73 @@ pub struct Selection {
     pub arm: Arm,
 }
 
-/// A borrowed compile-time control path. No array of ownership maps is copied
-/// when a branch is inspected. A choice always refers to its source scope.
-pub(crate) struct Context<'a> {
-    base: &'a [Selection],
-    indexed: Option<&'a [Option<Selection>]>,
-    extra: Option<(Selection, &'a Context<'a>)>,
+/// Borrowed selections for a compile-time control path.
+pub(crate) enum Context<'a> {
+    Linear(&'a [Selection]),
+    Indexed(&'a [Option<Selection>]),
+    SourceSlots(&'a [Option<Arm>]),
+    Choice(Selection, &'a Context<'a>),
 }
 
 impl<'a> Context<'a> {
     pub(crate) const fn new(base: &'a [Selection]) -> Self {
-        Self {
-            base,
-            indexed: None,
-            extra: None,
-        }
+        Self::Linear(base)
     }
 
-    /// Read-only compiler choices indexed by the source's binary split.
+    /// Indexed selections that can also be queried with non-source scopes.
     pub(crate) const fn from_index(indexed: &'a [Option<Selection>]) -> Self {
-        Self {
-            base: &[],
-            indexed: Some(indexed),
-            extra: None,
-        }
+        Self::Indexed(indexed)
+    }
+
+    /// Every slot and query names a route in the same validated source.
+    /// Two such routes cannot have the same binary split.
+    pub(super) const fn from_source_slots(slots: &'a [Option<Arm>]) -> Self {
+        Self::SourceSlots(slots)
     }
 
     pub(crate) const fn select<'b>(&'b self, selection: Selection) -> Context<'b> {
-        Context {
-            base: self.base,
-            indexed: self.indexed,
-            extra: Some((selection, self)),
-        }
+        Context::Choice(selection, self)
     }
 
     pub(crate) const fn get(&self, scope: Scope) -> Option<Arm> {
         let mut context = self;
-        while let Some((selection, parent)) = context.extra {
-            if selection.scope.same(scope) {
-                return Some(selection.arm);
+        loop {
+            match context {
+                Self::Choice(selection, parent) => {
+                    if selection.scope.same(scope) {
+                        return Some(selection.arm);
+                    }
+                    context = parent;
+                }
+                Self::Indexed(indexed) => {
+                    if (scope.split as usize) < indexed.len()
+                        && let Some(selection) = indexed[scope.split as usize]
+                        && selection.scope.same(scope)
+                    {
+                        return Some(selection.arm);
+                    }
+                    return None;
+                }
+                Self::SourceSlots(slots) => {
+                    let split = scope.split as usize;
+                    return if split < slots.len() {
+                        slots[split]
+                    } else {
+                        None
+                    };
+                }
+                Self::Linear(base) => {
+                    let mut index = 0;
+                    while index < base.len() {
+                        if base[index].scope.same(scope) {
+                            return Some(base[index].arm);
+                        }
+                        index += 1;
+                    }
+                    return None;
+                }
             }
-            context = parent;
         }
-        if let Some(indexed) = context.indexed {
-            if (scope.split as usize) < indexed.len()
-                && let Some(selection) = indexed[scope.split as usize]
-                && selection.scope.same(scope)
-            {
-                return Some(selection.arm);
-            }
-            return None;
-        }
-        let mut index = 0;
-        while index < context.base.len() {
-            if context.base[index].scope.same(scope) {
-                return Some(context.base[index].arm);
-            }
-            index += 1;
-        }
-        None
     }
 }
 
@@ -107,9 +115,10 @@ pub(super) enum Atom {
 
 #[derive(Clone, Copy)]
 enum Value {
+    Unchanged,
     Atom(Atom),
     Before(At),
-    Choice { key: EndpointKey, scope: Scope },
+    Choice(Scope),
 }
 
 pub(super) enum Evaluation {
@@ -120,42 +129,64 @@ pub(super) enum Evaluation {
 pub(super) struct Query<'a> {
     source: &'a Source<'a>,
     pub(super) symbols: &'a [Option<super::Symbol>],
+    first_symbol: &'a [u16; super::ENDPOINT_ROLES],
     initial: &'a [super::InitialOwner],
+    projected: &'a [ActorPair],
+    closed_before: usize,
 }
 
 impl<'a> Query<'a> {
-    pub(super) const fn new(
+    #[cfg(any(kani, all(test, hibana_repo_tests)))]
+    pub(super) const fn wire(source: &'a Source<'a>) -> Self {
+        Self {
+            source,
+            symbols: &[],
+            first_symbol: &[u16::MAX; super::ENDPOINT_ROLES],
+            initial: &[],
+            projected: &[],
+            closed_before: 0,
+        }
+    }
+
+    /// A roll whose end is strictly before this validation cut has already
+    /// equated its entry and exit. The roll being checked can end at the cut.
+    pub(super) const fn from_facts<const S: usize, const E: usize>(
         source: &'a Source<'a>,
-        symbols: &'a [Option<super::Symbol>],
-        initial: &'a [super::InitialOwner],
+        facts: &'a super::Scratch<S, E>,
+        closed_before: usize,
     ) -> Self {
         Self {
             source,
-            symbols,
-            initial,
+            symbols: facts.symbols.split_at(facts.symbol_len).0,
+            first_symbol: &facts.first_symbol,
+            initial: &facts.initial,
+            projected: &[],
+            closed_before,
         }
+    }
+
+    /// The bindings have already been derived for this same validated source.
+    pub(super) const fn with_projected_actors(self, projected: &'a [ActorPair]) -> Self {
+        assert!(projected.len() == self.source.event_count());
+        Self { projected, ..self }
     }
 
     const fn normalize(&self, atom: Atom) -> Atom {
         let Atom::Initial(key) = atom else {
             return atom;
         };
-        let mut index = 0;
-        while index < self.symbols.len() {
-            if let Some(symbol) = self.symbols[index]
-                && symbol.key.same(key)
-            {
-                while self.initial[index].parent as usize != index {
-                    index = self.initial[index].parent as usize;
-                }
-                return match self.initial[index].actor {
-                    Some(actor) => Atom::Actor(actor),
-                    None => atom,
-                };
-            }
-            index += 1;
+        let Some(mut index) =
+            super::symbol_index(self.symbols, self.first_symbol[key.role as usize], key)
+        else {
+            panic!("queried initial owner was not collected");
+        };
+        while self.initial[index].parent as usize != index {
+            index = self.initial[index].parent as usize;
         }
-        panic!("queried initial owner was not collected")
+        match self.initial[index].actor {
+            Some(actor) => Atom::Actor(actor),
+            None => atom,
+        }
     }
 
     const fn same_atom(left: Atom, right: Atom) -> bool {
@@ -170,45 +201,46 @@ impl<'a> Query<'a> {
         match value {
             Value::Atom(atom) => Some(self.normalize(atom)),
             Value::Before(at) if !self.is_delegated(at.key) => Some(Atom::Actor(at.key.role)),
-            Value::Before(_) | Value::Choice { .. } => None,
+            Value::Unchanged | Value::Before(_) | Value::Choice(_) => None,
         }
     }
 
     const fn is_delegated(&self, key: EndpointKey) -> bool {
-        let mut index = 0;
-        while index < self.symbols.len() {
-            if let Some(symbol) = self.symbols[index]
-                && symbol.key.same(key)
-            {
-                return matches!(symbol.kind, super::EndpointKind::Delegated);
-            }
-            index += 1;
+        if !self.source.may_transfer(key) {
+            return false;
         }
-        false
+        let Some(index) =
+            super::symbol_index(self.symbols, self.first_symbol[key.role as usize], key)
+        else {
+            return false;
+        };
+        matches!(
+            self.symbols[index],
+            Some(super::Symbol {
+                kind: super::EndpointKind::Delegated,
+                ..
+            })
+        )
     }
 
     pub(super) const fn owner(&self, at: At, context: &Context<'_>) -> Evaluation {
         if !self.is_delegated(at.key) {
             return Evaluation::Atom(Atom::Actor(at.key.role));
         }
-        let value = self.after(
-            self.source,
-            0,
-            at,
-            Value::Atom(Atom::Initial(at.key)),
-            context,
-        );
-        self.evaluate(value, context)
+        self.delegated_owner(at, context)
     }
 
-    const fn evaluate(&self, value: Value, context: &Context<'_>) -> Evaluation {
-        match value {
+    /// The caller has already established that this full key is transferred
+    /// by the validated source.
+    pub(super) const fn delegated_owner(&self, at: At, context: &Context<'_>) -> Evaluation {
+        match self.last_transfer(self.source, 0, at, context) {
+            Value::Unchanged => Evaluation::Atom(self.normalize(Atom::Initial(at.key))),
             Value::Atom(atom) => Evaluation::Atom(self.normalize(atom)),
             Value::Before(at) => self.owner(at, context),
-            Value::Choice { key, scope } => match context.get(scope) {
-                Some(_) => self.owner(
+            Value::Choice(scope) => match context.get(scope) {
+                Some(_) => self.delegated_owner(
                     At {
-                        key,
+                        key: at.key,
                         cut: scope.stop as usize,
                     },
                     context,
@@ -218,35 +250,52 @@ impl<'a> Query<'a> {
         }
     }
 
-    const fn after(
+    const fn last_transfer(
         &self,
         source: &Source<'_>,
         start: usize,
         at: At,
-        previous: Value,
         context: &Context<'_>,
     ) -> Value {
         if at.cut <= start || !source.may_transfer(at.key) {
-            return previous;
+            return Value::Unchanged;
         }
         match source {
             Source::Send(message) => {
                 if let Payload::Endpoint(key) = message.payload
                     && key.same(at.key)
                 {
-                    // Capture the receiver's holder at this event. Moving the
-                    // receiving endpoint later must not drag this value along.
+                    // A concrete projection binding already identifies the
+                    // receiver's holder at this event, including when the
+                    // receiver is itself delegated.
+                    if start < self.projected.len() {
+                        let receiver = self.projected[start].receiver.0;
+                        if receiver <= u8::MAX as u16 {
+                            return Value::Atom(Atom::Actor(receiver as u8));
+                        }
+                    }
+                    // A conditional owner still needs the source prefix at
+                    // this event, before any later move of the receiver.
                     Value::Before(At {
                         key: message.to,
                         cut: start,
                     })
                 } else {
-                    previous
+                    Value::Unchanged
                 }
             }
             Source::Seq(left, right, _) | Source::Par(left, right, _) => {
-                let prior = self.after(left, start, at, previous, context);
-                self.after(right, start + left.event_count(), at, prior, context)
+                let split = start + left.event_count();
+                if at.cut <= split {
+                    return self.last_transfer(left, start, at, context);
+                }
+                match self.last_transfer(right, split, at, context) {
+                    // In a validated par, only one arm may transfer this
+                    // resource. In a seq, the later transfer supplies its
+                    // owner without evaluating any overwritten prefix.
+                    Value::Unchanged => self.last_transfer(left, start, at, context),
+                    written @ (Value::Atom(_) | Value::Before(_) | Value::Choice(_)) => written,
+                }
             }
             Source::Route { left, right, .. } => {
                 let split = start + left.event_count();
@@ -266,8 +315,8 @@ impl<'a> Query<'a> {
                     None => None,
                 };
                 match selected {
-                    Some(Arm::Left) => self.after(left, start, at, previous, context),
-                    Some(Arm::Right) => self.after(right, split, at, previous, context),
+                    Some(Arm::Left) => self.last_transfer(left, start, at, context),
+                    Some(Arm::Right) => self.last_transfer(right, split, at, context),
                     None => {
                         let left_path = context.select(Selection {
                             scope,
@@ -277,18 +326,28 @@ impl<'a> Query<'a> {
                             scope,
                             arm: Arm::Right,
                         });
-                        let left = self.after(left, start, at, previous, &left_path);
-                        let right = self.after(right, split, at, previous, &right_path);
+                        let left = self.last_transfer(left, start, at, &left_path);
+                        let right = self.last_transfer(right, split, at, &right_path);
+                        if matches!((left, right), (Value::Unchanged, Value::Unchanged)) {
+                            return Value::Unchanged;
+                        }
                         match (self.known_atom(left), self.known_atom(right)) {
                             (Some(left), Some(right)) if Self::same_atom(left, right) => {
                                 Value::Atom(left)
                             }
-                            _ => Value::Choice { key: at.key, scope },
+                            _ => Value::Choice(scope),
                         }
                     }
                 }
             }
-            Source::Roll(body, _) => self.after(body, start, at, previous, context),
+            Source::Roll(body, _) => {
+                let end = start + body.event_count();
+                if end < self.closed_before && end <= at.cut {
+                    Value::Unchanged
+                } else {
+                    self.last_transfer(body, start, at, context)
+                }
+            }
         }
     }
 }

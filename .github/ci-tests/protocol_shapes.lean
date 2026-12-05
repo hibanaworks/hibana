@@ -204,10 +204,7 @@ theorem a_freshly_entered_resolver_uses_its_recorded_input
     !shapeResolverEntered plan scope id after || _) = true at scopeChecked
   simp only [fresh, entered, Bool.not_true, Bool.false_or] at scopeChecked
   have arm := List.all_eq_true.mp scopeChecked selection selected
-  have reflexive : (scope != scope) = false := by
-    cases scope
-    simp [bne, BEq.beq, instBEqScope.beq]
-  simpa only [same, reflexive, Bool.false_or] using arm
+  simpa only [same, bne_self_eq_false, Bool.false_or] using arm
 
 #print axioms a_freshly_entered_resolver_uses_its_recorded_input
 

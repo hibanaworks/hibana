@@ -72,22 +72,76 @@ where
         state: &mut OfferState<'r>,
         cx: &mut core::task::Context<'_>,
     ) -> Poll<RecvResult<u8>> {
-        // Poll each transport direction at most once in this call. Pending
-        // registers a wakeup; this mask is discarded before the next poll.
+        // Waiting directions register their wakers once. A direction where we
+        // returned an actual ordinary frame can be read again in this poll.
         let mut inspected_lanes = [0; LANE_SET_VIEW_WORDS];
+        let mut deferred_lane = None;
+        let mut try_choice_first = true;
         loop {
             let step = match state.execution.kind() {
                 OfferExecutionKind::Uninitialized => self.poll_offer_uninitialized(state),
-                OfferExecutionKind::Selecting => {
-                    self.poll_offer_selecting(state, cx, &mut inspected_lanes)
-                }
+                OfferExecutionKind::Selecting => self.poll_offer_selecting(
+                    state,
+                    cx,
+                    &mut inspected_lanes,
+                    try_choice_first.then_some(&mut deferred_lane),
+                ),
                 OfferExecutionKind::Collecting => {
                     self.poll_offer_collecting(state, cx, &mut inspected_lanes)
                 }
                 OfferExecutionKind::Resolving => self.poll_offer_resolving(state, cx),
             };
             match step {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    let Some(lane) = deferred_lane.take() else {
+                        return Poll::Pending;
+                    };
+                    // A projected choice was worth trying, but it produced no
+                    // preview. Requeue need not wake us. Read the ordinary
+                    // direction again, checking its current frame and eligibility.
+                    // Preserve any real ingress already owned by the pending choice.
+                    let visited = match &mut state.execution {
+                        OfferExecution::Selecting { frontier_visited }
+                            if state.carried_ingress.is_empty() =>
+                        {
+                            frontier_visited
+                        }
+                        OfferExecution::Collecting {
+                            frontier_visited,
+                            stage,
+                        } if stage.ingress.is_empty() => frontier_visited,
+                        OfferExecution::Resolving {
+                            frontier_visited,
+                            stage,
+                        } if stage.ingress.is_empty() => frontier_visited,
+                        OfferExecution::Uninitialized
+                        | OfferExecution::Selecting { .. }
+                        | OfferExecution::Collecting { .. }
+                        | OfferExecution::Resolving { .. } => return Poll::Pending,
+                    };
+                    let (word, bit) = lane_word_index(usize::from(lane));
+                    let mut incoming = [0; LANE_SET_VIEW_WORDS];
+                    incoming[word] = bit;
+                    inspected_lanes[word] &= !bit;
+                    let frame = match self.poll_any_active_offer_transport_frame(
+                        &mut state.pending_recv,
+                        cx,
+                        &mut inspected_lanes,
+                        &incoming,
+                    ) {
+                        Poll::Ready(Ok(Some(frame))) => frame,
+                        Poll::Pending | Poll::Ready(Ok(None)) => return Poll::Pending,
+                        Poll::Ready(Err(error)) => {
+                            state.discard_terminal();
+                            return Poll::Ready(Err(error));
+                        }
+                    };
+                    state.execution = OfferExecution::Selecting {
+                        frontier_visited: visited.take(),
+                    };
+                    state.carried_ingress.stage_transport(frame);
+                    try_choice_first = false;
+                }
                 Poll::Ready(Ok(None)) => {}
                 Poll::Ready(Ok(Some(branch))) => return Poll::Ready(Ok(branch)),
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
@@ -126,6 +180,7 @@ where
         state: &mut OfferState<'r>,
         cx: &mut core::task::Context<'_>,
         inspected_lanes: &mut [LaneWord; LANE_SET_VIEW_WORDS],
+        deferred_lane: Option<&mut Option<u8>>,
     ) -> Poll<RecvResult<Option<u8>>> {
         let projected = if state.carried_transport_lane_wire().is_none() {
             let OfferExecution::Selecting { frontier_visited } = &state.execution else {
@@ -195,10 +250,13 @@ where
                         return Poll::Ready(Err(error));
                     }
                 };
-                if frontier.ready_without_input {
+                if frontier.ready_without_input
+                    && let Some(deferred_lane) = deferred_lane.filter(|lane| lane.is_none())
+                {
                     let payload = crate::invariant_some(ingress.take_transport());
                     let lane = payload.lane_wire();
                     self.requeue_transport_frame(payload)?;
+                    *deferred_lane = Some(lane);
                     let (word, bit) = lane_word_index(usize::from(lane));
                     inspected_lanes[word] |= bit;
                     return Poll::Ready(Ok(None));

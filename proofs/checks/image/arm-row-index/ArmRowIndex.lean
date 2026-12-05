@@ -80,4 +80,50 @@ theorem full_lane_domain_is_accepted : checkedSpan 8 264 264 = some (8, 256) := 
 #print axioms direct_start_uses_previous_row
 #print axioms full_lane_domain_is_accepted
 
+private def matchedArm (raw : Nat) : Option Nat :=
+  if raw = 0 then some 0 else if raw = 1 then some 1 else none
+
+private def boundedArm (raw : Nat) : Option Nat :=
+  if raw < 2 then some raw else none
+
+theorem bound_decodes_exact_binary_arm (raw : Nat) :
+    boundedArm raw = matchedArm raw := by
+  by_cases h0 : raw = 0
+  · simp [boundedArm, matchedArm, h0]
+  by_cases h1 : raw = 1
+  · simp [boundedArm, matchedArm, h1]
+  have rejected : ¬ raw < 2 := by omega
+  simp [boundedArm, matchedArm, h0, h1, rejected]
+
+private def checkedAddRow (limit slot raw : Nat) : Option Nat := do
+  let arm ← matchedArm raw
+  if 2 * slot < limit then
+    if 2 * slot + arm < limit then some (2 * slot + arm) else none
+  else none
+
+private def checkedPackedRow (limit slot raw : Nat) : Option Nat := do
+  let arm ← boundedArm raw
+  if 2 * slot < limit then some ((2 * slot) ||| arm) else none
+
+/-- For every even exclusive word limit, checking the doubled slot suffices
+    for either binary arm. An unsigned Rust word has such a limit at every
+    supported word width. Both invalid arms and invalid slots stay rejected. -/
+theorem packed_row_preserves_checked_result (limit slot raw : Nat)
+    (limitEven : limit % 2 = 0) :
+    checkedPackedRow limit slot raw = checkedAddRow limit slot raw := by
+  unfold checkedPackedRow checkedAddRow
+  rw [← bound_decodes_exact_binary_arm]
+  by_cases arm : raw < 2
+  · simp only [boundedArm, arm, ↓reduceIte]
+    by_cases fits : 2 * slot < limit
+    · have full : 2 * slot + raw < limit := by omega
+      have packed : 2 * slot + raw = (2 * slot) ||| raw :=
+        Nat.two_pow_add_eq_or_of_lt (i := 1) arm slot
+      simp [fits, full, ← packed]
+    · simp [fits]
+  · simp [boundedArm, arm]
+
+#print axioms bound_decodes_exact_binary_arm
+#print axioms packed_row_preserves_checked_result
+
 end Hibana.ArmRowIndex

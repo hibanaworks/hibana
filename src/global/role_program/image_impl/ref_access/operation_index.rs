@@ -43,11 +43,29 @@ impl RoleImageRef {
         }
     }
 
-    fn operation_bound(&self, key: u32, upper: bool) -> usize {
-        crate::global::event_program::row_partition_point(self.local_step_count(), |slot| {
-            let candidate = self.operation_key_for_step(self.operation_step_at(slot));
-            candidate < key || (upper && candidate == key)
-        })
+    fn operation_range(&self, key: u32) -> core::ops::Range<usize> {
+        use crate::global::event_program::row_partition_point;
+        let key_at = |slot| self.operation_key_for_step(self.operation_step_at(slot));
+        let mut low = 0;
+        let mut high = self.local_step_count();
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let observed = key_at(middle);
+            if observed == key {
+                // The shared search already excluded the outer prefix and
+                // suffix. The two bounds continue on either side of this hit.
+                let start =
+                    low + row_partition_point(middle - low, |offset| key_at(low + offset) < key);
+                let right = middle + 1;
+                let end = right
+                    + row_partition_point(high - right, |offset| key_at(right + offset) <= key);
+                return start..end;
+            }
+            let below = observed < key;
+            low = if below { middle + 1 } else { low };
+            high = if below { high } else { middle };
+        }
+        low..low
     }
 
     /// This narrows immutable message identity only. Every candidate still
@@ -58,8 +76,8 @@ impl RoleImageRef {
         label: u8,
     ) -> impl Iterator<Item = usize> + '_ {
         let key = (u32::from(role) << 8) | u32::from(label);
-        let range = self.operation_bound(key, false)..self.operation_bound(key, true);
-        range.map(|slot| self.operation_step_at(slot))
+        self.operation_range(key)
+            .map(|slot| self.operation_step_at(slot))
     }
 
     /// All outbound rows with this logical sender and label, including completed
@@ -70,7 +88,7 @@ impl RoleImageRef {
         label: u8,
     ) -> impl Iterator<Item = usize> + Clone + '_ {
         let key = (1 << 16) | (u32::from(role) << 8) | u32::from(label);
-        let range = self.operation_bound(key, false)..self.operation_bound(key, true);
-        range.map(|slot| self.operation_step_at(slot))
+        self.operation_range(key)
+            .map(|slot| self.operation_step_at(slot))
     }
 }

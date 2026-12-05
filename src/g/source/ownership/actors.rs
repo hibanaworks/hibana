@@ -8,7 +8,7 @@
 
 use super::{
     ActorPair, Arm, At, Atom, Context, Error, ErrorKind, Evaluation, Owner, Query, Scope, Scratch,
-    Selection, Source, error, validate,
+    Selection, Source, error,
 };
 
 #[path = "actors/knowledge.rs"]
@@ -155,7 +155,7 @@ impl<const E: usize, const D: usize> ActorImage<E, D> {
         source: &Source<'_>,
         facts: &Scratch<S, E>,
     ) -> bool {
-        reentry::check(source, self, facts)
+        reentry::conflict(source, self, facts).is_none()
     }
 
     #[cfg(hibana_profile)]
@@ -343,18 +343,11 @@ impl<const E: usize, const D: usize> ActorImage<E, D> {
 
     const fn lower_actor<const S: usize>(
         &mut self,
-        source: &Source<'_>,
-        scratch: &Scratch<S, E>,
+        ownership @ (query, scratch): (&Query<'_>, &Scratch<S, E>),
         at: At,
         context: &Context<'_>,
     ) -> Result<ActorRef, Error> {
-        let scope = match Query::new(
-            source,
-            scratch.symbols.split_at(scratch.symbol_len).0,
-            &scratch.initial,
-        )
-        .owner(at, context)
-        {
+        let scope = match query.owner(at, context) {
             Evaluation::Atom(Atom::Actor(actor)) => return Ok(ActorRef::actor(actor)),
             Evaluation::Atom(Atom::Initial(key)) => {
                 let Some(index) = scratch.index(key) else {
@@ -371,7 +364,7 @@ impl<const E: usize, const D: usize> ActorImage<E, D> {
             scope,
             arm: Arm::Left,
         });
-        let left = match self.lower_actor(source, scratch, at, &left_context) {
+        let left = match self.lower_actor(ownership, at, &left_context) {
             Ok(reference) => reference,
             Err(error) => return Err(error),
         };
@@ -379,7 +372,7 @@ impl<const E: usize, const D: usize> ActorImage<E, D> {
             scope,
             arm: Arm::Right,
         });
-        let right = match self.lower_actor(source, scratch, at, &right_context) {
+        let right = match self.lower_actor(ownership, at, &right_context) {
             Ok(reference) => reference,
             Err(error) => return Err(error),
         };
@@ -388,37 +381,35 @@ impl<const E: usize, const D: usize> ActorImage<E, D> {
 
     const fn emit<const S: usize>(
         &mut self,
-        root: &Source<'_>,
         source: &Source<'_>,
-        scratch: &Scratch<S, E>,
+        ownership: (&Query<'_>, &Scratch<S, E>),
         cut: usize,
-        context: &Context<'_>,
+        path: &mut [Option<Selection>; E],
     ) -> Result<(), Error> {
         match source {
             Source::Send(message) => {
                 if cut >= E {
                     return Err(error(ErrorKind::Capacity, None));
                 }
+                let context = Context::from_index(path);
                 let sender = match self.lower_actor(
-                    root,
-                    scratch,
+                    ownership,
                     At {
                         key: message.from,
                         cut,
                     },
-                    context,
+                    &context,
                 ) {
                     Ok(actor) => actor,
                     Err(error) => return Err(error),
                 };
                 let receiver = match self.lower_actor(
-                    root,
-                    scratch,
+                    ownership,
                     At {
                         key: message.to,
                         cut,
                     },
-                    context,
+                    &context,
                 ) {
                     Ok(actor) => actor,
                     Err(error) => return Err(error),
@@ -427,10 +418,10 @@ impl<const E: usize, const D: usize> ActorImage<E, D> {
                 Ok(())
             }
             Source::Seq(left, right, _) | Source::Par(left, right, _) => {
-                if let Err(error) = self.emit(root, left, scratch, cut, context) {
+                if let Err(error) = self.emit(left, ownership, cut, path) {
                     return Err(error);
                 }
-                self.emit(root, right, scratch, cut + left.event_count(), context)
+                self.emit(right, ownership, cut + left.event_count(), path)
             }
             Source::Route { left, right, .. } => {
                 let split = cut + left.event_count();
@@ -439,21 +430,39 @@ impl<const E: usize, const D: usize> ActorImage<E, D> {
                     split: split as u16,
                     stop: (split + right.event_count()) as u16,
                 };
-                let left_context = context.select(Selection {
+                path[split] = Some(Selection {
                     scope,
                     arm: Arm::Left,
                 });
-                if let Err(error) = self.emit(root, left, scratch, cut, &left_context) {
-                    return Err(error);
+                let mut result = self.emit(left, ownership, cut, path);
+                if result.is_ok() {
+                    path[split] = Some(Selection {
+                        scope,
+                        arm: Arm::Right,
+                    });
+                    result = self.emit(right, ownership, split, path);
                 }
-                let right_context = context.select(Selection {
-                    scope,
-                    arm: Arm::Right,
-                });
-                self.emit(root, right, scratch, split, &right_context)
+                path[split] = None;
+                result
             }
-            Source::Roll(body, _) => self.emit(root, body, scratch, cut, context),
+            Source::Roll(body, _) => self.emit(body, ownership, cut, path),
         }
+    }
+
+    /// Lower only the complete, validated source facts. Validation is shared
+    /// with the reentry checker and is never repeated during image emission.
+    pub(crate) const fn emit_validated<const S: usize>(
+        &mut self,
+        source: &Source<'_>,
+        scratch: &Scratch<S, E>,
+    ) -> Result<(), Error> {
+        let query = Query::from_facts(source, scratch, scratch.event_len + 1);
+        if let Err(error) = self.emit(source, (&query, scratch), 0, &mut [None; E]) {
+            self.reset();
+            return Err(error);
+        }
+        self.event_len = scratch.event_len;
+        Ok(())
     }
 }
 
@@ -465,19 +474,15 @@ impl<const E: usize, const D: usize> Default for ActorImage<E, D> {
 
 /// Publish only a complete actor image. Source validation and all capacity
 /// failures leave no accepted event or decision visible in the supplied output.
+#[cfg(any(hibana_profile, kani, all(test, hibana_repo_tests)))]
 pub const fn compile_actor_image_into<const S: usize, const E: usize, const D: usize>(
     source: &Source<'_>,
     scratch: &mut Scratch<S, E>,
     image: &mut ActorImage<E, D>,
 ) -> Result<(), Error> {
     image.reset();
-    if let Err(error) = validate(source, scratch) {
+    if let Err(error) = super::validate(source, scratch) {
         return Err(error);
     }
-    if let Err(error) = image.emit(source, source, scratch, 0, &Context::new(&[])) {
-        image.reset();
-        return Err(error);
-    }
-    image.event_len = scratch.event_len;
-    Ok(())
+    image.emit_validated(source, scratch)
 }

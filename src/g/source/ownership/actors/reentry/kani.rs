@@ -43,10 +43,10 @@ fn check_outgoing_return<const RETURNED: bool>() {
         messages[event] = Some(source.message_at(event));
         event += 1;
     }
-    let checker = Checker::new(
+    let checker = Checker::<3>::new(
         &source,
-        &image,
-        (Query::new(&source, &[], &[]), &messages[..count]),
+        (image.event_actors(), &image.choices[..image.choice_len]),
+        (Query::wire(&source), &messages[..count]),
     );
     assert_eq!(
         checker.temporary_departures(
@@ -55,7 +55,8 @@ fn check_outgoing_return<const RETURNED: bool>() {
                 start: 0,
                 key
             },
-            owner,
+            (owner, count),
+            &mut 0,
             &Context::new(&[])
         ),
         Ok(returned)
@@ -299,7 +300,7 @@ fn bounded_predecessors_preserve_every_queried_action<const SHAPE: u8>(floor: us
     let seed: u8 = kani::any();
     let mut actual = [0u8; 2];
     for event in 0..2 {
-        if event >= floor && Checker::<2, 0>::present(source, 0, event, &path) == Ok(true) {
+        if event >= floor && Checker::<2>::present(source, 0, event, &path) == Ok(true) {
             actual[event] = (seed >> (2 * event)) & 3;
         }
     }

@@ -9,13 +9,7 @@ fn compare_all_chains(rows: &RoleImageRef) {
                 rows.lanes().route_commit_range_by_slot(slot, arm).raw(),
                 "slot {slot}, arm {arm}"
             );
-            let borrowed: std::vec::Vec<_> = rows
-                .route_commit_bytes(chain)
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|bytes| PackedEventConflict::from_raw(u16::from_le_bytes(*bytes)))
-                .collect();
+            let borrowed: std::vec::Vec<_> = rows.route_commit_rows(chain).collect();
             let checked: std::vec::Vec<_> = (chain.start()..chain.end())
                 .map(|index| rows.lanes().route_commit_row_at(index))
                 .collect();

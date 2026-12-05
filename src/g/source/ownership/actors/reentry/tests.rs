@@ -1,4 +1,4 @@
-use super::super::super::Message;
+use super::super::super::{Message, validate};
 use super::*;
 
 fn connected<const E: usize>(needed: &mut [u8; E], actors: &[u16; E]) {
@@ -7,7 +7,7 @@ fn connected<const E: usize>(needed: &mut [u8; E], actors: &[u16; E]) {
     let mut seeds = [false; ACTOR_COUNT];
     for event in 0..E {
         if original[event] != 0 {
-            Checker::<E, 0>::join_component(
+            Checker::<E>::join_component(
                 (&mut parents, &mut seeds),
                 ((actors[event] >> 8) as u8, actors[event] as u8),
                 original[event] == 3,
@@ -16,7 +16,7 @@ fn connected<const E: usize>(needed: &mut [u8; E], actors: &[u16; E]) {
     }
     for event in 0..E {
         if original[event] != 0 {
-            let root = Checker::<E, 0>::component_root(&mut parents, (actors[event] >> 8) as u8);
+            let root = Checker::<E>::component_root(&mut parents, (actors[event] >> 8) as u8);
             needed[event] = if seeds[root as usize] { 3 } else { 0 };
         }
     }
@@ -153,7 +153,8 @@ fn merged_branch_summaries_match_explicit_paths_and_preserve_dependency_closure(
                         checker.selected_body(
                             &body,
                             &mut [None; 3],
-                            (Some(owner as u8), Some(255))
+                            (Some(owner as u8), Some(255)),
+                            (0, checker.departure_limit(&body))
                         ),
                         expected,
                         "shape={shape} graph={encoding} conditional={conditional} owner={owner}"
@@ -164,6 +165,77 @@ fn merged_branch_summaries_match_explicit_paths_and_preserve_dependency_closure(
         }
     }
     assert_eq!(cases, 131_072);
+}
+
+#[test]
+fn backward_route_join_resolves_only_demands_observed_by_earlier_actors() {
+    let leaves = core::array::from_fn::<_, 5, _>(|label| {
+        Source::Send(Message {
+            from: EndpointKey {
+                component: 0,
+                role: 4,
+            },
+            to: EndpointKey {
+                component: 0,
+                role: 5,
+            },
+            label: label as u8,
+            payload: Payload::Wire { schema: 0 },
+        })
+    });
+    let ownership_choice = Source::route(&leaves[0], &leaves[1], None);
+    let demand_choice = Source::route(&leaves[3], &leaves[4], None);
+    let tail = Source::seq(&leaves[2], &demand_choice);
+    let source = Source::seq(&ownership_choice, &tail);
+    let ownership_scope = Scope {
+        start: 0,
+        split: 1,
+        stop: 2,
+    };
+    let demand_scope = Scope {
+        start: 3,
+        split: 4,
+        stop: 5,
+    };
+    let image = ActorImage::<5, 1>::causal_fixture(
+        &[[4, 5], [4, 5], [256, 5], [0, 5], [1, 5]],
+        &[(ownership_scope, [0, 2])],
+    );
+    let messages = wire_events::<5>(&source);
+    let checker = Checker::wire_fixture(&source, &image, &messages);
+    let seeds = [0, 0, 0, 1, 1];
+
+    // With the earlier owner unresolved, one completion must propagate the
+    // left arm's demand through event 2. It is too early to merge the arms.
+    let mut unresolved = seeds;
+    let initial = Context::new(&[]);
+    assert_eq!(
+        checker.close_dependencies(&source, 0, &mut unresolved, &initial),
+        Err(demand_scope)
+    );
+
+    let fixed_owner = initial.select(Selection {
+        scope: ownership_scope,
+        arm: Arm::Right,
+    });
+    let mut merged = seeds;
+    assert_eq!(
+        checker.close_dependencies(&source, 0, &mut merged, &fixed_owner),
+        Ok(())
+    );
+    assert_eq!(merged, seeds);
+    for arm in [Arm::Left, Arm::Right] {
+        let mut selected = seeds;
+        let path = fixed_owner.select(Selection {
+            scope: demand_scope,
+            arm,
+        });
+        assert_eq!(
+            checker.close_dependencies(&source, 0, &mut selected, &path),
+            Ok(())
+        );
+        assert_eq!(merged, selected);
+    }
 }
 
 #[test]
@@ -373,7 +445,11 @@ fn only_a_resource_used_by_the_return_can_obstruct_a_fresh_visit() {
                     &[[0, 3], [2, 3], [0, 1], [3, target as u16], [1, 0]],
                     &[],
                 );
-                let checker = Checker::new(&root, &image, (Query::new(&root, &[], &[]), &messages));
+                let checker = Checker::<5>::new(
+                    &root,
+                    (image.event_actors(), &image.choices[..image.choice_len]),
+                    (Query::wire(&root), &messages),
+                );
                 assert_eq!(
                     checker.temporary_departures(
                         &Body {
@@ -381,7 +457,8 @@ fn only_a_resource_used_by_the_return_can_obstruct_a_fresh_visit() {
                             start: 0,
                             key: resource
                         },
-                        0,
+                        (0, root.event_count()),
+                        &mut 0,
                         &Context::new(&[])
                     ),
                     Ok(!(kind != 0 && sequential && target != 4)),
@@ -389,6 +466,139 @@ fn only_a_resource_used_by_the_return_can_obstruct_a_fresh_visit() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn both_arms_check_only_their_outgoing_seeds() {
+    let control = |role| EndpointKey { component: 0, role };
+    let resource = control(10);
+    let outgoing = control(20);
+    let message = |from, to, label, payload| {
+        Source::Send(Message {
+            from,
+            to,
+            label,
+            payload,
+        })
+    };
+    let left = message(control(0), control(1), 0, Payload::Endpoint(outgoing));
+    let right = message(control(2), control(1), 1, Payload::Endpoint(outgoing));
+    let body = Source::route(&left, &right, None);
+    let leave = message(control(0), control(1), 2, Payload::Endpoint(resource));
+    let use_outgoing = message(outgoing, control(1), 3, Payload::Wire { schema: 0 });
+    let restore = message(control(1), control(0), 4, Payload::Endpoint(resource));
+    let finish = Source::seq(&use_outgoing, &restore);
+    let absence = Source::seq(&leave, &finish);
+    let root = Source::seq(&body, &absence);
+    let messages = core::array::from_fn::<_, 5, _>(|event| Some(root.message_at(event)));
+    let scope = Scope {
+        start: 0,
+        split: 1,
+        stop: 2,
+    };
+    let body = Body {
+        source: &body,
+        start: 0,
+        key: resource,
+    };
+    let empty = Context::new(&[]);
+    for (sender, combined) in [(0, true), (2, false)] {
+        let image =
+            ActorImage::<5, 0>::causal_fixture(&[[0, 1], [sender, 1], [0, 1], [1, 1], [1, 0]], &[]);
+        let checker = Checker::<5>::new(
+            &root,
+            (image.event_actors(), &image.choices[..image.choice_len]),
+            (Query::wire(&root), &messages),
+        );
+        for (arm, expected) in [(Arm::Left, true), (Arm::Right, sender == 0)] {
+            let path = empty.select(Selection { scope, arm });
+            assert_eq!(
+                checker.temporary_departures(&body, (0, 5), &mut 0, &path),
+                Ok(expected)
+            );
+        }
+        assert_eq!(
+            checker.temporary_departures(&body, (0, 5), &mut 0, &empty),
+            Ok(combined)
+        );
+    }
+}
+
+#[test]
+fn refining_a_later_departure_reuses_the_empty_prefix() {
+    let control = |role| EndpointKey { component: 0, role };
+    let resource = control(10);
+    let outgoing = control(20);
+    let message = |from, to, label, payload| {
+        Source::Send(Message {
+            from,
+            to,
+            label,
+            payload,
+        })
+    };
+    let use_resource = message(resource, control(3), 0, Payload::Wire { schema: 0 });
+    let give_other = message(control(2), control(3), 1, Payload::Endpoint(outgoing));
+    let body = Source::par(&use_resource, &give_other);
+    let leave = message(control(0), control(1), 2, Payload::Endpoint(resource));
+    let restore = message(control(1), control(0), 3, Payload::Endpoint(resource));
+    let use_outgoing = message(outgoing, control(1), 4, Payload::Wire { schema: 0 });
+    let short_loan = Source::seq(&leave, &restore);
+    let obstructed_return = Source::seq(&use_outgoing, &restore);
+    let obstructed_loan = Source::seq(&leave, &obstructed_return);
+    let later = Source::route(&obstructed_loan, &short_loan, None);
+    let suffix = Source::seq(&short_loan, &later);
+    let root = Source::seq(&body, &suffix);
+    let messages = core::array::from_fn::<_, 9, _>(|event| Some(root.message_at(event)));
+    let image = ActorImage::<9, 0>::causal_fixture(
+        &[
+            [0, 3],
+            [2, 3],
+            [0, 1],
+            [1, 0],
+            [0, 1],
+            [3, 1],
+            [1, 0],
+            [0, 1],
+            [1, 0],
+        ],
+        &[],
+    );
+    let checker = Checker::<9>::new(
+        &root,
+        (image.event_actors(), &image.choices[..image.choice_len]),
+        (Query::wire(&root), &messages),
+    );
+    let scope = Scope {
+        start: 4,
+        split: 7,
+        stop: 9,
+    };
+    let body = Body {
+        source: &body,
+        start: 0,
+        key: resource,
+    };
+    let empty = Context::new(&[]);
+    let mut floor = 0;
+    assert_eq!(
+        checker.temporary_departures(&body, (0, 9), &mut floor, &empty),
+        Err(scope)
+    );
+    assert_eq!(floor, 4);
+    for (arm, expected, end) in [(Arm::Left, false, 4), (Arm::Right, true, 9)] {
+        let path = empty.select(Selection { scope, arm });
+        let mut resume = floor;
+        assert_eq!(
+            checker.temporary_departures(&body, (0, 9), &mut resume, &path),
+            Ok(expected)
+        );
+        assert_eq!(
+            checker.temporary_departures(&body, (0, 9), &mut 0, &path),
+            Ok(expected)
+        );
+        assert_eq!(resume, end);
     }
 }
 
@@ -440,7 +650,11 @@ fn transfer_index_preserves_every_candidate_and_conditional_return() {
         let root = Source::seq(&left, &right);
         let messages = core::array::from_fn::<_, 6, _>(|event| Some(root.message_at(event)));
         let image = ActorImage::<6, 0>::causal_fixture(&bindings, &[]);
-        let checker = Checker::new(&root, &image, (Query::new(&root, &[], &[]), &messages));
+        let checker = Checker::<6>::new(
+            &root,
+            (image.event_actors(), &image.choices[..image.choice_len]),
+            (Query::wire(&root), &messages),
+        );
         for cut in 0..=6 {
             let expected = (cut..6)
                 .filter(|&event| matches!(root.message_at(event).payload, Payload::Endpoint(_)))
@@ -455,6 +669,17 @@ fn transfer_index_preserves_every_candidate_and_conditional_return() {
             }
             assert_eq!(indexed, expected);
             for key in keys {
+                for end in cut..6 {
+                    let present = (cut..=end).any(|event| {
+                        matches!(root.message_at(event).payload,
+                            Payload::Endpoint(payload) if payload.same(key))
+                            && (event == end || root.before(event, end))
+                    });
+                    assert_eq!(
+                        checker.uses_before_return(key, (cut, end), &Context::new(&[])),
+                        present
+                    );
+                }
                 let expected = expected
                     .iter()
                     .copied()
@@ -463,14 +688,17 @@ fn transfer_index_preserves_every_candidate_and_conditional_return() {
                         Payload::Endpoint(payload) if payload.same(key))
                     })
                     .collect::<std::vec::Vec<_>>();
-                let mut indexed = std::vec::Vec::new();
-                let mut event = checker.key_transfers_from(key, cut);
-                while event < 6 {
-                    indexed.push(event);
-                    let next = checker.next_key_transfer[event] as usize;
-                    assert!(next > event);
-                    event = next;
-                }
+                let role = key.role as usize;
+                let first = checker.first_role_transfer(role, cut);
+                let stop = checker.transfer_offsets[role + 1];
+                let indexed = checker.transfer_events[first..stop]
+                    .iter()
+                    .map(|&event| event as usize)
+                    .filter(|&event| {
+                        matches!(root.message_at(event).payload,
+                            Payload::Endpoint(payload) if payload.same(key))
+                    })
+                    .collect::<std::vec::Vec<_>>();
                 assert_eq!(indexed, expected);
             }
         }
@@ -492,34 +720,51 @@ fn transfer_index_preserves_every_candidate_and_conditional_return() {
                 choice /= 3;
             }
             let path = Context::new(&selections);
-            for departure in 0..6 {
-                for key in keys {
-                    for owner in 0..3 {
-                        let mut expected = Ok(None);
-                        for (event, binding) in bindings.iter().enumerate().skip(departure + 1) {
-                            if binding[1] != owner as u16 {
-                                continue;
+            for key in keys {
+                let present = (0..6).any(|event| {
+                    matches!(root.message_at(event).payload,
+                        Payload::Endpoint(payload) if payload.same(key))
+                        && (event == 5 || root.before(event, 5))
+                        && !selections.iter().any(|selection| {
+                            let Scope { start, split, stop } = selection.scope;
+                            let event = event as u16;
+                            match selection.arm {
+                                Arm::Left => split <= event && event < stop,
+                                Arm::Right => start <= event && event < split,
                             }
-                            match checker.transfer(event, key, &path) {
-                                Ok(Some((_, receiver))) if receiver == owner => {
-                                    expected = Ok(Some(event));
-                                    break;
-                                }
-                                Ok(_) => (),
-                                Err(scope) => {
-                                    expected = Err(scope);
-                                    break;
-                                }
+                        })
+                });
+                assert_eq!(checker.uses_before_return(key, (0, 5), &path), present);
+            }
+            for departure in 0..6 {
+                let Payload::Endpoint(key) = root.message_at(departure).payload else {
+                    continue;
+                };
+                for owner in 0..3 {
+                    let mut expected = Ok(None);
+                    for (event, binding) in bindings.iter().enumerate().skip(departure + 1) {
+                        if binding[1] != owner as u16 {
+                            continue;
+                        }
+                        match checker.transfer(event, key, &path) {
+                            Ok(Transfer::Selected { receiver, .. }) if receiver == owner => {
+                                expected = Ok(Some(event));
+                                break;
+                            }
+                            Ok(_) => (),
+                            Err(scope) => {
+                                expected = Err(scope);
+                                break;
                             }
                         }
-                        assert_eq!(checker.return_after(key, departure, owner, &path), expected);
-                        compared += 1;
                     }
+                    assert_eq!(checker.return_after(departure, owner, &path), expected);
+                    compared += 1;
                 }
             }
         }
     }
-    assert_eq!(compared, 236_196);
+    assert_eq!(compared, 78_732);
 }
 
 #[test]
@@ -542,7 +787,7 @@ fn a_conditional_return_receiver_still_requires_its_actual_choice() {
             payload,
         })
     };
-    let prefix = send(Payload::Wire { schema: 0 });
+    let prefix = send(Payload::Endpoint(key));
     let returned = send(Payload::Endpoint(key));
     let source = Source::seq(&prefix, &returned);
     let scope = Scope {
@@ -552,21 +797,118 @@ fn a_conditional_return_receiver_still_requires_its_actual_choice() {
     };
     let image = ActorImage::<2, 1>::causal_fixture(&[[0, 1], [0, 256]], &[(scope, [0, 255])]);
     let messages = [Some(source.message_at(0)), Some(source.message_at(1))];
-    let checker = Checker::new(&source, &image, (Query::new(&source, &[], &[]), &messages));
-    assert_eq!(
-        checker.return_after(key, 0, 0, &Context::new(&[])),
-        Err(scope)
+    let checker = Checker::<2>::new(
+        &source,
+        (image.event_actors(), &image.choices[..image.choice_len]),
+        (Query::wire(&source), &messages),
     );
+    assert_eq!(checker.return_after(0, 0, &Context::new(&[])), Err(scope));
     for (arm, receiver) in [(Arm::Left, 0), (Arm::Right, 255)] {
         let choices = [Selection { scope, arm }];
         let path = Context::new(&choices);
         for owner in [0, 255] {
             assert_eq!(
-                checker.return_after(key, 0, owner, &path),
+                checker.return_after(0, owner, &path),
                 Ok((owner == receiver).then_some(1))
             );
         }
     }
+}
+
+#[test]
+fn a_known_return_receiver_does_not_need_the_sender_choice() {
+    let key = EndpointKey {
+        component: 0,
+        role: 10,
+    };
+    let message = Message {
+        from: EndpointKey {
+            component: 0,
+            role: 0,
+        },
+        to: EndpointKey {
+            component: 0,
+            role: 1,
+        },
+        label: 0,
+        payload: Payload::Endpoint(key),
+    };
+    let transfer = Source::Send(message);
+    let source = Source::seq(&transfer, &transfer);
+    let scope = Scope {
+        start: 10,
+        split: 11,
+        stop: 12,
+    };
+    let image = ActorImage::<2, 1>::causal_fixture(&[[0, 1], [256, 0]], &[(scope, [1, 2])]);
+    let messages = [Some(message); 2];
+    let checker = Checker::<2>::new(
+        &source,
+        (image.event_actors(), &image.choices[..image.choice_len]),
+        (Query::wire(&source), &messages),
+    );
+    let path = Context::new(&[]);
+    assert!(matches!(checker.transfer(1, key, &path), Err(unknown) if unknown == scope));
+    assert_eq!(checker.return_after(0, 0, &path), Ok(Some(1)));
+}
+
+#[test]
+fn a_proven_permanent_guard_does_not_wait_for_optional_guards_or_returns() {
+    let key = |role| EndpointKey { component: 0, role };
+    let send = |from, to, payload| {
+        Source::Send(Message {
+            from: key(from),
+            to: key(to),
+            label: 0,
+            payload,
+        })
+    };
+    let wire = Payload::Wire { schema: 0 };
+    let first_use = send(11, 0, wire);
+    let second_use = send(12, 0, wire);
+    let resource_use = send(10, 1, wire);
+    let uses = Source::seq(&second_use, &resource_use);
+    let body = Source::seq(&first_use, &uses);
+    let optional_guard = send(1, 2, Payload::Endpoint(key(11)));
+    let restored = send(2, 1, Payload::Endpoint(key(11)));
+    let with_guard = Source::seq(&optional_guard, &restored);
+    let without_guard = send(1, 2, wire);
+    let optional_guard = Source::route(&with_guard, &without_guard, None);
+    let permanent_guard = send(1, 0, Payload::Endpoint(key(12)));
+    let departure = send(0, 2, Payload::Endpoint(key(10)));
+    let departures = Source::seq(&permanent_guard, &departure);
+    let returned = send(2, 0, Payload::Endpoint(key(10)));
+    let without_return = send(2, 0, wire);
+    let optional_return = Source::route(&returned, &without_return, None);
+    let suffix = Source::seq(&departures, &optional_return);
+    let continuation = Source::seq(&optional_guard, &suffix);
+    let source = Source::seq(&body, &continuation);
+    let mut facts = Scratch::<8, 10>::new();
+    let mut image = ActorImage::<10, 10>::new();
+    super::super::compile_actor_image_into(&source, &mut facts, &mut image).unwrap();
+    let checker = Checker::<10>::new(
+        &source,
+        (image.event_actors(), &image.choices[..image.choice_len]),
+        (
+            Query::from_facts(&source, &facts, facts.event_len + 1),
+            &facts.events[..facts.event_len],
+        ),
+    );
+    let path = Context::new(&[]);
+    assert!(checker.return_after(7, 0, &path).is_err());
+    assert_eq!(
+        checker.guarded_departures(
+            &Body {
+                source: &body,
+                start: 0,
+                key: key(10),
+            },
+            0,
+            1,
+            &path,
+        ),
+        Ok(true)
+    );
 }
 
 fn pair<'a>(left: &'a Source<'a>, right: &'a Source<'a>, shape: u8) -> Source<'a> {
@@ -602,11 +944,11 @@ fn indexed_branch_exploration_preserves_given_choices_and_checks_both_unknown_ar
     let mut facts = Scratch::<8, 8>::new();
     let mut image = ActorImage::<8, 8>::new();
     super::super::compile_actor_image_into(&root, &mut facts, &mut image).unwrap();
-    let checker = Checker::new(
+    let checker = Checker::<8>::new(
         &root,
-        &image,
+        (image.event_actors(), &image.choices[..image.choice_len]),
         (
-            Query::new(&root, &facts.symbols[..facts.symbol_len], &facts.initial),
+            Query::from_facts(&root, &facts, 0),
             &facts.events[..facts.event_len],
         ),
     );
@@ -620,21 +962,30 @@ fn indexed_branch_exploration_preserves_given_choices_and_checks_both_unknown_ar
         split: 4,
         stop: 6,
     };
-    for (arm, expected) in [(Arm::Left, true), (Arm::Right, false)] {
-        let selections = [Selection { scope, arm }];
-        assert_eq!(checker.body(&body, &Context::new(&selections)), expected);
+    let mut selections = [None; 8];
+    for (arm, expected) in [
+        (Some(Arm::Left), true),
+        (Some(Arm::Right), false),
+        (None, false),
+        (Some(Arm::Left), true),
+    ] {
+        selections[usize::from(scope.split)] = arm;
+        let original = selections;
+        assert_eq!(
+            checker.selected_body(
+                &body,
+                &mut selections,
+                (None, None),
+                (0, checker.departure_limit(&body)),
+            ),
+            expected
+        );
+        assert_eq!(selections, original);
     }
-    assert!(!checker.body(&body, &Context::new(&[])));
-    // Reusing the same checker must not retain a branch chosen by a prior run.
-    let selections = [Selection {
-        scope,
-        arm: Arm::Left,
-    }];
-    assert!(checker.body(&body, &Context::new(&selections)));
 }
 
 #[test]
-fn indexed_presence_matches_source_traversal_with_unresolved_and_excluded_routes() {
+fn indexed_presence_and_order_match_source_traversal() {
     let leaves = core::array::from_fn::<_, 4, _>(|label| {
         Source::Send(Message {
             from: EndpointKey {
@@ -677,6 +1028,11 @@ fn indexed_presence_matches_source_traversal_with_unresolved_and_excluded_routes
                 let image = ActorImage::<4, 0>::causal_fixture(&[[0, 1]; 4], &[]);
                 let messages = wire_events::<4>(&root);
                 let checker = Checker::wire_fixture(&root, &image, &messages);
+                for first in 0..4 {
+                    for second in 0..4 {
+                        assert_eq!(checker.before(first, second), root.before(first, second));
+                    }
+                }
                 for choices in 0..27 {
                     let mut word = choices;
                     let mut selections = std::vec::Vec::new();
@@ -698,7 +1054,7 @@ fn indexed_presence_matches_source_traversal_with_unresolved_and_excluded_routes
                     for event in 0..4 {
                         assert_eq!(
                             checker.present_at(event, &path),
-                            Checker::<4, 0>::present(&root, 0, event, &path)
+                            Checker::<4>::present(&root, 0, event, &path)
                         );
                         compared += 1;
                     }
@@ -747,11 +1103,39 @@ fn subtree_closure_preserves_global_offsets_and_ignores_its_external_prefix() {
                 arm,
             }];
             let path = Context::new(&selections);
+            for last in 2..4 {
+                if Checker::<4>::present(&root, 0, last, &path) != Ok(true) {
+                    continue;
+                }
+                for first in 2..=last {
+                    let (window, start) = checker.return_window(first, last);
+                    let mut full = [0; 4];
+                    full[last] = 2;
+                    let mut local = full;
+                    assert_eq!(
+                        checker.dependency_prefix(
+                            &root,
+                            (0, first, last + 1, last),
+                            &mut full,
+                            &mut [0; ACTOR_WORDS],
+                            &path,
+                        ),
+                        checker.dependency_prefix(
+                            window,
+                            (start, first, last + 1, last),
+                            &mut local,
+                            &mut [0; ACTOR_WORDS],
+                            &path,
+                        ),
+                    );
+                    assert_eq!(local, full);
+                }
+            }
             for seed in 0u8..16 {
                 for floor in 2..=4 {
                     let mut actual = [0u8; 4];
                     for (event, bits) in actual.iter_mut().enumerate().skip(floor) {
-                        if Checker::<4, 0>::present(&body, 2, event, &path) == Ok(true) {
+                        if Checker::<4>::present(&body, 2, event, &path) == Ok(true) {
                             *bits = (seed >> (2 * (event - 2))) & 3;
                         }
                     }
@@ -900,10 +1284,10 @@ fn an_empty_outgoing_seed_set_still_checks_the_resource_return() {
             &[[0, 3], [0, 1], [1, 0]][..root.event_count()],
             &[],
         );
-        let checker = Checker::new(
+        let checker = Checker::<3>::new(
             &root,
-            &image,
-            (Query::new(&root, &[], &[]), &messages[..root.event_count()]),
+            (image.event_actors(), &image.choices[..image.choice_len]),
+            (Query::wire(&root), &messages[..root.event_count()]),
         );
         assert_eq!(
             checker.temporary_departures(
@@ -912,11 +1296,178 @@ fn an_empty_outgoing_seed_set_still_checks_the_resource_return() {
                     start: 0,
                     key
                 },
-                0,
+                (0, root.event_count()),
+                &mut 0,
                 &Context::new(&[])
             ),
             Ok(returns)
         );
+    }
+}
+
+#[test]
+fn checked_owner_queries_keep_the_selected_holders_inside_and_after_a_roll() {
+    let control = |role| EndpointKey { component: 0, role };
+    let key = EndpointKey {
+        component: 1,
+        role: 10,
+    };
+    let transfer = |from, to| {
+        Source::Send(Message {
+            from: control(from),
+            to: control(to),
+            label: 1,
+            payload: Payload::Endpoint(key),
+        })
+    };
+    let issued = transfer(0, 1);
+    let left_out = transfer(1, 2);
+    let left_back = transfer(2, 1);
+    let right_out = transfer(1, 3);
+    let right_back = transfer(3, 1);
+    let left = Source::seq(&left_out, &left_back);
+    let right = Source::seq(&right_out, &right_back);
+    let choice = Source::route(&left, &right, None);
+    let repeated = Source::roll(&choice);
+    let prefix = Source::seq(&issued, &repeated);
+    let loan = transfer(1, 4);
+    let source = Source::seq(&prefix, &loan);
+    let mut facts = Scratch::<8, 6>::new();
+    validate(&source, &mut facts).unwrap();
+    let checked = Query::from_facts(&source, &facts, facts.event_len + 1);
+    let reference = Query::from_facts(&source, &facts, 0);
+    let scope = Scope {
+        start: 1,
+        split: 3,
+        stop: 5,
+    };
+    for (arm, inside, borrower) in [(Arm::Left, 2, 2), (Arm::Right, 4, 3)] {
+        let selections = [Selection { scope, arm }];
+        let path = Context::new(&selections);
+        for cut in 0..=source.event_count() {
+            let at = At { key, cut };
+            let (Evaluation::Atom(Atom::Actor(actual)), Evaluation::Atom(Atom::Actor(expected))) =
+                (checked.owner(at, &path), reference.owner(at, &path))
+            else {
+                panic!("no selected owner for {arm:?} at {cut}");
+            };
+            assert_eq!(actual, expected);
+            if cut == inside {
+                assert_eq!(actual, borrower);
+            }
+        }
+    }
+    assert!(matches!(
+        checked.owner(At { key, cut: 5 }, &Context::new(&[])),
+        Evaluation::Atom(Atom::Actor(1))
+    ));
+    let unreturned = Source::roll(&left_out);
+    let invalid = Source::seq(&issued, &unreturned);
+    assert_eq!(
+        validate(&invalid, &mut facts),
+        Err(super::super::error(
+            super::super::ErrorKind::RollChangesOwner,
+            Some(key)
+        ))
+    );
+}
+
+#[test]
+fn projected_transfer_receivers_merge_only_the_same_physical_owner() {
+    let control = |role| EndpointKey { component: 0, role };
+    let resource = EndpointKey {
+        component: 1,
+        role: 10,
+    };
+    let carrier = EndpointKey {
+        component: 2,
+        role: 11,
+    };
+    let transfer = |from, to, resource, label| {
+        Source::Send(Message {
+            from,
+            to,
+            label,
+            payload: Payload::Endpoint(resource),
+        })
+    };
+    let lend = transfer(control(1), control(2), carrier, 1);
+    let left = transfer(control(0), carrier, resource, 2);
+    let restore = transfer(control(2), control(1), carrier, 4);
+    for direct in [2, 3] {
+        let right = transfer(control(0), control(direct), resource, 3);
+        let choice = Source::route(&left, &right, None);
+        let suffix = Source::seq(&choice, &restore);
+        let root = Source::seq(&lend, &suffix);
+        let mut facts = Scratch::<8, 4>::new();
+        let mut image = ActorImage::<4, 4>::new();
+        super::super::compile_actor_image_into(&root, &mut facts, &mut image).unwrap();
+        let reference = Query::from_facts(&root, &facts, facts.event_len + 1);
+        let checked = Query::from_facts(&root, &facts, facts.event_len + 1)
+            .with_projected_actors(image.event_actors());
+        let scope = Scope {
+            start: 1,
+            split: 2,
+            stop: 3,
+        };
+        for cut in [3, 4] {
+            let at = At { key: resource, cut };
+            assert!(
+                matches!(reference.owner(at, &Context::new(&[])), Evaluation::Choice(found) if found == scope)
+            );
+            match checked.owner(at, &Context::new(&[])) {
+                Evaluation::Atom(Atom::Actor(found)) => assert_eq!((found, direct), (2, 2)),
+                Evaluation::Choice(found) => assert_eq!((found, direct), (scope, 3)),
+                _ => panic!("expected a physical owner or a choice"),
+            }
+            for (arm, actor) in [(Arm::Left, 2), (Arm::Right, direct)] {
+                let selection = [Selection { scope, arm }];
+                let context = Context::new(&selection);
+                assert!(
+                    matches!(reference.owner(at, &context), Evaluation::Atom(Atom::Actor(found)) if found == actor)
+                );
+                assert!(
+                    matches!(checked.owner(at, &context), Evaluation::Atom(Atom::Actor(found)) if found == actor)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn reentry_inspects_a_resource_only_when_it_can_depart_after_the_roll() {
+    let control = |role| EndpointKey { component: 0, role };
+    let resource = EndpointKey {
+        component: 1,
+        role: 10,
+    };
+    let sibling = EndpointKey {
+        component: 2,
+        role: 10,
+    };
+    let message = |from, to, label, payload| {
+        Source::Send(Message {
+            from,
+            to,
+            label,
+            payload,
+        })
+    };
+    let issued = message(control(0), control(1), 0, Payload::Endpoint(resource));
+    let work = message(control(3), resource, 1, Payload::Wire { schema: 0 });
+    let roll = Source::roll(&work);
+    let prefix = Source::seq(&issued, &roll);
+    let other = message(control(1), control(4), 2, Payload::Endpoint(sibling));
+    let own = message(control(1), control(4), 3, Payload::Endpoint(resource));
+    for (source, expected) in [
+        (prefix, None),
+        (Source::seq(&prefix, &other), None),
+        (Source::seq(&prefix, &own), Some((1, resource))),
+    ] {
+        let mut facts = Scratch::<8, 3>::new();
+        let mut image = ActorImage::<3, 0>::new();
+        super::super::super::compile_actor_image_into(&source, &mut facts, &mut image).unwrap();
+        assert_eq!(conflict(&source, &image, &facts), expected);
     }
 }
 
@@ -956,11 +1507,11 @@ fn every_small_restoring_trace_matches_the_explicit_departure_check() {
         let mut facts = Scratch::<8, 8>::new();
         let mut image = ActorImage::<8, 8>::new();
         super::super::compile_actor_image_into(&root, &mut facts, &mut image).unwrap();
-        let checker = Checker::new(
+        let checker = Checker::<8>::new(
             &root,
-            &image,
+            (image.event_actors(), &image.choices[..image.choice_len]),
             (
-                Query::new(&root, &facts.symbols[..facts.symbol_len], &facts.initial),
+                Query::from_facts(&root, &facts, 0),
                 &facts.events[..facts.event_len],
             ),
         );
@@ -972,8 +1523,19 @@ fn every_small_restoring_trace_matches_the_explicit_departure_check() {
         let path = Context::new(&[]);
         assert_eq!(checker.owner(key, 0, &path), Ok(0));
         assert_eq!(checker.owner(key, root.event_count(), &path), Ok(0));
-        assert_eq!(checker.temporary_departures(&body, 0, &path), Ok(true));
-        assert_eq!(checker.run(&body, &path, &mut (None, None)), Ok(true));
+        assert_eq!(
+            checker.temporary_departures(&body, (0, root.event_count()), &mut 0, &path),
+            Ok(true)
+        );
+        assert_eq!(
+            checker.run(
+                &body,
+                &path,
+                &mut (None, None),
+                (&mut 0, checker.departure_limit(&body)),
+            ),
+            Ok(true)
+        );
         compared += 1;
     }
     assert_eq!(compared, 63);
@@ -1012,11 +1574,11 @@ fn a_different_component_with_the_same_role_still_needs_fresh_permission() {
     let mut facts = Scratch::<8, 8>::new();
     let mut image = ActorImage::<8, 8>::new();
     super::super::compile_actor_image_into(&root, &mut facts, &mut image).unwrap();
-    let checker = Checker::new(
+    let checker = Checker::<8>::new(
         &root,
-        &image,
+        (image.event_actors(), &image.choices[..image.choice_len]),
         (
-            Query::new(&root, &facts.symbols[..facts.symbol_len], &facts.initial),
+            Query::from_facts(&root, &facts, 0),
             &facts.events[..facts.event_len],
         ),
     );
@@ -1026,10 +1588,25 @@ fn a_different_component_with_the_same_role_still_needs_fresh_permission() {
         key,
     };
     let path = Context::new(&[]);
+    assert!(checker.uses_before_return(key, (2, 2), &path)); // Sender.
+    assert!(checker.uses_before_return(control(4), (2, 2), &path)); // Receiver.
+    assert!(!checker.uses_before_return(other, (2, 2), &path));
+    assert!(checker.uses_before_return(other, (4, 4), &path));
     assert_eq!(checker.owner(key, 0, &path), Ok(0));
     assert_eq!(checker.owner(key, root.event_count(), &path), Ok(0));
-    assert_eq!(checker.temporary_departures(&body, 0, &path), Ok(false));
-    assert_eq!(checker.run(&body, &path, &mut (None, None)), Ok(false));
+    assert_eq!(
+        checker.temporary_departures(&body, (0, root.event_count()), &mut 0, &path),
+        Ok(false)
+    );
+    assert_eq!(
+        checker.run(
+            &body,
+            &path,
+            &mut (None, None),
+            (&mut 0, checker.departure_limit(&body)),
+        ),
+        Ok(false)
+    );
 }
 
 #[test]
@@ -1116,8 +1693,8 @@ fn bounded_closure_matches_all_prior_action_edges_across_mixed_shapes() {
                         let path = Context::new(&selections);
                         for first in 0..4 {
                             for second in first..4 {
-                                if Checker::<4, 2>::present(&root, 0, first, &path) != Ok(true)
-                                    || Checker::<4, 2>::present(&root, 0, second, &path) != Ok(true)
+                                if Checker::<4>::present(&root, 0, first, &path) != Ok(true)
+                                    || Checker::<4>::present(&root, 0, second, &path) != Ok(true)
                                 {
                                     continue;
                                 }
@@ -1156,8 +1733,7 @@ fn bounded_closure_matches_all_prior_action_edges_across_mixed_shapes() {
                                 let mut actual = [0u8; 4];
                                 for (event, bits) in actual.iter_mut().enumerate() {
                                     if event >= floor
-                                        && Checker::<4, 2>::present(&root, 0, event, &path)
-                                            == Ok(true)
+                                        && Checker::<4>::present(&root, 0, event, &path) == Ok(true)
                                     {
                                         *bits = ((seed >> (2 * event)) & 3) as u8;
                                     }
@@ -1169,6 +1745,20 @@ fn bounded_closure_matches_all_prior_action_edges_across_mixed_shapes() {
                                     &mut reference,
                                     &path,
                                 );
+                                if let Some(at) = actual.iter().position(|&bits| bits != 0)
+                                    && actual[at + 1..].iter().all(|&bits| bits == 0)
+                                {
+                                    let mut single = actual;
+                                    let result = checker.dependency_prefix(
+                                        &root,
+                                        (0, floor, at + 1, at),
+                                        &mut single,
+                                        &mut [0; ACTOR_WORDS],
+                                        &path,
+                                    );
+                                    assert_eq!(result, expected);
+                                    assert_eq!(single[floor..], reference[floor..]);
+                                }
                                 let observed = checker.close_dependencies_after(
                                     &root,
                                     0,
@@ -1197,6 +1787,7 @@ fn bounded_closure_matches_all_prior_action_edges_across_mixed_shapes() {
                                                             == Ok(actor)
                                                 })
                                         });
+                                        let mut seeds = actual;
                                         assert_eq!(
                                             checker.permitted_origins(
                                                 &Body {
@@ -1205,7 +1796,7 @@ fn bounded_closure_matches_all_prior_action_edges_across_mixed_shapes() {
                                                     key
                                                 },
                                                 owner,
-                                                actual,
+                                                &mut seeds,
                                                 &path,
                                             ),
                                             Ok(expected),

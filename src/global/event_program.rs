@@ -207,9 +207,7 @@ impl LocalEventProgram {
 
     #[inline(always)]
     pub(crate) fn route_scope_slot(&self, scope_id: ScopeId) -> Option<usize> {
-        if scope_id.is_none() || !matches!(scope_id.kind(), Some(ScopeKind::Route)) {
-            return None;
-        }
+        // The validated index ends at or before the first non-route ID.
         self.rows().route_scope_slot(scope_id)
     }
 
@@ -237,7 +235,12 @@ impl LocalEventProgram {
     #[inline(always)]
     pub(crate) fn route_scope_reentry(&self, scope_id: ScopeId) -> bool {
         self.route_scope_slot(scope_id)
-            .is_some_and(|slot| self.rows().route_scope_reentry_by_slot(slot))
+            .is_some_and(|slot| self.route_scope_reentry_by_slot(slot))
+    }
+
+    #[inline(always)]
+    pub(crate) fn route_scope_reentry_by_slot(&self, slot: usize) -> bool {
+        self.rows().route_scope_reentry_by_slot(slot)
     }
 
     #[inline(always)]
@@ -456,8 +459,11 @@ impl LocalEventProgram {
         self.rows().route_commit_range_by_slot(slot, arm)
     }
 
-    pub(crate) fn route_commit_bytes(&self, range: PackedLaneRange) -> &'static [u8] {
-        self.rows().route_commit_bytes(range)
+    pub(crate) fn route_commit_rows(
+        &self,
+        range: PackedLaneRange,
+    ) -> impl DoubleEndedIterator<Item = PackedEventConflict> + ExactSizeIterator + use<> {
+        self.rows().route_commit_rows(range)
     }
 
     #[inline(always)]

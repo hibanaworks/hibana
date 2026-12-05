@@ -100,7 +100,6 @@ impl EventCursor {
                 (index, conditional_view),
                 blocked,
                 borrowed,
-                conflict,
                 &mut choices,
             )
         })
@@ -111,7 +110,6 @@ impl EventCursor {
         target: (usize, Option<u8>),
         blocked: (u8, Option<u8>),
         borrowed: OperationBorrow<'_>,
-        conflict: PackedEventConflict,
         selected: &mut dyn FnMut(ScopeId) -> Option<u8>,
     ) -> EventAdmissionError {
         let (index, conditional_view) = target;
@@ -172,13 +170,14 @@ impl EventCursor {
                 self.program_ref()
                     .source_precedes(before.dense_ordinal(), after.dense_ordinal())
             };
-            if precedes && self.event_actor_is_local(prior, selected) != Some(false) {
-                match self.event_conflict_row_admission_with_preview(
+            if precedes {
+                match self.visit_conflict_admission(
                     self.machine().event_conflict_for_index(prior),
-                    conflict,
                     selected,
                 ) {
-                    super::ConflictAdmission::Allowed => {
+                    super::ConflictAdmission::Allowed
+                        if self.event_actor_is_local(prior, selected) != Some(false) =>
+                    {
                         if uses_caller {
                             return EventAdmissionError::PredecessorPending;
                         }
@@ -188,7 +187,7 @@ impl EventCursor {
                         let next = self.excluded_arm_end(prior, scope, arm).min(index);
                         pending = self.pending_event_steps(next..index);
                     }
-                    super::ConflictAdmission::Invalid => (),
+                    super::ConflictAdmission::Allowed | super::ConflictAdmission::Invalid => (),
                 }
             }
         }
@@ -219,6 +218,7 @@ impl EventCursor {
         progress_step: RelocatableResidentLaneStep,
         body_reentry: ScopeId,
         lane: u8,
+        conflict: PackedEventConflict,
         arm_for_scope: &mut dyn FnMut(ScopeId, EventArmView) -> Option<u8>,
     ) -> Result<(), EventBlocker> {
         if !body_reentry.is_none() {
@@ -232,7 +232,6 @@ impl EventCursor {
         // work can move it past an unfinished step. Completion and committed
         // choices determine whether this step belongs to the current visit.
         if !self.relocatable_step_done(progress_step) {
-            let conflict = self.machine().event_conflict_for_index(idx);
             let mut committed = |scope| arm_for_scope(scope, EventArmView::Committed);
             let current_arm_allows =
                 self.event_conflict_row_allows_with_preview(conflict, conflict, &mut committed);
@@ -365,31 +364,28 @@ impl EventCursor {
         let progress_step = self.relocatable_resident_lane_step_at_index(idx, lane as usize)?;
         let cursor_after = row.next();
         let preview_conflict = row.conflict();
-        let dependency_state = {
-            let mut preview = |scope| {
+        let dependency_state = row.dependency().map(|dependency| {
+            self.dependency_state(idx, dependency, &mut |scope| {
                 // The candidate path guards its predecessors even when a
                 // completed parent visit has been masked for fresh admission.
                 // The separate reentry check still reads committed history.
                 arm_for_scope(scope, EventArmView::Preview)
                     .or_else(|| self.preview_conflict_arm(preview_conflict, scope))
-            };
-            let dependency_state = row
-                .dependency()
-                .map(|dependency| self.dependency_state(idx, dependency, &mut preview));
-            if !self.event_conflict_row_allows_with_preview(
-                preview_conflict,
-                preview_conflict,
-                &mut preview,
-            ) {
-                return Err(EventBlocker::Invariant);
-            }
-            dependency_state
-        };
+            })
+        });
+        if !self.event_conflict_row_allows_with_preview(
+            preview_conflict,
+            preview_conflict,
+            &mut |scope| arm_for_scope(scope, EventArmView::Preview),
+        ) {
+            return Err(EventBlocker::Invariant);
+        }
         self.validate_event_eligibility_reentry(
             idx,
             progress_step,
             body_reentry,
             lane,
+            preview_conflict,
             arm_for_scope,
         )?;
         // A valid future event need not be a current lane head. Its projected

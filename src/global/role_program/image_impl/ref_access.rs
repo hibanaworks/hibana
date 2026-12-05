@@ -331,19 +331,28 @@ impl RoleImageRef {
         self.lanes().route_commit_row_at(idx)
     }
 
-    pub(crate) fn route_commit_bytes(&self, range: PackedLaneRange) -> &'static [u8] {
-        if range.is_absent_or_zero_len() {
-            return &[];
-        }
-        let column = self.columns.route_commit_rows;
-        if range.end() > usize::from(column.len) {
-            invalid_resident_descriptor();
-        }
-        // The published image seals these contiguous two-byte rows. Borrow
-        // the span once so iteration needs no column lookup for each row.
-        let start = column.offset as usize + range.start() * 2;
-        let stop = column.offset as usize + range.end() * 2;
-        &self.blob.as_slice()[start..stop]
+    pub(crate) fn route_commit_rows(
+        &self,
+        range: PackedLaneRange,
+    ) -> impl DoubleEndedIterator<Item = PackedEventConflict> + ExactSizeIterator + use<> {
+        let bytes = if range.is_absent_or_zero_len() {
+            &[]
+        } else {
+            let column = self.columns.route_commit_rows;
+            if range.end() > usize::from(column.len) {
+                invalid_resident_descriptor();
+            }
+            let start = column.offset as usize + range.start() * 2;
+            let stop = column.offset as usize + range.end() * 2;
+            &self.blob.as_slice()[start..stop]
+        };
+        // The constructor checks every row in each chain, and checks that
+        // the chains cover the entire column without gaps.
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|row| PackedEventConflict::from_validated_raw(u16::from_le_bytes(*row)))
     }
 
     #[inline(always)]

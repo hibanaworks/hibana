@@ -1,5 +1,4 @@
 use super::{Arm, OperationKernel, ScopeId, Transport, emit, events};
-use crate::global::role_program::ROLE_IMAGE_ROUTE_SCOPE_CAPACITY;
 
 #[cfg(all(test, hibana_repo_tests))]
 #[path = "route_preview/tests.rs"]
@@ -24,18 +23,26 @@ where
     T: Transport + 'r,
 {
     /// Answers stay valid while this shared kernel borrow excludes progress
-    /// updates. The scratch is discarded before any operation can commit.
+    /// updates. One packed word remembers nearby local slots. Crossing a
+    /// word boundary discards those answers without changing progress.
     pub(in crate::endpoint::kernel) fn preview_queries(
         &self,
     ) -> impl FnMut(ScopeId) -> Option<u8> + '_ {
-        let mut answers = [0u8; ROLE_IMAGE_ROUTE_SCOPE_CAPACITY.div_ceil(4)];
+        const SLOTS_PER_WORD: usize = usize::BITS as usize / 2;
+        let mut page = 0;
+        let mut answers = 0usize;
         move |scope| {
             let slot = self.scope_slot_for_route(scope);
             let Some(index) = slot else {
                 return self.preview_arm_from_scope_slot(scope, None);
             };
-            let shift = (index % 4) * 2;
-            match (answers[index / 4] >> shift) & 3 {
+            let requested_page = index / SLOTS_PER_WORD;
+            if page != requested_page {
+                page = requested_page;
+                answers = 0;
+            }
+            let shift = (index % SLOTS_PER_WORD) * 2;
+            match (answers >> shift) & 3 {
                 0 => {
                     let answer = self.preview_arm_from_scope_slot(scope, slot);
                     let encoded = match answer {
@@ -44,7 +51,7 @@ where
                         Some(1) => 3,
                         Some(_) => crate::invariant(),
                     };
-                    answers[index / 4] |= encoded << shift;
+                    answers |= encoded << shift;
                     answer
                 }
                 1 => None,

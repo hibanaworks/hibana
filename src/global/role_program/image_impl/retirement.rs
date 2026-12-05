@@ -2,14 +2,11 @@
 //! These temporary facts build/check immutable image rows, never live owners.
 use crate::global::{compiled::images::CompiledProgramRef, const_dsl::ScopeId};
 
-pub(super) const fn actor_in_scope(
+const fn actor_in_scope(
     program: &CompiledProgramRef,
-    scope: ScopeId,
+    (first, finish): (usize, usize),
     mut reference: u16,
 ) -> Option<u8> {
-    let Some((first, _, finish)) = program.source_scope_bounds(scope) else {
-        return None;
-    };
     let mut remaining = program.actor_decision_count();
     while reference >= 256 {
         if remaining == 0 {
@@ -42,8 +39,8 @@ pub(super) const fn knowledge(
     scope: ScopeId,
     transfer: usize,
 ) -> Option<[u16; 256]> {
-    if !program.roll_precedes(scope, transfer)
-        || !program.source_mandatory_with_scope(scope, transfer)
+    if !program.source_mandatory_with_scope(scope, transfer)
+        || !program.roll_precedes(scope, transfer)
     {
         return None;
     }
@@ -53,6 +50,7 @@ pub(super) const fn knowledge(
     let Some((first, _, finish)) = program.source_scope_bounds(scope) else {
         return None;
     };
+    let bounds = (first, finish);
     let mut event = first;
     let mut entry = None;
     while event < finish {
@@ -70,7 +68,7 @@ pub(super) const fn knowledge(
         let Some(actors) = program.actor_binding_at(event) else {
             return None;
         };
-        entry = actor_in_scope(program, scope, actors[side]);
+        entry = actor_in_scope(program, bounds, actors[side]);
         break;
     }
     let Some(entry) = entry else {
@@ -79,7 +77,7 @@ pub(super) const fn knowledge(
     let Some([_, receiver]) = program.actor_binding_at(transfer) else {
         return None;
     };
-    let Some(receiver) = actor_in_scope(program, scope, receiver) else {
+    let Some(receiver) = actor_in_scope(program, bounds, receiver) else {
         return None;
     };
     if receiver == entry {
@@ -96,7 +94,7 @@ pub(super) const fn knowledge(
             let Some([_, target]) = program.actor_binding_at(event) else {
                 return None;
             };
-            match actor_in_scope(program, scope, target) {
+            match actor_in_scope(program, bounds, target) {
                 Some(target) if target != entry => (),
                 Some(_) | None => return None,
             }
@@ -113,8 +111,8 @@ pub(super) const fn knowledge(
                 return None;
             };
             if let (Some(sender), Some(receiver)) = (
-                actor_in_scope(program, scope, sender),
-                actor_in_scope(program, scope, receiver),
+                actor_in_scope(program, bounds, sender),
+                actor_in_scope(program, bounds, receiver),
             ) {
                 let before = known[sender as usize];
                 if before != u16::MAX

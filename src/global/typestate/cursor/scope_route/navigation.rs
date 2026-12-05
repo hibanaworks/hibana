@@ -276,38 +276,29 @@ impl EventCursor {
         )
     }
 
-    /// Execute the supplied decision, then its sealed ancestors from inner
-    /// to outer. The final absent row retains the depth-bound termination
-    /// check, including raw decisions whose scope is not local to this image.
+    /// Read the supplied decision before opening its sealed ancestor span.
+    /// The span already terminates within the projected scope count.
     pub(crate) fn route_conflict_guard_rows(
         &self,
         conflict: PackedEventConflict,
     ) -> impl Iterator<Item = PackedEventConflict> + '_ {
         let mut first = Some(conflict);
-        let mut remaining = self.route_chain_bound();
         let mut ancestors = None;
+        let mut terminal = false;
         core::iter::from_fn(move || {
-            if remaining == 0 {
-                return None;
-            }
-            remaining -= 1;
             if let Some(row) = first.take() {
                 return Some(row);
             }
-            // Open the compiled span only if the caller asks for an ancestor.
-            // A rejected first decision needs no image lookup.
             let rows = ancestors.get_or_insert_with(|| {
-                let range = self
-                    .route_commit_range_for_conflict(conflict)
-                    .map_or(PackedLaneRange::EMPTY, |chain| {
-                        PackedLaneRange::new(chain.start(), chain.len() - 1)
-                    });
+                let chain = self.route_commit_range_for_conflict(conflict);
+                terminal = chain.is_some() || self.route_chain_bound() > 1;
+                let range = chain.map_or(PackedLaneRange::EMPTY, |chain| {
+                    PackedLaneRange::new(chain.start(), chain.len() - 1)
+                });
                 self.route_commit_rows(range).rev()
             });
-            Some(rows.next().unwrap_or_else(|| {
-                remaining = 0;
-                PackedEventConflict::none()
-            }))
+            rows.next()
+                .or_else(|| core::mem::take(&mut terminal).then(PackedEventConflict::none))
         })
     }
 

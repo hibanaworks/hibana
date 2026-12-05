@@ -98,14 +98,18 @@ const fn interval_conflict(
 impl RoleImageRef {
     pub(super) const fn validate_route_commit_chains(&self) {
         let lanes = self.lanes();
+        let scope_count = self.footprint().route_scope_count;
         let mut slot = 0;
-        while slot < self.footprint().route_scope_count {
+        while slot < scope_count {
             let Some(scope) = lanes.route_scope_by_slot(slot) else {
                 invalid_resident_descriptor();
             };
             let mut arm = 0;
             while arm < 2 {
                 let row = lanes.certified_route_commit_range_by_slot(slot, arm);
+                if row.len() > scope_count {
+                    invalid_resident_descriptor();
+                }
                 let mut expected = PackedEventConflict::route_arm(scope, arm);
                 let mut pos = row.end();
                 while pos > row.start() {

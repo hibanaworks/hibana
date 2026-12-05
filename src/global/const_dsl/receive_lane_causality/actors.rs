@@ -833,6 +833,8 @@ pub(crate) const fn passive_choice_conflict<const E: usize, const D: usize>(
         current: &context,
         next: &context,
     };
+    let mut passive = [false; E];
+    let mut next_passive = [u16::MAX; E];
     let mut route = 0;
     while route < scopes.marker_len {
         let scope = scopes.scopes[route];
@@ -852,14 +854,17 @@ pub(crate) const fn passive_choice_conflict<const E: usize, const D: usize>(
             // continuation. Establish that once per row, before pairing heads.
             // Empty shared/current/next contexts make this a universal fact;
             // an unresolved holder remains in the exact path-specific check.
-            let mut active = [false; E];
-            let mut event = scope.start as usize;
-            while event < scope.end as usize {
+            let mut passive_heads = [[u16::MAX; 256]; 2];
+            let mut event = scope.end as usize;
+            while event > scope.start as usize {
+                event -= 1;
+                passive[event] = false;
                 let atom = events.atom_at(event);
-                if atom.from != atom.to
-                    && mixed.contains(atom.to)
-                    && let Ok(actor) = actor_map.receiver(event, atom, 0)
-                {
+                if atom.from == atom.to || !mixed.contains(atom.to) {
+                    continue;
+                }
+                let arm = (event >= scope.split as usize) as usize;
+                if let Ok(actor) = actor_map.receiver(event, atom, 0) {
                     let mut local = CausalRoles::empty();
                     local.insert(actor);
                     let prior = Obligation {
@@ -871,7 +876,7 @@ pub(crate) const fn passive_choice_conflict<const E: usize, const D: usize>(
                         repeated: Some(body),
                         passive_entry: Some(route),
                     };
-                    let range = if event < scope.split as usize {
+                    let range = if arm == 0 {
                         FlowRange {
                             start: scope.start as usize,
                             end: scope.split as usize,
@@ -884,27 +889,31 @@ pub(crate) const fn passive_choice_conflict<const E: usize, const D: usize>(
                             marker_floor: route + 1,
                         }
                     };
-                    active[event] =
-                        matches!(actor_map.sender_known(event, atom, 0, &local), Ok(true))
-                            || matches!(
-                                prior.actor_precedes(&actor_map, range, event, actor, 0),
-                                Ok(true)
-                            );
+                    if matches!(actor_map.sender_known(event, atom, 0, &local), Ok(true))
+                        || matches!(
+                            prior.actor_precedes(&actor_map, range, event, actor, 0),
+                            Ok(true)
+                        )
+                    {
+                        continue;
+                    }
                 }
-                event += 1;
+                // Reverse construction retains source order within each arm
+                // and receiver. Neither active nor out-of-scope rows enter it.
+                passive[event] = true;
+                let head = &mut passive_heads[arm][atom.to as usize];
+                next_passive[event] = *head;
+                *head = event as u16;
             }
             let mut earlier = scope.start as usize;
             while earlier < scope.end as usize {
-                let before = events.atom_at(earlier);
-                if !active[earlier] && before.from != before.to && mixed.contains(before.to) {
-                    let mut later = scopes.first_receive_to(before.to);
-                    while later != u16::MAX && later < scope.end {
+                if passive[earlier] {
+                    let before = events.atom_at(earlier);
+                    let opposite_arm = (earlier < scope.split as usize) as usize;
+                    let mut later = passive_heads[opposite_arm][before.to as usize];
+                    while later != u16::MAX {
                         let after = events.atom_at(later as usize);
-                        if later >= scope.start
-                            && !active[later as usize]
-                            && (earlier < scope.split as usize) != (later < scope.split)
-                            && before.from != after.from
-                        {
+                        if before.from != after.from {
                             let obligation = Obligation {
                                 events,
                                 scope_offsets: scopes,
@@ -922,7 +931,7 @@ pub(crate) const fn passive_choice_conflict<const E: usize, const D: usize>(
                                 ));
                             }
                         }
-                        later = scopes.next_receive_to(later);
+                        later = next_passive[later as usize];
                     }
                 }
                 earlier += 1;

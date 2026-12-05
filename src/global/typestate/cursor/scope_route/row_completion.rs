@@ -3,7 +3,7 @@ use super::ConflictAdmission;
 
 #[cfg(all(test, hibana_repo_tests))]
 mod tests;
-use crate::global::event_program::LocalEventRowSet;
+use crate::global::{const_dsl::ReentryMark, event_program::LocalEventRowSet};
 
 impl EventCursor {
     pub(super) fn excluded_arm_end(&self, index: usize, scope: ScopeId, arm: u8) -> usize {
@@ -68,20 +68,21 @@ impl EventCursor {
         )
     }
 
-    pub(super) fn selected_route_arm_event_row_done(
+    fn route_arm_events_complete(
         &self,
-        scope_id: ScopeId,
-        arm: u8,
+        (scope_id, arm): (ScopeId, u8),
+        reentry: ReentryMark,
         selected_arm_for_scope: &mut dyn FnMut(ScopeId) -> Option<u8>,
     ) -> bool {
-        let Some(slot) = self.route_scope_slot_inner(scope_id) else {
+        let program = self.machine().event_program();
+        // Both columns belong to the same immutable, validated role image.
+        let Some(slot) = program.route_scope_slot(scope_id) else {
             return false;
         };
-        let Some(row_set) = self
-            .machine()
-            .event_program()
-            .route_arm_event_row_by_slot(slot, arm)
-        else {
+        if program.route_scope_reentry_by_slot(slot) != reentry.is_reentrant() {
+            return false;
+        }
+        let Some(row_set) = program.route_arm_event_row_by_slot(slot, arm) else {
             return false;
         };
         self.event_row_set_live_events_done(row_set, selected_arm_for_scope)
@@ -93,8 +94,11 @@ impl EventCursor {
         arm: u8,
         selected_arm_for_scope: &mut dyn FnMut(ScopeId) -> Option<u8>,
     ) -> bool {
-        self.route_scope_reentry(scope_id)
-            && self.selected_route_arm_event_row_done(scope_id, arm, selected_arm_for_scope)
+        self.route_arm_events_complete(
+            (scope_id, arm),
+            ReentryMark::Reentrant,
+            selected_arm_for_scope,
+        )
     }
 
     pub(super) fn selected_route_arm_completes_scope(
@@ -103,10 +107,11 @@ impl EventCursor {
         arm: u8,
         selected_arm_for_scope: &mut dyn FnMut(ScopeId) -> Option<u8>,
     ) -> bool {
-        if self.route_scope_reentry(scope_id) {
-            return false;
-        }
-        self.selected_route_arm_event_row_done(scope_id, arm, selected_arm_for_scope)
+        self.route_arm_events_complete(
+            (scope_id, arm),
+            ReentryMark::SinglePass,
+            selected_arm_for_scope,
+        )
     }
 
     pub(crate) fn selected_arm_for_reentry_preview_conflict(
@@ -119,8 +124,7 @@ impl EventCursor {
         if self
             .preview_conflict_arm(preview_conflict, scope_id)
             .is_some_and(|preview| preview != selected)
-            && self.route_scope_reentry(scope_id)
-            && self.selected_route_arm_event_row_done(scope_id, selected, selected_arm_for_scope)
+            && self.reentrant_route_arm_event_row_done(scope_id, selected, selected_arm_for_scope)
         {
             return None;
         }

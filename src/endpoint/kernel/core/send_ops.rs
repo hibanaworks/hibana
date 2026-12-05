@@ -242,6 +242,21 @@ where
         self.begin_send_transport(preview_cursor_index, meta, payload, route_authority)
     }
 
+    /// The current poll has already validated this plan under the actor lease.
+    /// Callback-driven retirements are the only way to change its admission
+    /// facts while that lease is held. Session faults can also be published
+    /// without a local retirement.
+    pub(in crate::endpoint::kernel) fn revalidate_send_after_callback(
+        &mut self,
+        pending: &mut PendingSendIo<'r>,
+    ) -> Poll<SendResult<()>> {
+        let retired = self.reconcile_retirements();
+        if !retired && self.session_fault().is_none() {
+            return Poll::Ready(Ok(()));
+        }
+        self.revalidate_send(pending)
+    }
+
     #[inline(never)]
     pub(crate) fn revalidate_send(
         &mut self,

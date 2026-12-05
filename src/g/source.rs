@@ -47,7 +47,7 @@ struct SourceActors<Steps, const CAPACITY: usize>(core::marker::PhantomData<Step
 
 struct SourceOwnership<const E: usize> {
     actors: SourceActorImage<E>,
-    facts: ownership::Scratch<256, E>,
+    facts: &'static ownership::Scratch<256, E>,
 }
 
 struct SourceEvents<Steps, const CAPACITY: usize>(core::marker::PhantomData<Steps>);
@@ -57,7 +57,7 @@ impl<Steps: ProgramShape, const CAPACITY: usize> SourceEvents<Steps, CAPACITY> {
 }
 
 impl<Steps: ProgramShape, const CAPACITY: usize> SourceActors<Steps, CAPACITY> {
-    const OWNERSHIP: Result<Option<SourceOwnership<CAPACITY>>, ownership::Error> =
+    const FACTS: Result<Option<ownership::Scratch<256, CAPACITY>>, ownership::Error> =
         if !Steps::SOURCE_NODE.has_delegation() {
             // References to associated constants can be evaluated eagerly even in
             // an untaken caller branch. Keep the guard inside the referenced value
@@ -65,15 +65,23 @@ impl<Steps: ProgramShape, const CAPACITY: usize> SourceActors<Steps, CAPACITY> {
             Ok(None)
         } else {
             let mut scratch = ownership::Scratch::<256, CAPACITY>::new();
-            let mut image = ownership::ActorImage::new();
-            match ownership::compile_actor_image_into(&Steps::SOURCE_NODE, &mut scratch, &mut image)
-            {
-                Ok(()) => Ok(Some(SourceOwnership {
-                    actors: image,
-                    facts: scratch,
-                })),
+            match ownership::validate(&Steps::SOURCE_NODE, &mut scratch) {
+                Ok(()) => Ok(Some(scratch)),
                 Err(error) => Err(error),
             }
+        };
+
+    const OWNERSHIP: Result<Option<SourceOwnership<CAPACITY>>, ownership::Error> =
+        match &Self::FACTS {
+            Ok(Some(facts)) => {
+                let mut actors = ownership::ActorImage::new();
+                match actors.emit_validated(&Steps::SOURCE_NODE, facts) {
+                    Ok(()) => Ok(Some(SourceOwnership { actors, facts })),
+                    Err(error) => Err(error),
+                }
+            }
+            Ok(None) => Ok(None),
+            Err(error) => Err(*error),
         };
 }
 
@@ -267,7 +275,7 @@ impl<const CAPACITY: usize> ProgramSourceData<CAPACITY> {
         match &SourceActors::<Steps, CAPACITY>::OWNERSHIP {
             Ok(Some(ownership)) => ownership
                 .actors
-                .has_reentry_knowledge(&Steps::SOURCE_NODE, &ownership.facts),
+                .has_reentry_knowledge(&Steps::SOURCE_NODE, ownership.facts),
             Ok(None) => true,
             Err(error) => super::diagnostic_message::panic_diagnostic(
                 super::ProjectionDiagnostic::from_ownership_error(*error),
@@ -324,7 +332,7 @@ pub(super) fn profile_construction<Steps: ProgramShape, const CAPACITY: usize>(
                 Ok(Some(ownership)) => core::hint::black_box(&ownership.actors)
                     .has_reentry_knowledge(
                         core::hint::black_box(&Steps::SOURCE_NODE),
-                        core::hint::black_box(&ownership.facts),
+                        core::hint::black_box(ownership.facts),
                     ),
                 Ok(None) => true,
                 Err(error) => super::diagnostic_message::panic_diagnostic(
@@ -378,7 +386,7 @@ pub(super) fn profile_reentry_conflict<Steps: ProgramShape, const CAPACITY: usiz
     match &SourceActors::<Steps, CAPACITY>::OWNERSHIP {
         Ok(Some(ownership)) => ownership
             .actors
-            .reentry_conflict(&Steps::SOURCE_NODE, &ownership.facts)
+            .reentry_conflict(&Steps::SOURCE_NODE, ownership.facts)
             .map(|(start, key)| (start, key.component, key.role)),
         Ok(None) => None,
         Err(error) => super::diagnostic_message::panic_diagnostic(

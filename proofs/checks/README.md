@@ -41,6 +41,24 @@ identity and require FIFO delivery, nonduplication and run isolation.
 | [resolver-index](image/resolver-index) | [`resolver_index.rs`](../../src/global/compiled/images/image/resolver_index.rs), [`route_resolvers.rs`](../../src/global/compiled/images/image/route_resolvers.rs): compiled direct lookup and first-match preservation for sparse, unsorted and duplicate scope IDs |
 | [dispatch-subtree](image/dispatch-subtree) | [`first_recv_dispatch.rs`](../../src/global/typestate/cursor/first_recv_dispatch.rs): traversal of the reachable dispatch subtree |
 
+[RadixIndex.lean](image/operation-index/RadixIndex.lean) checks stable radix
+scatter for the 17-bit operation and 16-bit view/lane keys in
+[`operation_index.rs`](../../src/global/role_program/image_impl/operation_index.rs).
+Its packed-operation theorem proves that the reader recovers the sorted row
+ordinals from the same modeled byte image, including after writes at or beyond
+the following route-index column. The theorem assumes the column bounds and
+address separation checked against the current writer and reader.
+The radix proofs come from `hibana-const-integrated-radix-index-20261205.zip`
+(bundle `22eb73c823aa608fd93c2d7cfcea465835219bd7`). The packed readback proof
+uses the current column layout.
+
+[PassiveReceives.lean](image/passive-receive-index/PassiveReceives.lean) proves
+that indexing the passive receive candidates inside the two route arms
+preserves the ordered targets and the first rejected pair in
+[`actors.rs`](../../src/global/const_dsl/receive_lane_causality/actors.rs).
+The pointwise Rust check exercises the causal predicate with physical holders
+and correlated paths.
+
 ## Local execution
 
 The [tap-commit encoding proof](runtime/tap-commit/Encoding.lean) proves recovery and
@@ -55,6 +73,7 @@ The checks do not reconstruct or certify a complete execution history.
 | Checks | Implementation and property |
 | --- | --- |
 | [event-admission](runtime/event-admission) | [`event_progress.rs`](../../src/global/typestate/cursor/scope_route/event_progress.rs) and [`select_candidates.rs`](../../src/endpoint/kernel/offer/select_candidates.rs): dependency/completion guards and candidate filtering before admission |
+| [route-preview-memo](runtime/route-preview-memo) | [`route_preview.rs`](../../src/endpoint/kernel/core/route_preview.rs): exact lookup on hits and misses in an immutable progress snapshot, including page changes and the two-bit field bounds |
 | [pending-events](runtime/pending-events) | [`cursor.rs`](../../src/global/typestate/cursor.rs), [`pending_events.rs`](../../src/global/typestate/cursor/pending_events.rs) and [`roll.rs`](../../src/global/typestate/cursor/scope_route/roll.rs): bitmap storage bounds, traversal and selected scope completion |
 | [recv-lane-census](runtime/recv-lane-census) | [`contract.rs`](../../src/endpoint/kernel/recv/contract.rs): enabled receive lanes |
 | [parked-offer](runtime/parked-offer) | [`recv.rs`](../../src/endpoint/kernel/recv.rs): retain a preview's Rx borrow, exclude its FIFO head from new polling, and preserve independent receiving lanes. The public-operation phase table alone does not model this retained I/O ownership; actual Endpoint regressions and Miri cover the Rust integration. |

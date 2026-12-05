@@ -19,7 +19,9 @@ mod actors;
 #[cfg(kani)]
 #[path = "ownership/kani.rs"]
 mod kani;
-pub use actors::{ActorImage, compile_actor_image_into};
+pub use actors::ActorImage;
+#[cfg(any(hibana_profile, kani, all(test, hibana_repo_tests)))]
+pub use actors::compile_actor_image_into;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ActorPair {
@@ -54,10 +56,31 @@ enum EndpointKind {
     Delegated,
 }
 
+const ENDPOINT_ROLES: usize = u8::MAX as usize + 1;
+
 #[derive(Clone, Copy)]
 struct Symbol {
     key: EndpointKey,
     kind: EndpointKind,
+    next_for_role: u16,
+}
+
+const fn symbol_index(
+    symbols: &[Option<Symbol>],
+    mut candidate: u16,
+    key: EndpointKey,
+) -> Option<usize> {
+    while candidate != u16::MAX {
+        let index = candidate as usize;
+        let Some(symbol) = symbols[index] else {
+            panic!("indexed endpoint symbol");
+        };
+        if symbol.key.same(key) {
+            return Some(index);
+        }
+        candidate = symbol.next_for_role;
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -77,6 +100,7 @@ struct InitialOwner {
 pub struct Scratch<const SYMBOLS: usize, const EVENTS: usize> {
     symbols: [Option<Symbol>; SYMBOLS],
     symbol_len: usize,
+    first_symbol: [u16; ENDPOINT_ROLES],
     initial: [InitialOwner; SYMBOLS],
     events: [Option<Message>; EVENTS],
     event_len: usize,
@@ -93,6 +117,7 @@ impl<const S: usize, const E: usize> Scratch<S, E> {
         Self {
             symbols: [None; S],
             symbol_len: 0,
+            first_symbol: [u16::MAX; ENDPOINT_ROLES],
             initial: [InitialOwner {
                 parent: 0,
                 rank: 0,
@@ -104,29 +129,29 @@ impl<const S: usize, const E: usize> Scratch<S, E> {
     }
 
     const fn index(&self, key: EndpointKey) -> Option<usize> {
-        let mut index = 0;
-        while index < self.symbol_len {
-            if let Some(symbol) = self.symbols[index]
-                && symbol.key.same(key)
-            {
-                return Some(index);
-            }
-            index += 1;
-        }
-        None
+        symbol_index(&self.symbols, self.first_symbol[key.role as usize], key)
     }
 
     const fn collect_key(&mut self, key: EndpointKey, kind: EndpointKind) -> Result<(), Error> {
         if let Some(index) = self.index(key) {
             if let EndpointKind::Delegated = kind {
-                self.symbols[index] = Some(Symbol { key, kind });
+                let Some(symbol) = &mut self.symbols[index] else {
+                    panic!("collected endpoint symbol");
+                };
+                symbol.kind = kind;
             }
             return Ok(());
         }
         if self.symbol_len == S || self.symbol_len >= u16::MAX as usize {
             return Err(error(ErrorKind::Capacity, Some(key)));
         }
-        self.symbols[self.symbol_len] = Some(Symbol { key, kind });
+        let head = &mut self.first_symbol[key.role as usize];
+        self.symbols[self.symbol_len] = Some(Symbol {
+            key,
+            kind,
+            next_for_role: *head,
+        });
+        *head = self.symbol_len as u16;
         self.symbol_len += 1;
         Ok(())
     }
@@ -246,11 +271,7 @@ impl<const S: usize, const E: usize> Scratch<S, E> {
         right: At,
         context: &Context<'_>,
     ) -> bool {
-        let query = Query::new(
-            source,
-            self.symbols.split_at(self.symbol_len).0,
-            &self.initial,
-        );
+        let query = Query::from_facts(source, self, self.event_len);
         let left_owner = query.owner(left, context);
         let right_owner = query.owner(right, context);
         let scope = match (left_owner, right_owner) {
@@ -312,15 +333,15 @@ impl<const S: usize, const E: usize> Scratch<S, E> {
         &mut self,
         root: &Source<'_>,
         source: &Source<'_>,
-        context: &Context<'_>,
+        path: &mut [Option<Selection>; E],
     ) -> Result<(), Error> {
         match source {
-            Source::Send(message) => self.emit(root, *message, context),
+            Source::Send(message) => self.emit(root, *message, &Context::from_index(path)),
             Source::Seq(left, right, _) => {
-                if let Err(error) = self.visit(root, left, context) {
+                if let Err(error) = self.visit(root, left, path) {
                     return Err(error);
                 }
-                self.visit(root, right, context)
+                self.visit(root, right, path)
             }
             Source::Par(left, right, _) => {
                 let mut index = 0;
@@ -328,8 +349,9 @@ impl<const S: usize, const E: usize> Scratch<S, E> {
                     let Some(symbol) = self.symbols[index] else {
                         panic!("collected symbol")
                     };
-                    if (left.transfers(symbol.key) && right.uses(symbol.key))
-                        || (right.transfers(symbol.key) && left.uses(symbol.key))
+                    if matches!(symbol.kind, EndpointKind::Delegated)
+                        && ((left.transfers(symbol.key) && right.uses(symbol.key))
+                            || (right.transfers(symbol.key) && left.uses(symbol.key)))
                     {
                         return Err(error(
                             ErrorKind::ParallelOwnershipConflict,
@@ -338,10 +360,10 @@ impl<const S: usize, const E: usize> Scratch<S, E> {
                     }
                     index += 1;
                 }
-                if let Err(error) = self.visit(root, left, context) {
+                if let Err(error) = self.visit(root, left, path) {
                     return Err(error);
                 }
-                self.visit(root, right, context)
+                self.visit(root, right, path)
             }
             Source::Route { left, right, .. } => {
                 let start = self.event_len;
@@ -352,22 +374,24 @@ impl<const S: usize, const E: usize> Scratch<S, E> {
                     split: split as u16,
                     stop: stop as u16,
                 };
-                let left_path = context.select(Selection {
+                path[split] = Some(Selection {
                     scope,
                     arm: Arm::Left,
                 });
-                if let Err(error) = self.visit(root, left, &left_path) {
-                    return Err(error);
+                let mut result = self.visit(root, left, path);
+                if result.is_ok() {
+                    path[split] = Some(Selection {
+                        scope,
+                        arm: Arm::Right,
+                    });
+                    result = self.visit(root, right, path);
                 }
-                let right_path = context.select(Selection {
-                    scope,
-                    arm: Arm::Right,
-                });
-                self.visit(root, right, &right_path)
+                path[split] = None;
+                result
             }
             Source::Roll(body, _) => {
                 let start = self.event_len;
-                if let Err(error) = self.visit(root, body, context) {
+                if let Err(error) = self.visit(root, body, path) {
                     return Err(error);
                 }
                 let stop = self.event_len;
@@ -376,7 +400,8 @@ impl<const S: usize, const E: usize> Scratch<S, E> {
                     let Some(symbol) = self.symbols[index] else {
                         panic!("collected symbol")
                     };
-                    if body.transfers(symbol.key)
+                    if matches!(symbol.kind, EndpointKind::Delegated)
+                        && body.transfers(symbol.key)
                         && !self.equate(
                             root,
                             At {
@@ -387,7 +412,7 @@ impl<const S: usize, const E: usize> Scratch<S, E> {
                                 key: symbol.key,
                                 cut: stop,
                             },
-                            context,
+                            &Context::from_index(path),
                         )
                     {
                         return Err(error(ErrorKind::RollChangesOwner, Some(symbol.key)));
@@ -406,6 +431,7 @@ pub const fn validate<const S: usize, const E: usize>(
     scratch: &mut Scratch<S, E>,
 ) -> Result<(), Error> {
     scratch.symbol_len = 0;
+    scratch.first_symbol = [u16::MAX; ENDPOINT_ROLES];
     scratch.event_len = 0;
     if S > u16::MAX as usize || E > u16::MAX as usize || source.event_count() > E {
         return Err(error(ErrorKind::Capacity, None));
@@ -414,7 +440,7 @@ pub const fn validate<const S: usize, const E: usize>(
         return Err(error);
     }
     scratch.initialize_owners();
-    if let Err(error) = scratch.visit(source, source, &Context::new(&[])) {
+    if let Err(error) = scratch.visit(source, source, &mut [None; E]) {
         return Err(error);
     }
     let mut index = 0;

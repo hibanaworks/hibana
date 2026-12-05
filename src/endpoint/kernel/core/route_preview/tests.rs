@@ -61,10 +61,8 @@ fn check_scope_queries(program: &RoleProgram<0>, sparse: bool) {
             {
                 let mut preview = kernel.preview_queries();
                 assert!(
-                    core::mem::size_of_val(&preview)
-                        <= ROLE_IMAGE_ROUTE_SCOPE_CAPACITY.div_ceil(4)
-                            + core::mem::size_of::<usize>(),
-                    "query storage must contain the local-slot memo and its shared kernel borrow",
+                    core::mem::size_of_val(&preview) <= 3 * core::mem::size_of::<usize>(),
+                    "query storage holds one page number, one word, and the kernel borrow",
                 );
                 for _ in 0..3 {
                     for scope in queries {
@@ -184,6 +182,57 @@ fn a_fresh_query_masks_completed_committed_visit_without_rewriting_it() {
             assert_eq!(preview(scope), Some(1));
             assert_eq!(preview(scope), Some(1));
             assert_eq!(kernel.selected_arm_for_scope(scope), Some(0));
+        },
+    );
+}
+
+#[test]
+fn preview_word_recomputes_after_leaving_a_page() {
+    let route = g::route(g::send::<0, 1, Msg<1, ()>>(), g::send::<0, 1, Msg<2, ()>>());
+    let two = g::seq(route, route);
+    let four = g::seq(two, two);
+    let eight = g::seq(four, four);
+    let sixteen = g::seq(eight, eight);
+    let thirty_two = g::seq(sixteen, sixteen);
+    let program = project::<0>(&g::seq(thirty_two, route));
+    let image = program.role_image_ref();
+    assert_eq!(image.footprint().route_scope_count, 33);
+    let first = image.route_scope_by_slot(0).unwrap();
+    let later = image.route_scope_by_slot(32).unwrap();
+    assert_eq!(image.route_scope_slot(first), Some(0));
+    assert_eq!(image.route_scope_slot(later), Some(32));
+
+    let mut slab = [0; 16 * 1024];
+    let mut storage = SessionKitStorage::<TestTransport>::uninit();
+    let kit = storage.init();
+    let rv = kit.rendezvous(&mut slab, TestTransport::new()).unwrap();
+    let owner = rv.enter(SessionId::new(909), &program).unwrap();
+    // SAFETY: this affine owner pins the resident actor. The operation lease
+    // protects the kernel borrow while the immutable preview query executes.
+    let actor = unsafe {
+        owner
+            .owner
+            .ptr
+            .as_ref()
+            .actor()
+            .cast::<ResidentActor<'_, TestTransport>>()
+            .as_ref()
+    };
+    let mut lease = actor.context.try_operation_lease().unwrap();
+    actor.with_kernel(
+        &mut lease,
+        actor.views.get(0).unwrap(),
+        OperationRegion::WHOLE,
+        |kernel| {
+            kernel.mark_scope_ready_arm(first, Arm::LEFT);
+            kernel.mark_scope_ready_arm(later, Arm::RIGHT);
+            let mut preview = kernel.preview_queries();
+            // These occupy the same field in distinct words. A previously
+            // cached field cannot answer for another page.
+            for _ in 0..3 {
+                assert_eq!(preview(first), Some(0));
+                assert_eq!(preview(later), Some(1));
+            }
         },
     );
 }

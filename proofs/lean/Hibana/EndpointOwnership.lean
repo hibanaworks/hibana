@@ -47,6 +47,15 @@ def Source.resources : Source → List EndpointKey
       (left.resources ++ right.resources).eraseDups
   | .roll body => body.resources
 
+/-- The compile-time transfer mask remembers payload roles only. -/
+def Source.transferredRoles : Source → List Nat
+  | .send message => match message.payload with
+      | .wire _ => []
+      | .endpoint key => [key.role]
+  | .seq left right | .par left right | .route _ left right =>
+      (left.transferredRoles ++ right.transferredRoles).eraseDups
+  | .roll body => body.transferredRoles
+
 def Source.uses : Source → List EndpointKey
   | .send message =>
       [message.sender, message.receiver] ++ match message.payload with
@@ -98,7 +107,13 @@ structure Scope where
   start : Nat
   split : Nat
   stop : Nat
-  deriving Repr, DecidableEq, BEq
+  deriving Repr, DecidableEq
+
+instance : BEq Scope := ⟨fun left right => decide (left = right)⟩
+instance : ReflBEq Scope where
+  rfl := by intro value; exact decide_eq_true rfl
+instance : LawfulBEq Scope where
+  eq_of_beq := by intro left right equal; exact of_decide_eq_true equal
 
 structure Selection where
   scope : Scope
@@ -124,6 +139,126 @@ def paths : List Scope → List (List Selection)
 
 def chosen? (path : List Selection) (scope : Scope) : Option RouteArm :=
   (path.find? fun selection => selection.scope == scope).map Selection.arm
+
+private theorem source_event_count_positive (source : Source) : 0 < source.eventCount := by
+  induction source <;> simp only [Source.eventCount] <;> omega
+
+private theorem scope_split_bounds (source : Source) {start : Nat} {scope : Scope}
+    (occurs : scope ∈ source.scopes start) :
+    start < scope.split ∧ scope.split < start + source.eventCount := by
+  induction source generalizing start with
+  | send => simp [Source.scopes] at occurs
+  | seq left right leftIH rightIH | par left right leftIH rightIH =>
+      simp only [Source.scopes, List.mem_append] at occurs
+      simp only [Source.eventCount]
+      rcases occurs with found | found
+      · have := leftIH found
+        constructor <;> omega
+      · have := rightIH found
+        constructor <;> omega
+  | route _ left right leftIH rightIH =>
+      simp only [Source.scopes, List.mem_cons, List.mem_append] at occurs
+      simp only [Source.eventCount]
+      rcases occurs with rfl | found | found
+      · have := source_event_count_positive left
+        have := source_event_count_positive right
+        simp only
+        constructor <;> omega
+      · have := leftIH found
+        constructor <;> omega
+      · have := rightIH found
+        constructor <;> omega
+  | roll _ ih => exact ih occurs
+
+/-- Different routes in a source cannot write the same selection slot.
+Each route's split is between its two operands, whose own splits are interior. -/
+theorem source_scope_split_identifies_route (source : Source) {start : Nat} {a b : Scope}
+    (aOccurs : a ∈ source.scopes start) (bOccurs : b ∈ source.scopes start)
+    (sameSplit : a.split = b.split) : a = b := by
+  induction source generalizing start with
+  | send => simp [Source.scopes] at aOccurs
+  | seq left right leftIH rightIH | par left right leftIH rightIH =>
+      simp only [Source.scopes, List.mem_append] at aOccurs bOccurs
+      rcases aOccurs with aa | aa <;> rcases bOccurs with bb | bb
+      · exact leftIH aa bb
+      · have := scope_split_bounds left aa
+        have := scope_split_bounds right bb
+        exfalso
+        omega
+      · have := scope_split_bounds right aa
+        have := scope_split_bounds left bb
+        exfalso
+        omega
+      · exact rightIH aa bb
+  | route _ left right leftIH rightIH =>
+      simp only [Source.scopes, List.mem_cons, List.mem_append] at aOccurs bOccurs
+      rcases aOccurs with rfl | aa | aa <;> rcases bOccurs with root | bb | bb
+      · exact root.symm
+      · have := scope_split_bounds left bb
+        simp only at sameSplit
+        exfalso
+        omega
+      · have := scope_split_bounds right bb
+        simp only at sameSplit
+        exfalso
+        omega
+      · subst b
+        have := scope_split_bounds left aa
+        simp only at sameSplit
+        exfalso
+        omega
+      · exact leftIH aa bb
+      · have := scope_split_bounds left aa
+        have := scope_split_bounds right bb
+        exfalso
+        omega
+      · subst b
+        have := scope_split_bounds right aa
+        simp only at sameSplit
+        exfalso
+        omega
+      · have := scope_split_bounds right aa
+        have := scope_split_bounds left bb
+        exfalso
+        omega
+      · exact rightIH aa bb
+  | roll _ ih => exact ih aOccurs bOccurs
+
+private def indexedChoice (path : List Selection) (slot : Nat) : Option RouteArm :=
+  match path with
+  | [] => none
+  | selection :: earlier =>
+      if slot = selection.scope.split then some selection.arm else indexedChoice earlier slot
+
+/-- Maintaining the split-indexed path while entering a route gives the same
+decision as searching the original path by complete scope identity. -/
+theorem indexed_source_choice_matches_path (source : Source) (start : Nat)
+    (path : List Selection) (scope : Scope)
+    (actual : scope ∈ source.scopes start)
+    (valid : ∀ selection ∈ path, selection.scope ∈ source.scopes start) :
+    indexedChoice path scope.split = chosen? path scope := by
+  induction path with
+  | nil => rfl
+  | cons first rest ih =>
+      have firstActual := valid first (by simp)
+      have restValid : ∀ selection ∈ rest, selection.scope ∈ source.scopes start :=
+        fun selection present => valid selection (List.mem_cons_of_mem _ present)
+      by_cases split : scope.split = first.scope.split
+      · have same := source_scope_split_identifies_route source firstActual actual split.symm
+        simp [indexedChoice, chosen?, same]
+      · have different : first.scope ≠ scope := fun same => split (by rw [same])
+        simpa [indexedChoice, chosen?, List.find?_cons, split, different] using ih restValid
+
+/-- Descending either arm only writes its own slot. Clearing that slot on
+return restores the parent path before another subtree is visited. -/
+theorem clearing_source_choice_restores_parent (table : Nat → Option RouteArm)
+    (scope : Scope) (arm : RouteArm) (unused : table scope.split = none) :
+    (fun slot => if slot = scope.split then none else
+      if slot = scope.split then some arm else table slot) = table := by
+  funext slot
+  by_cases same : slot = scope.split
+  · simpa [same] using unused.symm
+  · simp [same]
 
 structure Elaboration where
   owners : OwnerMap
@@ -409,6 +544,55 @@ end Hibana.EndpointDelegation
 namespace Hibana
 open EndpointDelegation
 
+theorem EndpointDelegation.source_transfer_role_mem (source : Source) (key : EndpointKey)
+    (present : key ∈ source.resources) : key.role ∈ source.transferredRoles := by
+  induction source with
+  | send message =>
+      cases payload : message.payload with
+      | wire => simp [Source.resources, payload] at present
+      | endpoint resource =>
+          have same : key = resource := by simpa [Source.resources, payload] using present
+          simp [Source.transferredRoles, payload, same]
+  | seq left right leftIH rightIH | par left right leftIH rightIH
+  | route _ left right leftIH rightIH =>
+      simp only [Source.resources, List.mem_eraseDups, List.mem_append] at present
+      simp only [Source.transferredRoles, List.mem_eraseDups, List.mem_append]
+      exact present.elim (fun h => Or.inl (leftIH h)) (fun h => Or.inr (rightIH h))
+  | roll _ ih => exact ih present
+
+/-- A role absent from the transfer mask resolves to the original control
+actor without inspecting the full-key symbol table. -/
+theorem EndpointDelegation.absent_transfer_role_is_control (source : Source) (key : EndpointKey)
+    (absent : key.role ∉ source.transferredRoles) :
+    key ∉ source.resources ∧ initialOwners source.resources key = .actor key.role := by
+  have untransferred : key ∉ source.resources := fun present =>
+    absent (source_transfer_role_mem source key present)
+  exact ⟨untransferred, by simp [initialOwners, untransferred]⟩
+
+/-- For a known choice, a transfer search may skip the rest of the inactive
+arm, including all nested choices, before continuing at the arm's end. -/
+theorem EndpointDelegation.skip_excluded_transfer_prefix {α : Type} (scope : Scope)
+    (selected : RouteArm) (skipped remaining : List Nat) (transfer : Nat → Option α)
+    (inactive : ∀ event ∈ skipped,
+      if selected = .left then scope.split ≤ event ∧ event < scope.stop
+      else scope.start ≤ event ∧ event < scope.split)
+    (usesArm : ∀ event, transfer event ≠ none →
+      if selected = .left then event < scope.split ∨ scope.stop ≤ event
+      else event < scope.start ∨ scope.split ≤ event) :
+    (skipped ++ remaining).findSome? transfer = remaining.findSome? transfer := by
+  induction skipped with
+  | nil => rfl
+  | cons event rest ih =>
+      have absent : transfer event = none := by
+        cases found : transfer event with
+        | none => rfl
+        | some value =>
+            have outside := usesArm event (by simp [found])
+            have inside := inactive event (by simp)
+            cases selected <;> simp at inside outside <;> omega
+      have tail := ih (fun event mem => inactive event (List.mem_cons_of_mem _ mem))
+      simp [absent, tail]
+
 theorem EndpointDelegation.source_use_role_mem (source : Source) (key : EndpointKey)
     (present : key ∈ source.uses) : key.role ∈ source.usedRoles := by
   induction source with
@@ -440,6 +624,111 @@ theorem EndpointDelegation.source_use_role_mem (source : Source) (key : Endpoint
 theorem EndpointDelegation.source_absent_role_excludes_use (source : Source) (key : EndpointKey)
     (absent : key.role ∉ source.usedRoles) : key ∉ source.uses :=
   fun present => absent (source_use_role_mem source key present)
+
+/-- The role index retains every full-key use on any completion of a partial
+route path. A known excluded site can be omitted; an unresolved arm must
+remain possible. -/
+theorem EndpointDelegation.source_use_index_preserves_interval
+    (key : EndpointKey) (messages : List (Nat × Message)) (start stop : Nat)
+    (possible : Nat → Bool) (selected : Nat → Prop)
+    (covers : ∀ event, selected event → possible event = true) :
+    (∃ event ∈ messages.filter (fun event =>
+          decide (key.role ∈ (Source.send event.2).usedRoles) && possible event.1),
+        selected event.1 ∧ start ≤ event.1 ∧ event.1 ≤ stop ∧
+          key ∈ (Source.send event.2).uses) ↔
+      (∃ event ∈ messages,
+        selected event.1 ∧ start ≤ event.1 ∧ event.1 ≤ stop ∧
+          key ∈ (Source.send event.2).uses) := by
+  constructor
+  · rintro ⟨event, indexed, bounds⟩
+    exact ⟨event, (List.mem_filter.mp indexed).1, bounds⟩
+  · rintro ⟨event, member, bounds⟩
+    have role := source_use_role_mem (.send event.2) key bounds.2.2.2
+    exact ⟨event, List.mem_filter.mpr ⟨member, by simp [role, covers _ bounds.1]⟩, bounds⟩
+
+/-- A role-indexed suffix retains the first witness for the complete key.
+Other components sharing that role still have to pass the witness test. -/
+theorem EndpointDelegation.source_transfer_bucket_retains_first_exact_witness
+    {α : Type} (key : EndpointKey) (cut : Nat) (messages : List (Nat × Message))
+    (witness : (Nat × Message) → Option α)
+    (exactKey : ∀ entry, witness entry ≠ none →
+      cut ≤ entry.1 ∧ entry.2.payload = .endpoint key) :
+    (messages.filter (fun entry => decide (cut ≤ entry.1) &&
+      match entry.2.payload with
+      | .endpoint resource => decide (resource.role = key.role)
+      | .wire _ => false)).findSome? witness = messages.findSome? witness := by
+  induction messages with
+  | nil => rfl
+  | cons entry rest ih =>
+      cases found : witness entry with
+      | none =>
+          by_cases after : cut ≤ entry.1
+          · cases payload : entry.2.payload with
+            | endpoint resource =>
+                by_cases role : resource.role = key.role <;>
+                  simp [after, payload, role, found, ih]
+            | wire schema => simp [after, payload, found, ih]
+          · simp [after, found, ih]
+      | some result =>
+          obtain ⟨after, payload⟩ := exactKey entry (by simp [found])
+          simp [after, payload, found]
+
+/-- A retirement witness needs an entry use of its resource. Filtering by the
+roll body's roles preserves the first witness in source order. -/
+theorem EndpointDelegation.roll_retirement_keeps_first_witness
+    {α β : Type} (body : Source) (transfers : List α) (resource : α → EndpointKey)
+    (witness : α → Option β)
+    (entryUse : ∀ e ∈ transfers, witness e ≠ none → resource e ∈ body.uses) :
+    (transfers.filter (fun e => decide ((resource e).role ∈ body.usedRoles))).findSome? witness
+      = transfers.findSome? witness := by
+  induction transfers with
+  | nil => rfl
+  | cons transfer rest ih =>
+      have tail := ih (fun e mem present => entryUse e (List.mem_cons_of_mem _ mem) present)
+      by_cases used : (resource transfer).role ∈ body.usedRoles
+      · simp [used, List.findSome?_cons, tail]
+      · have noWitness : witness transfer = none := by
+          cases eq : witness transfer with
+          | none => rfl
+          | some value =>
+              exact False.elim (source_absent_role_excludes_use body (resource transfer) used
+                (entryUse transfer (by simp) (by simp [eq])))
+        simp [used, noWitness, tail]
+
+/-- Handoff knowledge begins at the handoff and travels through forward edges.
+If every local receive is before the exclusive bound, no later handoff can
+supply a witness. Truncating its search retains the first witness and its row. -/
+theorem EndpointDelegation.roll_retirement_before_last_receive
+    {α : Type} (transfers : List α) (ordinal : α → Nat)
+    (isTransfer : α → Bool) (witness : α → Option Nat) (rollEnd receiveEnd : Nat)
+    (follows : ∀ event ∈ transfers, ∀ receipt, witness event = some receipt →
+      isTransfer event = true ∧ rollEnd ≤ ordinal event ∧
+      ordinal event ≤ receipt ∧ receipt < receiveEnd) :
+    (transfers.filter (fun e =>
+      isTransfer e && decide (rollEnd ≤ ordinal e ∧ ordinal e < receiveEnd))).findSome? witness
+      = transfers.findSome? witness := by
+  induction transfers with
+  | nil => rfl
+  | cons transfer rest ih =>
+      have tail := ih (fun e mem receipt accepted =>
+        follows e (List.mem_cons_of_mem _ mem) receipt accepted)
+      by_cases candidate : isTransfer transfer = true ∧
+        (rollEnd ≤ ordinal transfer ∧ ordinal transfer < receiveEnd)
+      · have included : (isTransfer transfer &&
+            decide (rollEnd ≤ ordinal transfer ∧ ordinal transfer < receiveEnd)) = true := by
+          simp [candidate.1, candidate.2]
+        simp only [List.filter_cons, included, if_true, List.findSome?_cons, tail]
+      · have noWitness : witness transfer = none := by
+          cases eq : witness transfer with
+          | none => rfl
+          | some receipt =>
+              rcases follows transfer (by simp) receipt eq with ⟨kind, afterRoll, handoff, bound⟩
+              exact False.elim (candidate ⟨kind, afterRoll, Nat.lt_of_le_of_lt handoff bound⟩)
+        have excluded : (isTransfer transfer &&
+            decide (rollEnd ≤ ordinal transfer ∧ ordinal transfer < receiveEnd)) = false := by
+          simpa using candidate
+        simp only [List.filter_cons, excluded, Bool.false_eq_true, if_false,
+          List.findSome?_cons, noWitness, tail]
 
 
 @[simp] theorem EndpointDelegation.withOwner_same (owners : OwnerMap) (key : EndpointKey) (value : OwnerExpr) :

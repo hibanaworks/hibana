@@ -16,9 +16,12 @@ pub(crate) struct ActorLocalRows<const E: usize> {
     actor: u8,
     program: CompiledProgramRef,
     resources: [u8; 32],
+    transfers: [u16; E],
+    transfer_count: usize,
     directions: [u8; E],
     starts: [u16; E],
     events: usize,
+    receive_end: usize,
     len: u16,
     contexts: [u8; CONTEXT_BYTES],
 }
@@ -32,9 +35,12 @@ impl<const E: usize> ActorLocalRows<E> {
             actor,
             program: *program,
             resources: [0; 32],
+            transfers: [0; E],
+            transfer_count: 0,
             directions: [0; E],
             starts: [0; E],
             events: program.columns.atom_count(),
+            receive_end: 0,
             len: 0,
             contexts: [0; CONTEXT_BYTES],
         };
@@ -48,10 +54,19 @@ impl<const E: usize> ActorLocalRows<E> {
         let mut event = 0;
         while event < rows.events {
             if let crate::eff::EventPayload::Endpoint(role) = program.event_atom_at(event).payload {
+                if event > u16::MAX as usize {
+                    crate::invariant();
+                }
                 rows.resources[role as usize / 8] |= 1 << (role % 8);
+                rows.transfers[rows.transfer_count] = event as u16;
+                rows.transfer_count += 1;
             }
             rows.starts[event] = rows.len;
-            let count = rows.directions[event].count_ones() as u16;
+            let directions = rows.directions[event];
+            if directions & (1 << RoleLocalDirection::Recv as u8) != 0 {
+                rows.receive_end = event + 1;
+            }
+            let count = directions.count_ones() as u16;
             rows.len = match rows.len.checked_add(count) {
                 Some(len) => len,
                 None => panic!("actor local operation count exceeds compact domain"),
@@ -171,9 +186,50 @@ impl<const E: usize> LocalRows<'_, E> {
         let Self::Actor(rows) = self else {
             return None;
         };
-        let mut transfer = end;
-        while transfer < rows.events {
-            if rows.program.event_endpoint(transfer).is_some()
+        if rows.receive_end <= end {
+            return None;
+        }
+        let mut first_transfer = 0;
+        let mut stop = rows.transfer_count;
+        while first_transfer < stop {
+            let middle = first_transfer + (stop - first_transfer) / 2;
+            if (rows.transfers[middle] as usize) < end {
+                first_transfer = middle + 1;
+            } else {
+                stop = middle;
+            }
+        }
+        if first_transfer == rows.transfer_count
+            || rows.transfers[first_transfer] as usize >= rows.receive_end
+        {
+            return None;
+        }
+        let Some((first, _, finish)) = rows.program.source_scope_bounds(scope) else {
+            return None;
+        };
+        // A retirement witness needs an entry use in this roll. Read the
+        // body's roles once before checking the later transfers.
+        let mut used = [0u8; 32];
+        let mut event = first;
+        while event < finish {
+            let (from, to) = rows.program.event_roles(event);
+            used[from as usize / 8] |= 1 << (from % 8);
+            used[to as usize / 8] |= 1 << (to % 8);
+            if let Some(resource) = rows.program.event_endpoint(event) {
+                used[resource as usize / 8] |= 1 << (resource % 8);
+            }
+            event += 1;
+        }
+        // Knowledge starts at the handoff and propagates only to later
+        // events, so a handoff past the last local receive has no witness.
+        let mut candidate = first_transfer;
+        while candidate < rows.transfer_count {
+            let transfer = rows.transfers[candidate] as usize;
+            if transfer >= rows.receive_end {
+                break;
+            }
+            if let Some(resource) = rows.program.event_endpoint(transfer)
+                && used[resource as usize / 8] & (1 << (resource % 8)) != 0
                 && let Some(known) =
                     super::super::retirement::knowledge(&rows.program, scope, transfer)
             {
@@ -188,7 +244,7 @@ impl<const E: usize> LocalRows<'_, E> {
                     return Some((transfer as u16, step as u16));
                 }
             }
-            transfer += 1;
+            candidate += 1;
         }
         None
     }

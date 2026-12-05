@@ -34,6 +34,60 @@ type Close = Msg<5, ()>;
 type Next = Msg<6, ()>;
 type Reply = Msg<7, ()>;
 
+#[hibana_runtime::main(crate::in_process::InProcess::default())]
+#[test]
+async fn closed_request_branches_do_not_park_an_arrived_ordinary_frame()
+-> core::result::Result<(), hibana::EndpointError> {
+    let front = g::seq(g::send::<1, 2, Permit>(), g::send::<2, 1, Ack>());
+    let back = g::seq(g::send::<1, 2, Next>(), g::send::<2, 1, Reply>());
+    let front_closed = g::send::<1, 2, Stop>();
+    let back_closed = g::send::<1, 2, Close>();
+    let global = g::seq(
+        g::par(
+            g::route(g::seq(front.roll(), front_closed), front_closed),
+            g::route(g::seq(back.roll(), back_closed), back_closed),
+        ),
+        g::send::<0, 1, Data>(),
+    );
+    let (source, receiver, store) = (
+        project::<0>(&global),
+        project::<1>(&global),
+        project::<2>(&global),
+    );
+    let mut bytes = [0; 32 * 1024];
+    let mut storage = SessionKitStorage::uninit();
+    let rv = storage
+        .init()
+        .rendezvous(&mut bytes, common::TestTransport::new())
+        .unwrap();
+    let sid = SessionId::new(40);
+    let mut a = rv.enter(sid, &source).unwrap();
+    let mut b = rv.enter(sid, &receiver).unwrap();
+    let mut c = rv.enter(sid, &store).unwrap();
+    b.send::<Permit>(&()).await?;
+    c.recv::<Permit>().await?;
+    c.send::<Ack>(&()).await?;
+    b.recv::<Ack>().await?;
+    b.send::<Stop>(&()).await?;
+    c.recv::<Stop>().await?;
+    b.send::<Close>(&()).await?;
+    c.recv::<Close>().await?;
+    {
+        let mut wait = pin!(b.offer());
+        let counter = Arc::new(WakeCount::default());
+        let waker = Waker::from(counter.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        a.send::<Data>(&37).await?;
+        assert!(counter.0.load(Ordering::Relaxed) > 0);
+        let Poll::Ready(branch) = wait.as_mut().poll(&mut cx) else {
+            panic!("both request branches are closed and the ordinary frame has arrived");
+        };
+        assert_eq!(branch?.recv::<Data>().await?, 37);
+    }
+    Ok(())
+}
+
 fn parallel_input_program<const ROLE: u8>() -> RoleProgram<ROLE> {
     let input = g::par(
         g::send::<0, 1, Data>(),

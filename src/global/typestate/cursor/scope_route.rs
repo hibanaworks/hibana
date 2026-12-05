@@ -596,12 +596,7 @@ impl EventCursor {
         &self,
         range: PackedLaneRange,
     ) -> impl DoubleEndedIterator<Item = PackedEventConflict> + ExactSizeIterator + use<> {
-        self.machine()
-            .route_commit_bytes(range)
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|row| PackedEventConflict::from_raw(u16::from_le_bytes(*row)))
+        self.machine().event_program().route_commit_rows(range)
     }
 
     pub(crate) fn route_scope_first_recv_dispatch_arm_mask(&self, scope_id: ScopeId) -> Option<u8> {

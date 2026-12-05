@@ -217,10 +217,6 @@ impl EventCursorMachine {
         self.event_program().route_commit_range_by_slot(slot, arm)
     }
 
-    fn route_commit_bytes(&self, range: PackedLaneRange) -> &'static [u8] {
-        self.event_program().route_commit_bytes(range)
-    }
-
     #[inline(always)]
     fn passive_arm_child_fact_by_slot(&self, slot: usize, arm: u8) -> Option<PassiveArmChildFact> {
         self.event_program()
