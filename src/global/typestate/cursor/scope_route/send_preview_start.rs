@@ -24,35 +24,30 @@ impl EventCursor {
         })
     }
 
-    /// An ordinary send cannot choose between matching operations in sibling
-    /// parallel regions. A borrow excludes every row outside its source span.
-    pub(super) fn check_parallel_send_contract(
+    /// Only another live occurrence in an opposite parallel arm can make this
+    /// send ambiguous. Intersect that arm with the caller's borrowed span.
+    pub(super) fn has_parallel_send_contract(
         &self,
         selector: MessageSelector,
-        candidates: core::ops::Range<usize>,
-        indexed: impl Iterator<Item = usize> + Clone,
-    ) -> Result<(), SendPreviewError> {
-        let program = self.program_ref();
-        if program.source_scope_count() == 0 {
-            return Ok(());
-        }
-        let matching = self.outbound_candidates(selector, indexed);
-        for row in matching.clone().filter(|row| candidates.contains(row)) {
-            let (effect, _) =
-                crate::invariant_some(self.machine().event_program().operation_at(row));
-            let start = effect.dense_ordinal();
-            if matching.clone().any(|other| {
-                if other == row {
-                    return false;
+        source_event: usize,
+    ) -> bool {
+        let program = self.machine().event_program();
+        self.program_ref()
+            .source_parallel_siblings(source_event)
+            .any(|mut range| {
+                if let Some(borrowed) = selector.borrowed.fragment {
+                    range.start = range.start.max(borrowed.start);
+                    range.end = range.end.min(borrowed.end);
                 }
-                let (effect, _) =
-                    crate::invariant_some(self.machine().event_program().operation_at(other));
-                program.source_range_parallel_to_event(start, start + 1, effect.dense_ordinal())
-            }) {
-                return Err(SendPreviewError::Unavailable);
-            }
-        }
-        Ok(())
+                range.start < range.end
+                    && self
+                        .outbound_candidates(
+                            selector,
+                            program.outbound_candidates(selector.role, selector.label, range),
+                        )
+                        .next()
+                        .is_some()
+            })
     }
 
     #[inline(never)]

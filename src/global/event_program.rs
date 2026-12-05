@@ -127,7 +127,7 @@ impl LocalEventProgram {
         role: u8,
         label: u8,
         source: core::ops::Range<usize>,
-    ) -> impl Iterator<Item = usize> + Clone + '_ {
+    ) -> impl ExactSizeIterator<Item = usize> + Clone + '_ {
         self.rows().outbound_candidates(role, label, source)
     }
 

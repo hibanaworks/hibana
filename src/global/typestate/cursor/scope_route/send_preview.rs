@@ -683,11 +683,13 @@ impl EventCursor {
                 // cursor borrow. With no route, no callback or choice can
                 // change its interpretation before returning its metadata.
                 if !self.has_route_scopes() {
-                    self.check_parallel_send_contract(selector, idx..idx + 1, indexed)?;
-                    return Ok((
-                        self.send_preview_meta_at_index(selector.role, idx, None)?,
-                        StateIndex::from_usize(idx),
-                    ));
+                    let meta = self.send_preview_meta_at_index(selector.role, idx, None)?;
+                    if indexed.len() > 1
+                        && self.has_parallel_send_contract(selector, meta.eff_index.dense_ordinal())
+                    {
+                        return Err(SendPreviewError::Unavailable);
+                    }
+                    return Ok((meta, StateIndex::from_usize(idx)));
                 }
                 idx
             }
@@ -699,10 +701,21 @@ impl EventCursor {
         };
         // A route resolver may select a different row in the same scope.
         // Check sibling contracts before it can run.
-        let candidates = self
-            .enclosing_route_scope_rows_at(idx)
-            .map_or(idx..idx + 1, |route| route.start()..route.end());
-        self.check_parallel_send_contract(selector, candidates, indexed)?;
+        if indexed.len() > 1 {
+            let candidates = self
+                .enclosing_route_scope_rows_at(idx)
+                .map_or(idx..idx + 1, |route| route.start()..route.end());
+            if self
+                .outbound_candidates(selector, indexed.filter(|row| candidates.contains(row)))
+                .any(|row| {
+                    let (effect, _) =
+                        crate::invariant_some(self.machine().event_program().operation_at(row));
+                    self.has_parallel_send_contract(selector, effect.dense_ordinal())
+                })
+            {
+                return Err(SendPreviewError::Unavailable);
+            }
+        }
         let mut preview_route_arm: Option<SendPreviewRouteArm> = None;
 
         {

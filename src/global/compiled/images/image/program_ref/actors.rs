@@ -466,6 +466,33 @@ impl CompiledProgramRef {
         })
     }
 
+    /// Source intervals opposite this event at an enclosing parallel fork.
+    pub(crate) fn source_parallel_siblings(
+        &self,
+        event: usize,
+    ) -> impl Iterator<Item = core::ops::Range<usize>> + '_ {
+        let mut parent = if self.source_scopes == 0 || event >= self.columns.atom_count() {
+            u16::MAX
+        } else {
+            self.source_order_u16(self.source_scopes as usize * 9 + event * 2)
+        };
+        core::iter::from_fn(move || {
+            while parent != u16::MAX {
+                let row = parent as usize * 9;
+                parent = self.source_order_u16(row + 6);
+                if self.source_order.byte_at(row + 8) == ScopeKind::Parallel as u8 {
+                    let split = self.source_order_u16(row + 2) as usize;
+                    return Some(if event < split {
+                        split..self.source_order_u16(row + 4) as usize
+                    } else {
+                        self.source_order_u16(row) as usize..split
+                    });
+                }
+            }
+            None
+        })
+    }
+
     /// A distinct fragment can execute the event while the complete source
     /// interval is borrowed only across opposite arms of an enclosing par.
     pub(crate) const fn source_range_parallel_to_event(

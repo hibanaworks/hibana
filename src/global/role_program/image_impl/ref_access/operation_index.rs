@@ -87,7 +87,7 @@ impl RoleImageRef {
         role: u8,
         label: u8,
         source: core::ops::Range<usize>,
-    ) -> impl Iterator<Item = usize> + Clone + '_ {
+    ) -> impl ExactSizeIterator<Item = usize> + Clone + '_ {
         use crate::global::event_program::row_partition_point;
 
         let key = (1 << 16) | (u32::from(role) << 8) | u32::from(label);

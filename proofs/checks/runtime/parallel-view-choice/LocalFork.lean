@@ -252,4 +252,26 @@ theorem one_inside_witness_suffices (witness : Bool) (rows : List FrontierRow) :
 
 #print axioms one_inside_witness_suffices
 
+/-- A matching send can conflict with this row only in an opposite arm.
+Intersecting that arm with the borrowed span retains every possible match. -/
+theorem opposite_arm_within_borrow
+    (first split finish active other borrowStart borrowEnd : Nat)
+    (inside : first ≤ active ∧ active < finish) :
+    ((first ≤ active ∧ active < split ∧ split ≤ other ∧ other < finish) ∨
+      (first ≤ other ∧ other < split ∧ split ≤ active ∧ active < finish)) ∧
+      (borrowStart ≤ other ∧ other < borrowEnd) ↔
+    max (if active < split then split else first) borrowStart ≤ other ∧
+      other < min (if active < split then finish else split) borrowEnd := by
+  rcases inside with ⟨afterFirst, beforeFinish⟩
+  have rearrange (a b c d : Prop) : (a ∧ b) ∧ c ∧ d ↔ (a ∧ c) ∧ b ∧ d :=
+    ⟨fun ⟨⟨ha, hb⟩, hc, hd⟩ => ⟨⟨ha, hc⟩, hb, hd⟩,
+      fun ⟨⟨ha, hc⟩, hb, hd⟩ => ⟨⟨ha, hb⟩, hc, hd⟩⟩
+  by_cases left : active < split
+  · simpa [left, Nat.max_le, Nat.lt_min, afterFirst, show ¬ split ≤ active by omega] using
+      rearrange (split ≤ other) (other < finish) (borrowStart ≤ other) (other < borrowEnd)
+  · simpa [left, Nat.max_le, Nat.lt_min, beforeFinish, show split ≤ active by omega] using
+      rearrange (first ≤ other) (other < split) (borrowStart ≤ other) (other < borrowEnd)
+
+#print axioms opposite_arm_within_borrow
+
 end ParallelLocalFork
