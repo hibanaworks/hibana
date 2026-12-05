@@ -159,9 +159,8 @@ impl RoleImageRef {
         let mut current_key = plan.key(current);
         while slot != 0 {
             slot -= 1;
-            while active != u16::MAX && !plan.left_contains(active, current) {
-                active = read_u16(plan.bytes, plan.outer + active as usize * 2);
-            }
+            // The preceding step already checked the surviving head or
+            // certified this row as the left witness of the new head.
             if read_u16(plan.bytes, plan.heads + current * 2) != active {
                 invalid_resident_descriptor();
             }

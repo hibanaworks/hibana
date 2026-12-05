@@ -326,4 +326,37 @@ theorem first_common_cut_exact (before after : Nat) (inner : BinaryInterval)
 
 #print axioms first_common_cut_exact
 
+/-- A chain drops an unreachable prefix and retains the first usable head. -/
+def pruneAlternative (leftContains : Nat → Bool) : List Nat → List Nat
+  | [] => []
+  | target :: outer =>
+      if leftContains target then target :: outer else pruneAlternative leftContains outer
+
+theorem prune_alternative_idempotent (leftContains : Nat → Bool) (chain : List Nat) :
+    pruneAlternative leftContains (pruneAlternative leftContains chain) =
+      pruneAlternative leftContains chain := by
+  induction chain with
+  | nil => rfl
+  | cons target outer ih =>
+      by_cases reachable : leftContains target = true
+      · simp [pruneAlternative, reachable]
+      · simpa only [pruneAlternative, reachable, if_false] using ih
+
+/-- The preceding iteration prunes for the upcoming source row and can then
+    prepend a fork only when that upcoming row is its left witness. -/
+theorem offer_next_head_pruned (leftContains : Nat → Bool) (chain : List Nat)
+    (sameKey : Bool) (newFork : Option Nat)
+    (hasWitness : ∀ target, newFork = some target → leftContains target = true) :
+    let next := if sameKey then
+      match newFork with
+      | none => pruneAlternative leftContains chain
+      | some target => target :: pruneAlternative leftContains chain
+      else []
+    pruneAlternative leftContains next = next := by
+  cases sameKey <;> cases newFork with
+  | none => simp [pruneAlternative, prune_alternative_idempotent]
+  | some target => simp [pruneAlternative, hasWitness target rfl]
+
+#print axioms offer_next_head_pruned
+
 end Hibana.RouteTopology

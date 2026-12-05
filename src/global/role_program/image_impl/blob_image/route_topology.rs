@@ -144,9 +144,8 @@ impl<const N: usize> RoleImageBytes<N> {
         let mut current_key = operations.view_lane_key(current);
         while slot != 0 {
             slot -= 1;
-            while active != u16::MAX && !self.alternative_left_contains(&layout, active, current) {
-                active = self.topology_u16(outer + active as usize * 2);
-            }
+            // The previous iteration already pruned for this row. A new
+            // fork is linked only with this row as its left witness.
             self.write_u16(heads + current * 2, active);
             let previous = if slot == 0 {
                 current
