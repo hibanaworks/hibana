@@ -5,7 +5,7 @@ use core::{
 use std::rc::Rc;
 
 use crate::{
-    endpoint::kernel::{ResidentActor, lane_port},
+    endpoint::kernel::ResidentActor,
     g::{self, Msg},
     runtime::{
         SessionKitStorage,
