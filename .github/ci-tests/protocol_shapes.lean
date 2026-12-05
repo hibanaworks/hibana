@@ -1879,15 +1879,15 @@ private def movedUnrelatedResource : Source := .seq
 def shapeWordPrefixes (word : List Nat) : List (List Nat) :=
   (List.range (word.length + 1)).map (word.take ·)
 
-def shapePrefixHasBlockedSend (blocked : Std.HashSet (List Nat × List (List Nat)))
+def shapePrefixHasBlockedCall (blocked : Std.HashSet (List Nat × List (List Nat)))
     (word : List Nat) (inputs : List (List Nat)) : Bool :=
   (List.range word.length).any fun index =>
     blocked.contains (word.take (index + 1), inputs.take (index + 1))
 
-theorem a_blocked_prefix_witness_includes_the_refused_send
+theorem blocked_prefix_contains_a_checked_cut
     (blocked : Std.HashSet (List Nat × List (List Nat)))
     (word : List Nat) (inputs : List (List Nat))
-    (missing : shapePrefixHasBlockedSend blocked word inputs = true) :
+    (missing : shapePrefixHasBlockedCall blocked word inputs = true) :
     ∃ cut, 0 < cut ∧ cut ≤ word.length ∧
       blocked.contains (word.take cut, inputs.take cut) = true := by
   obtain ⟨index, inside, denied⟩ := List.any_eq_true.mp missing
@@ -1911,6 +1911,27 @@ theorem shapeWordPrefixes_has_only_bounded_cuts (word cutWord : List Nat)
 #print axioms shapeWordPrefixes_contains_the_complete_word
 #print axioms shapeWordPrefixes_has_only_bounded_cuts
 
+-- The word of a measured prefix names committed occurrences. Queries at that
+-- cut still range over every public selector and all its source aliases.
+def shapeOccurrenceStep (states : List (ShapePlan source × List SourcePoint))
+    (command : Nat) (choice : List Nat) : List (ShapePlan source × List SourcePoint) :=
+  states.flatMap fun (plan, points) =>
+    let observed := shapeObservationBits points
+    plan.plan.path.bindings.filterMap fun entry =>
+      if entry.1 != command / 2 then none else do
+        let after ← shapeBindingStep plan points observed entry (command % 2 == 1)
+        if plan.entryChoices points after choice then some (plan, after) else none
+
+def shapeOccurrenceStates (plan : ShapePlan source) (word : List Nat) (inputs : List (List Nat)) :=
+  (word.zip inputs).foldl (fun states (command, choice) =>
+    shapeOccurrenceStep states command choice) [(plan, [])]
+
+def shapeObservedCommands (commits : List (List Nat)) : List Nat :=
+  commits.filterMap fun record =>
+    match record with
+    | [kind, _, _, metadata] => some (2 * (metadata % 65536) + if kind == 515 then 1 else 0)
+    | _ => none
+
 -- Exhaust every order of the first four public operations for finite sources.
 -- The complete-trace prefixes above also reach deeper positions in each tree.
 def shapeShortPrefixes (source : Source) (plans : List (ShapePlan source))
@@ -1921,12 +1942,12 @@ def shapeShortPrefixes (source : Source) (plans : List (ShapePlan source))
     for _ in List.range 4 do
       let mut next := []
       for (word, inputs) in level do
-        let some states := shapeReplayStates source plans word inputs | continue
+        let states := plans.flatMap fun plan => shapeOccurrenceStates plan word inputs
         for (event, _) in source.messageEntries 0 do
           for receive in [false, true] do
             for choice in choices do
-              if shapePermits states choice event receive then
-                let command := 2 * event + if receive then 1 else 0
+              let command := 2 * event + if receive then 1 else 0
+              unless (shapeOccurrenceStep states command choice).isEmpty do
                 let retained := shapeCanonicalChoice source states command choice
                 next := (word ++ [command], inputs ++ [retained]) :: next
       level := next.eraseDups
@@ -2750,7 +2771,7 @@ def main (args : List String) : IO UInt32 := do
     unless !questions.isEmpty do throw (IO.userError "empty operation query matrix")
     let mut missing : Std.HashSet (List Nat × List (List Nat)) := {}
     for key in prefixes do missing := missing.insert key
-    let mut blockedSends : Std.HashSet (List Nat × List (List Nat)) := {}
+    let mut blockedCalls : Std.HashSet (List Nat × List (List Nat)) := {}
     let mut ended := false
     while !ended do
       let mut attemptGroups : List (List Nat × List ShapeAttempt) := []
@@ -2779,32 +2800,13 @@ def main (args : List String) : IO UInt32 := do
         attemptGroups := (observed.prefix, attempts) :: attemptGroups
       if attemptGroups.isEmpty then break
       attemptGroups := attemptGroups.reverse
-      let mut groups : Array ShapeQueryGroup := #[]
       for (word, attempts) in attemptGroups do
         let some first := attempts.head?
           | throw (IO.userError "empty prefix group")
-        unless attempts.all (fun attempt => attempt.prefixChoices == first.prefixChoices) &&
-            first.prefixChoices.all (fun choice =>
-              choice == choice.eraseDups.mergeSort (· ≤ ·) &&
-                choice.all (· < input.resolvers)) do
-          throw (IO.userError s!"shape {input.name}: invalid replayed resolver inputs")
-        for attempt in attempts do
-          unless attempt.prefix == word do throw (IO.userError "inconsistent prefix group")
-        -- A source word establishes existence of its prefix, not the concrete
-        -- next visit. Next-call permission uses the actual cut below.
-        groups := groups.push (word, some first.prefixChoices, [none])
-      -- The proved whole-family equality makes each Boolean query an
-      -- existential search. Stop at its first checked witness instead of
-      -- continuing to evaluate the rest of the unchanged candidate family.
-      let answers := groups.toList.map fun group => group.2.2.map fun request =>
-        candidates.any fun candidate =>
-          shapeStateQuery (shapePreparedGroupStates (ShapePlan.of candidate) group) request
-      unless answers.length == attemptGroups.length do
-        throw (IO.userError "incomplete source query answers")
-      for ((word, attempts), validity) in attemptGroups.zip answers do
-        unless validity == [true] do
-          throw (IO.userError s!"shape {input.name}: replayed inputs have no coherent source execution")
-        let mut sendSteps : Std.HashMap (Nat × List Nat) (Bool × Bool) := {}
+        unless candidates.any (fun candidate =>
+            !(shapeOccurrenceStates (ShapePlan.of candidate) word first.prefixChoices).isEmpty) do
+          throw (IO.userError s!"shape {input.name}: committed occurrences have no coherent source execution")
+        let mut steps : Std.HashMap (Nat × List Nat) (Bool × Bool) := {}
         for attempt in attempts do
           checked := checked + 1
           if !attempt.prefix.isEmpty then continuations := continuations + 1
@@ -2818,15 +2820,15 @@ def main (args : List String) : IO UInt32 := do
                 parkedChecked := parkedChecked + 1
                 pure [(true, attempt.cuts.2, accepted)]
             | _ => throw (IO.userError "duplicate parked preview observation")
-          let mut sendAccepted := false
-          let mut requiresBorrow := false
+          let mut reached := false
+          let mut requiresScope := false
           for (parked, contextId, accepted) in [(false, attempt.cuts.1, attempt.accepted)] ++ parked do
-            let (permitted, siblingConflict) ← match contextId with
-              | none => pure (false, false) -- No affine handle exists to construct this call.
+            let (permitted, reachedHere, requiresScopeHere) ← match contextId with
+              | none => pure (false, false, false) -- No affine handle exists to construct this call.
               | some (id, commit) =>
                   let some context := contexts[id]? | throw (IO.userError "missing whole-call cut")
                   unless context.prefix == attempt.prefix && context.prefixChoices == attempt.prefixChoices &&
-                      context.input == attempt.choice && context.commits.length == attempt.prefix.length do
+                      context.input == attempt.choice && shapeObservedCommands context.commits == attempt.prefix do
                     throw (IO.userError "whole-call cut disagrees with replayed inputs")
                   let some message := shapeMessage? source attempt.event | throw (IO.userError "missing query contract")
                   let view := if attempt.receive then message.receiver.role else message.sender.role
@@ -2919,26 +2921,30 @@ def main (args : List String) : IO UInt32 := do
                           image.eventEffIndex? row == some origin && image.eventLane? row == some lane)
                     unless exact do
                       throw (IO.userError s!"shape {input.name}: whole call committed the wrong source occurrence or lane: event={attempt.event} cut={id} committed={commit} ready={ready}")
-                  pure (permitted, context.payloadAvailable && !enabled.isEmpty && ready.isEmpty)
-            sendAccepted := sendAccepted || permitted
-            requiresBorrow := requiresBorrow || siblingConflict
+                  let requestedEnabled := enabled.any (fun row =>
+                    image.eventEffIndex? row == some attempt.event)
+                  let requestedCommitted := commit.any (·.1 == attempt.event)
+                  let alternate := permitted && accepted && !requestedCommitted
+                  let siblingConflict := !attempt.receive && ready.isEmpty
+                  pure (permitted, permitted && requestedCommitted,
+                    context.payloadAvailable && requestedEnabled && (alternate || siblingConflict))
+            reached := reached || reachedHere
+            requiresScope := requiresScope || requiresScopeHere
             if permitted != accepted then
               if runtimeOnly + modelOnly < 10 then
                 IO.println s!"shape {input.name} parked={parked} choice={attempt.choice} prefix={attempt.prefix} event={attempt.event} receive={attempt.receive}: model={permitted} runtime={accepted}"
               if accepted then runtimeOnly := runtimeOnly + 1 else modelOnly := modelOnly + 1
               if parked then
                 if accepted then parkedRuntimeOnly := parkedRuntimeOnly + 1 else parkedModelOnly := parkedModelOnly + 1
-          if !attempt.receive then
-            let command := 2 * attempt.event
-            let input := if shapeRecordsResolverInput source command then attempt.choice else []
-            let (accepted, conflict) := (sendSteps.get? (command, input)).getD (false, false)
-            sendSteps := sendSteps.insert (command, input) (accepted || sendAccepted, conflict || requiresBorrow)
-        let some first := attempts.head? | throw (IO.userError "empty prefix group")
-        for ((command, input), (accepted, conflict)) in sendSteps.toList do
-          if conflict && !accepted then
-            blockedSends := blockedSends.insert (word ++ [command], first.prefixChoices ++ [input])
+          let command := 2 * attempt.event + if attempt.receive then 1 else 0
+          let input := if shapeRecordsResolverInput source command then attempt.choice else []
+          let (exact, restricted) := (steps.get? (command, input)).getD (false, false)
+          steps := steps.insert (command, input) (exact || reached, restricted || requiresScope)
+        for ((command, input), (exact, restricted)) in steps.toList do
+          if restricted && !exact then
+            blockedCalls := blockedCalls.insert (word ++ [command], first.prefixChoices ++ [input])
     for (word, history) in missing.toList do
-      unless shapePrefixHasBlockedSend blockedSends word history do
+      unless shapePrefixHasBlockedCall blockedCalls word history do
         throw (IO.userError s!"shape {input.name}: incomplete probe inventory; missing prefix={word} inputs={history}")
     unless usedContexts.size == contexts.size do throw (IO.userError "unreferenced whole-call evidence")
     unless parkedRuntimeOnly == 0 && parkedModelOnly == 0 do

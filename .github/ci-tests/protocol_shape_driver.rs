@@ -312,38 +312,6 @@ fn scoped_script_decoder_rejects_malformed_plans() {
     }
 }
 
-macro_rules! receive {
-    ($endpoint:expr, $message:ty, $command:expr) => {
-        async {
-            let endpoint = $endpoint;
-            if $command.preview {
-                let branch = endpoint.offer().await?;
-                assert_eq!(branch.label(), $command.message.contract);
-                drop(branch);
-                let branch = endpoint.offer().await?;
-                assert_eq!(branch.label(), $command.message.contract);
-                branch.recv::<$message>().await
-            } else {
-                endpoint.recv::<$message>().await
-            }
-        }
-    };
-}
-
-macro_rules! send {
-    ($endpoint:expr, $message:ty, $payload:expr, $command:expr) => {
-        async {
-            let endpoint = $endpoint;
-            if $command.preview {
-                // The controller enters a resolved visit through offer. Its
-                // first scheduled send can be a different parallel operation.
-                drop(endpoint.offer().await?);
-            }
-            endpoint.send::<$message>($payload).await
-        }
-    };
-}
-
 async fn replay(
     programs: &Programs,
     resolver_count: u16,
@@ -533,7 +501,8 @@ async fn replay(
                     .map(|rv| rv.tap().checkpoint().expect("capture ordinal exhausted")),
             )
         });
-        if park_before_last && index + 1 == commands.len() {
+        let last = index + 1 == commands.len();
+        if command.preview || park_before_last && last {
             macro_rules! park {
                 ($endpoint:expr) => {{
                     let tag = crate::endpoint::proof_snapshot::view_tag($endpoint);
@@ -549,12 +518,13 @@ async fn replay(
                     );
                     match offered {
                         Ok(Ok(branch)) => {
-                            parked_label = Some(branch.label());
-                            // SAFETY: this actual pinned InMemoryTransport view
-                            // remains borrowed by branch, between polls and
-                            // without any held kernel operation lease.
-                            observed_preview =
-                                Some(unsafe { tag.operation_cut::<InMemoryTransport>() });
+                            if last {
+                                parked_label = Some(branch.label());
+                                // SAFETY: the pinned view remains borrowed by the
+                                // branch, between polls with no kernel lease.
+                                observed_preview =
+                                    Some(unsafe { tag.operation_cut::<InMemoryTransport>() });
+                            }
                             drop(branch);
                         }
                         Ok(Err(_)) | Err(_) => return (outcome, None, None),
@@ -723,9 +693,9 @@ async fn replay(
                     Some(actor) => {
                         let endpoint = $views[actor].as_mut().unwrap();
                         if command.receive {
-                            observe!(receive!(endpoint, Unit, command))
+                            observe!(endpoint.recv::<Unit>())
                         } else {
-                            observe!(send!(endpoint, Unit, &(), command))
+                            observe!(endpoint.send::<Unit>(&()))
                         }
                     }
                 }
@@ -738,11 +708,10 @@ async fn replay(
                     None => Outcome::Unavailable,
                     Some(actor) => {
                         if command.receive {
-                            match in_process::timeout(core::time::Duration::from_millis(1), receive!(
-                                    $carrier[actor].as_mut().unwrap(),
-                                    Loan,
-                                    command
-                                )).await {
+                            match in_process::timeout(
+                                core::time::Duration::from_millis(1),
+                                $carrier[actor].as_mut().unwrap().recv::<Loan>(),
+                            ).await {
                                 Ok(Ok(endpoint)) => {
                                     assert!(
                                         $payload[actor].replace(endpoint).is_none(),
@@ -766,10 +735,8 @@ async fn replay(
                         } else {
                             match $payload[actor].take() {
                                 Some(endpoint) => observe!(
-                                    send!(
-                                        $carrier[actor].as_mut().expect("an Endpoint cannot carry itself"),
-                                        Loan, endpoint, command
-                                    )
+                                    $carrier[actor].as_mut().expect("an Endpoint cannot carry itself")
+                                        .send::<Loan>(endpoint)
                                 ),
                                 None => Outcome::Unavailable,
                             }
@@ -1341,7 +1308,7 @@ async fn qualify(programs: Programs, scenario: Scenario<'_>) {
         .unwrap();
         let mut cuts = Vec::new();
         let mut next_calls = Vec::new();
-        let mut send_steps = BTreeMap::new();
+        let mut steps = BTreeMap::new();
         let mut separator = "";
         let mut commands = prefix.to_vec();
         for choice in choices {
@@ -1369,7 +1336,7 @@ async fn qualify(programs: Programs, scenario: Scenario<'_>) {
                     };
                     let view = if receive { message.to } else { message.from };
                     let selector = (receive, view, message.contract, message.endpoint);
-                    let (accepted, parked_answer, parked_accepted, cut) = match calls.entry(selector) {
+                    let (accepted, parked_answer, direct, parked, cut) = match calls.entry(selector) {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {
                             commands.push(command);
@@ -1381,10 +1348,15 @@ async fn qualify(programs: Programs, scenario: Scenario<'_>) {
                                     .await;
                             commands.pop();
                             let accepted = actual == Outcome::Accepted;
-                            if accepted && !receive {
-                                let committed = actual_cut.as_ref().and_then(|cut| cut.commit.map(|(source, _)| source))
-                                    .map(|source| messages.iter().find(|m| u16::from(m.event) == source)
-                                        .expect("committed source is outside the input choreography"));
+                            let committed = actual_cut.as_ref().and_then(|cut| cut.commit);
+                            let parked_commit = parked_cut.as_ref().and_then(|cut| cut.commit);
+                            assert_eq!(accepted, committed.is_some());
+                            assert_eq!(label.is_some() && parked == Outcome::Accepted, parked_commit.is_some());
+                            if !receive {
+                                let committed = committed.map(|(source, _)| {
+                                    messages.iter().find(|m| u16::from(m.event) == source)
+                                        .expect("committed source is outside the input choreography")
+                                });
                                 if committed.is_some_and(|enabled| {
                                     !message_selected_events.contains(&enabled.event)
                                         && enabled.decisions.iter().any(|&(id, _)| {
@@ -1402,38 +1374,38 @@ async fn qualify(programs: Programs, scenario: Scenario<'_>) {
                                 cut_writer.record(actual_cut),
                                 cut_writer.record(parked_cut)
                             );
-                            let parked_accepted = label.is_some() && parked == Outcome::Accepted;
+                            let parked_accepted = parked_commit.is_some();
                             let parked_answer = label.map_or_else(
                                 || "[]".into(),
                                 |label| format!("[[{label},{parked_accepted}]]"),
                             );
                             measured += 1;
-                            entry.insert((accepted, parked_answer, parked_accepted, cut))
+                            entry.insert((accepted, parked_answer,
+                                committed.map(|(source, _)| source),
+                                parked_commit.map(|(source, _)| source), cut))
                         }
                     };
                     questions += 1;
                     write!(observations, "{separator}[{accepted},{parked_answer}]").unwrap();
                     separator = ",";
                     cuts.push(cut.clone());
-                    if !receive {
-                        let input = retained_input(programs.resolver_roles, command, choice);
-                        let (direct, parked) = send_steps
-                            .entry((2 * u16::from(message.event), input))
-                            .or_insert((false, false));
-                        *direct |= *accepted;
-                        *parked |= *parked_accepted;
-                    }
-                    if *accepted && prefix_visits == 1 && key.len() < 4 {
-                        next_calls.push((
-                            command,
-                            retained_input(programs.resolver_roles, command, choice),
-                        ));
+                    let origin = u16::from(message.event);
+                    let input = retained_input(programs.resolver_roles, command, choice);
+                    let (direct_exact, parked_exact) = steps
+                        .entry((2 * origin + u16::from(receive), input.clone()))
+                        .or_insert((false, false));
+                    *direct_exact |= *direct == Some(origin);
+                    *parked_exact |= *parked == Some(origin);
+                    if (*direct == Some(origin) || *parked == Some(origin))
+                        && prefix_visits == 1 && key.len() < 4
+                    {
+                        next_calls.push((command, input));
                     }
                 }
             }
         }
         writeln!(observations, "],\"cuts\":[{}]}}", cuts.join(",")).unwrap();
-        (next_calls, send_steps)
+        (next_calls, steps)
     };
     let mut prefixes = std::collections::BTreeMap::from([((Vec::new(), Vec::new()), Vec::new())]);
     let mut seen = std::collections::BTreeSet::new();
@@ -1442,11 +1414,7 @@ async fn qualify(programs: Programs, scenario: Scenario<'_>) {
         let commands = line
             .split(',')
             .flat_map(|label| {
-                let (label, preview) = match label.strip_suffix('?') {
-                    Some(label) => (label, true),
-                    None => (label, false),
-                };
-                let label = label.parse::<u8>().expect("invalid trace label");
+                let label = label.trim_end_matches('?').parse::<u8>().expect("invalid trace label");
                 let message = *messages
                     .iter()
                     .find(|message| message.event == label)
@@ -1455,16 +1423,12 @@ async fn qualify(programs: Programs, scenario: Scenario<'_>) {
                     Command {
                         message,
                         receive: false,
-                        preview: preview
-                            && !message_selected_events.contains(&message.event)
-                            && message.decisions.iter().any(|&(id, _)| {
-                                programs.resolver_roles[usize::from(id)] == message.from
-                            }),
+                        preview: false,
                     },
                     Command {
                         message,
                         receive: true,
-                        preview,
+                        preview: false,
                     },
                 ];
                 commands
@@ -1518,43 +1482,36 @@ async fn qualify(programs: Programs, scenario: Scenario<'_>) {
         "source plans and catalog words differ"
     );
     let mut checked_prefixes = std::collections::BTreeSet::new();
-    let mut blocked_sends = std::collections::BTreeSet::new();
-    let mut send_offers = std::collections::BTreeSet::new();
+    let mut blocked_calls = std::collections::BTreeSet::new();
+    let mut parked_calls = std::collections::BTreeSet::new();
     while let Some(((key, history), mut prefix)) = prefixes.pop_first() {
         assert!(
             checked_prefixes.insert((key.clone(), history.clone())),
             "duplicate prefix replay"
         );
-        // Scoped scripts already retain these continuations with real par
-        // borrows. A whole replay cannot enter a suffix through a refused send.
-        // Lean independently checks the refusal and every omitted prefix.
+        // Scoped scripts retain occurrences that whole calls cannot select.
+        // The checker independently validates each omitted continuation.
         if (1..=key.len())
-            .any(|end| blocked_sends.contains(&(key[..end].to_vec(), history[..end].to_vec())))
+            .any(|end| blocked_calls.contains(&(key[..end].to_vec(), history[..end].to_vec())))
         {
             continue;
         }
-        // A measured offer can distinguish an occurrence that a typed send
-        // alone cannot address. Replay that exact public sequence in descendants.
         for (index, command) in prefix.iter_mut().enumerate() {
-            if !command.receive && !command.preview {
-                let end = index + 1;
-                command.preview = send_offers.contains(&(key[..end].to_vec(), history[..end].to_vec()));
-            }
+            let end = index + 1;
+            command.preview = parked_calls.contains(&(key[..end].to_vec(), history[..end].to_vec()));
         }
-        let (next_calls, send_steps) = probe_prefix(&prefix, &key, &history).await;
-        for ((command, input), (direct, parked)) in send_steps {
+        let (next_calls, steps) = probe_prefix(&prefix, &key, &history).await;
+        for ((command, input), (direct, parked)) in steps {
             if !direct {
                 let mut next = key.clone();
                 next.push(command);
                 let mut next_history = history.clone();
                 next_history.push(input);
                 let next = (next, next_history);
-                if prefixes.contains_key(&next) {
-                    if parked {
-                        send_offers.insert(next);
-                    } else {
-                        blocked_sends.insert(next);
-                    }
+                if parked {
+                    parked_calls.insert(next);
+                } else if prefixes.contains_key(&next) {
+                    blocked_calls.insert(next);
                 }
             }
         }
