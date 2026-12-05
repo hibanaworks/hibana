@@ -75,8 +75,11 @@ macro_rules! with_source_capacity {
     }};
 }
 
+mod parallel_array;
 mod source;
 mod terms;
+
+pub(crate) use parallel_array::ParallelArray;
 
 use core::marker::PhantomData;
 

@@ -2,12 +2,19 @@ pub(crate) mod seal {
     pub trait Sealed: Copy {
         type Steps: crate::g::ProgramShape;
     }
+
+    impl<P: super::Projectable, const N: usize> Sealed for [P; N] {
+        type Steps = crate::g::ParallelArray<P::Steps, N>;
+    }
 }
 
 /// A sealed, zero-sized Hibana choreography that can be composed and projected.
 ///
 /// Return `impl Projectable` to let Rust infer the choreography's step-list type.
 /// The same value can be passed to `g::seq`, `g::route`, `g::par`, `g::diagnose`, or `project`.
+/// An array `[fragment; N]` projects `N` independent copies of the same fragment.
+/// Its source is a binary parallel tree in array order. A singleton projects
+/// its only fragment directly. The length must fit the Endpoint lane domain.
 /// Composition retains the underlying step-list and the existing projection
 /// checks; it does not allocate, erase messages, or introduce a runtime layer.
 ///
@@ -131,6 +138,25 @@ mod tests {
             project::<3>(&opaque).role_image_ref(),
             project::<3>(&explicit).role_image_ref()
         ));
+    }
+
+    #[test]
+    fn parallel_arrays_keep_the_binary_projection() {
+        let worker = exchange();
+        let explicit = g::par(g::par(worker, worker), worker);
+        let array = [worker; 3];
+        assert!(
+            project::<0>(&array)
+                .role_image_ref()
+                .program()
+                .same_image(project::<0>(&explicit).role_image_ref().program())
+        );
+        assert!(
+            project::<1>(&[worker; 1])
+                .role_image_ref()
+                .program()
+                .same_image(project::<1>(&worker).role_image_ref().program())
+        );
     }
 
     #[test]
