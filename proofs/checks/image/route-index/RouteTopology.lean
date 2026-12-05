@@ -189,4 +189,67 @@ theorem compressed_entry_exact (source : Source) (view : Nat → Nat)
 #print axioms compressed_entry_exact
 #print axioms cut_excludes_the_entire_skipped_interval
 
+/-- The original arm scan treats every non-receive row as send-side. -/
+def directionHead (receiveAt : Nat → Bool) (wanted : Bool) (start : Nat) :
+    Nat → Option Nat
+  | 0 => none
+  | len + 1 =>
+      if receiveAt start = wanted then some start
+      else directionHead receiveAt wanted (start + 1) len
+
+def beforeLimit (limit : Nat) : Option Nat → Option Nat
+  | none => none
+  | some row => if row < limit then some row else none
+
+theorem direction_head_lower_bound (receiveAt : Nat → Bool) (wanted : Bool)
+    (len start row : Nat) (hit : directionHead receiveAt wanted start len = some row) :
+    start ≤ row := by
+  induction len generalizing start with
+  | zero => simp [directionHead] at hit
+  | succ len ih =>
+      by_cases here : receiveAt start = wanted
+      · simp [directionHead, here] at hit
+        omega
+      · simp [directionHead, here] at hit
+        have after := ih (start + 1) hit
+        omega
+
+/-- A suffix head clipped to the half-open arm has the same result as a scan
+    confined to that arm, even when the first matching row lies beyond it. -/
+theorem direction_head_clipping (receiveAt : Nat → Bool) (wanted : Bool)
+    (arm suffix start : Nat) (inside : arm ≤ suffix) :
+    beforeLimit (start + arm) (directionHead receiveAt wanted start suffix) =
+      directionHead receiveAt wanted start arm := by
+  induction arm generalizing start suffix with
+  | zero =>
+      cases hit : directionHead receiveAt wanted start suffix with
+      | none => rfl
+      | some row =>
+          have lower := direction_head_lower_bound receiveAt wanted suffix start row hit
+          simp [beforeLimit, directionHead, show ¬ row < start by omega]
+  | succ arm ih =>
+      cases suffix with
+      | zero => omega
+      | succ suffix =>
+          by_cases here : receiveAt start = wanted
+          · simp [directionHead, here, beforeLimit, show start < start + (arm + 1) by omega]
+          · have endEq : start + (arm + 1) = start + 1 + arm := by omega
+            simpa only [directionHead, here, if_false, endEq] using
+              ih suffix (start + 1) (by omega)
+
+/-- The reverse sweep records the opposite direction before updating the
+    current direction. The arm starts with one of the two directions. -/
+theorem route_arm_entry_from_suffix (receiveAt : Nat → Bool) (wanted : Bool)
+    (arm suffix start : Nat) (inside : arm ≤ suffix) :
+    (if receiveAt start = wanted then some start
+     else beforeLimit (start + 1 + arm)
+       (directionHead receiveAt wanted (start + 1) suffix)) =
+      directionHead receiveAt wanted start (arm + 1) := by
+  by_cases here : receiveAt start = wanted
+  · simp [directionHead, here]
+  · simpa only [directionHead, here, if_false] using
+      direction_head_clipping receiveAt wanted arm suffix (start + 1) inside
+
+#print axioms route_arm_entry_from_suffix
+
 end Hibana.RouteTopology

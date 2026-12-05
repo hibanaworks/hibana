@@ -498,42 +498,48 @@ impl RoleImageRef {
                 }
             }
         }
+        if self.columns.route_scopes.len != 0 {
+            self.validate_route_arm_entries(rows);
+        }
+    }
+
+    const fn validate_route_arm_entries<const E: usize>(&self, rows: &ValidationRows<E>) {
+        // Cache the first row of either direction in the suffix. An arm needs
+        // only its first row and that row's first opposite direction.
+        let mut opposite = [u16::MAX; E];
+        let mut first = [u16::MAX; 2];
+        let mut step = rows.len;
+        while step != 0 {
+            step -= 1;
+            let receive = matches!(rows.directions[step], RoleLocalDirection::Recv) as usize;
+            opposite[step] = first[1 - receive];
+            first[receive] = step as u16;
+        }
+        let entries = self.columns.route_entry_steps().start;
+        let bytes = self.blob.as_slice();
         let mut slot = 0;
         while slot < self.columns.route_scopes.len as usize {
             let mut arm = 0;
             while arm < 2 {
                 let row = self.route_arm_event_row_by_slot(slot, arm);
-                let mut recv = None;
-                let mut send = None;
+                let mut expected = [u16::MAX; 2];
                 if !row.is_absent_or_zero_len() {
-                    step = row.start();
-                    while step < row.end() && (recv.is_none() || send.is_none()) {
-                        if matches!(self.local_step_direction(step), RoleLocalDirection::Recv) {
-                            if recv.is_none() {
-                                recv = Some(step);
-                            }
-                        } else if send.is_none() {
-                            send = Some(step);
-                        }
-                        step += 1;
+                    let start = row.start();
+                    let receive =
+                        matches!(rows.directions[start], RoleLocalDirection::Recv) as usize;
+                    expected[receive] = start as u16;
+                    let other = opposite[start];
+                    if (other as usize) < row.end() {
+                        expected[1 - receive] = other;
                     }
                 }
-                if !same_step(recv, self.route_arm_first_operation(slot, arm, true))
-                    || !same_step(send, self.route_arm_first_operation(slot, arm, false))
-                {
+                let at = entries + (slot * 2 + arm as usize) * 4;
+                if read_u16(bytes, at) != expected[1] || read_u16(bytes, at + 2) != expected[0] {
                     invalid_resident_descriptor();
                 }
                 arm += 1;
             }
             slot += 1;
         }
-    }
-}
-
-const fn same_step(left: Option<usize>, right: Option<usize>) -> bool {
-    match (left, right) {
-        (None, None) => true,
-        (Some(left), Some(right)) => left == right,
-        _ => false,
     }
 }
