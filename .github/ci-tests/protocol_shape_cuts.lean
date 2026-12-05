@@ -202,40 +202,17 @@ private theorem mapped_input_occurs {f : α → Option β} {inputs : List α} {o
           simp [Option.some.inj firstAt]
         · exact List.mem_cons_of_mem _ (ih restAt later)
 
-/-- The maximum used to allocate a view's slots includes every projected row
-of that view, regardless of where it occurs in the descriptor. -/
-theorem projected_row_lane_lt_operation_slot_count
+/-- Every projected row's logical lane has a resident slot in its view. -/
+theorem projected_row_lane_has_operation_slot
     {image : RustDescriptorImage} {row view lane : Nat} (present : row < image.eventCount)
     (onView : image.eventView? row = some view) (laneAt : image.eventLane? row = some lane) :
-    lane < image.operationSlotCount view := by
-  unfold RustDescriptorImage.operationSlotCount
-  apply scan (target := row)
-  · intro count index
-    by_cases same : image.eventView? index = some view
-    · cases read : image.eventLane? index with
-      | none => simp [same]
-      | some found => simpa [same, read] using Nat.le_max_left count (found + 1)
-    · simp [same]
-  · intro count
-    simp only [onView, laneAt]
-    exact Nat.lt_of_lt_of_le (Nat.lt_succ_self lane) (Nat.le_max_right count (lane + 1))
-  · exact Or.inl (List.mem_range.mpr present)
-where
-  scan {update : Nat → Nat → Nat} {target lane : Nat}
-      (grows : ∀ count index, count ≤ update count index)
-      (found : ∀ count, lane < update count target)
-      {rows : List Nat} {count : Nat} (known : target ∈ rows ∨ lane < count) :
-      lane < rows.foldl update count := by
-    induction rows generalizing count with
-    | nil => simpa using known
-    | cons head tail ih =>
-      apply ih
-      rcases known with member | counted
-      · rcases List.mem_cons.mp member with same | later
-        · subst head
-          exact Or.inr (found count)
-        · exact Or.inl later
-      · exact Or.inr (Nat.lt_of_lt_of_le counted (grows count head))
+    lane ∈ image.operationSlotLanes view := by
+  unfold RustDescriptorImage.operationSlotLanes
+  rw [List.mem_mergeSort, List.mem_eraseDups]
+  apply List.mem_cons_of_mem
+  apply List.mem_append.mpr
+  right
+  exact List.mem_filterMap.mpr ⟨row, List.mem_range.mpr present, by simp [onView, laneAt]⟩
 
 /-- Every descriptor row of the target view whose original source position
 is inside the borrow contributes its lane to the checked operation handle. -/
@@ -248,7 +225,7 @@ theorem a_checked_borrow_owns_each_in_range_row_lane
     lane ∈ cut.target.ownedLanes := by
   rw [a_checked_operation_cut_uses_the_descriptor_borrow_mask checked]
   apply List.mem_filter.mpr
-  refine ⟨List.mem_range.mpr (projected_row_lane_lt_operation_slot_count present onView laneAt),
+  refine ⟨projected_row_lane_has_operation_slot present onView laneAt,
     ?_⟩
   rw [Bool.or_eq_true]
   right

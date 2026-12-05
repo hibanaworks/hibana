@@ -92,6 +92,13 @@ impl<'r, T: Transport + 'r> ResidentView<'r, T> {
         self.operations.as_slice().iter()
     }
 
+    #[cfg(all(test, any(hibana_repo_tests, hibana_generated_protocols)))]
+    pub(crate) fn operations_by_lane(
+        &self,
+    ) -> impl Iterator<Item = (usize, &ResidentOperation<'r>)> {
+        self.lanes.lanes().zip(self.operations())
+    }
+
     pub(crate) fn primary_operation(&self) -> &ResidentOperation<'r> {
         crate::invariant_some(self.operation(self.primary_lane))
     }

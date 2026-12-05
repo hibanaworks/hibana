@@ -53,26 +53,25 @@ def RustDescriptorImage.operationViews? (image : RustDescriptorImage) : Option (
     else none
   pure (canonicalParticipants (image.role :: initial ++ visible.flatten))
 
-/-- Same maximum-lane-plus-one allocation as `view_lane_slot_count`, including
-the otherwise empty lane-zero session membership slot. -/
-def RustDescriptorImage.operationSlotCount (image : RustDescriptorImage) (view : Nat) : Nat :=
-  (List.range image.eventCount).foldl (fun count row =>
-    if image.eventView? row = some view then
-      match image.eventLane? row with
-      | some lane => max count (lane + 1)
-      | none => count
-    else count) 1
+/-- Logical lanes with resident operation slots. Every view has its
+    session lane, and the physical actor reserves its primary operation lane. -/
+def RustDescriptorImage.operationSlotLanes (image : RustDescriptorImage) (view : Nat) : List Nat :=
+  let primary :=
+    if view == image.role && image.firstActiveLane != 65535 then [image.firstActiveLane] else []
+  let projected := (List.range image.eventCount).filterMap fun row =>
+    if image.eventView? row == some view then image.eventLane? row else none
+  (0 :: (primary ++ projected)).eraseDups.mergeSort (· ≤ ·)
 
 def RustDescriptorImage.operationSlotKeys
     (image : RustDescriptorImage) (views : List Nat) : List (Nat × Nat) :=
-  views.flatMap fun view => (List.range (image.operationSlotCount view)).map (view, ·)
+  views.flatMap fun view => (image.operationSlotLanes view).map (view, ·)
 
 /-- Independent membership specification from descriptor rows and the actual
 source interval. The production lookup's cached reference is checked below;
 no observed lane mask is allowed to become its own authority. -/
 def RustDescriptorImage.borrowOwnedLanes
     (image : RustDescriptorImage) (target : OperationBorrowObservation) : List Nat :=
-  (List.range (image.operationSlotCount target.view)).filter fun lane =>
+  (image.operationSlotLanes target.view).filter fun lane =>
     target.whole || (List.range image.eventCount).any fun row =>
       image.eventView? row == some target.view && image.eventLane? row == some lane &&
         match image.eventEffIndex? row with

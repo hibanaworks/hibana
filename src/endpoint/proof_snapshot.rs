@@ -609,7 +609,7 @@ unsafe fn snapshot_from_handle<T: crate::transport::Transport>(
             let mut operations = Vec::new();
             let mut target_lane = None;
             for view in actor.views.as_slice() {
-                for (lane, slot) in view.operations().enumerate() {
+                for (lane, slot) in view.operations_by_lane() {
                     let current = core::ptr::eq(slot.state.get(), kernel.operation);
                     let state = if current {
                         target_lane = Some(lane);
@@ -649,8 +649,7 @@ unsafe fn snapshot_from_handle<T: crate::transport::Transport>(
                     .views
                     .get(role)
                     .unwrap()
-                    .operations()
-                    .enumerate()
+                    .operations_by_lane()
                     .filter_map(|(lane, _)| kernel.owns_lane(lane).then_some(lane))
                     .collect(),
                 other_active: kernel.has_other_active_operations(),
