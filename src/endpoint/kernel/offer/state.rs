@@ -186,7 +186,6 @@ impl OfferDetachedIngress<'_> {
 pub(crate) struct OfferState<'r> {
     pub(super) carried_ingress: OfferStagedIngress<'r>,
     pub(super) execution: OfferExecution<'r>,
-    pub(super) pending_recv: lane_port::PendingRecv,
 }
 
 impl<'r> OfferState<'r> {
@@ -195,7 +194,6 @@ impl<'r> OfferState<'r> {
         Self {
             carried_ingress: OfferStagedIngress::empty(),
             execution: OfferExecution::Uninitialized,
-            pending_recv: lane_port::PendingRecv::new(),
         }
     }
 

@@ -16,7 +16,6 @@ where
     pub(super) fn ensure_materialization_ready(
         &mut self,
         state: &mut OfferResolveState<'r>,
-        pending_recv: &mut super::lane_port::PendingRecv,
         authority: RouteAuthorityResolution,
         frontier_visited: &mut FrontierVisitSet,
         cx: &mut core::task::Context<'_>,
@@ -66,13 +65,8 @@ where
                 commit_evidence = authority.commit_evidence;
                 continue;
             }
-            match self.poll_selected_arm_materialization_frame(
-                state,
-                pending_recv,
-                selected_arm,
-                route_token,
-                cx,
-            ) {
+            match self.poll_selected_arm_materialization_frame(state, selected_arm, route_token, cx)
+            {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
                 Poll::Ready(Ok(true)) => continue,
@@ -80,7 +74,6 @@ where
             }
             return self.requeue_and_defer_unready_materialization(
                 state,
-                pending_recv,
                 frontier_visited,
                 cx,
                 route_token,
@@ -98,7 +91,6 @@ where
     fn poll_selected_arm_materialization_frame(
         &mut self,
         state: &mut OfferResolveState<'r>,
-        pending_recv: &mut super::lane_port::PendingRecv,
         selected_arm: u8,
         token: RouteArmToken,
         cx: &mut core::task::Context<'_>,
@@ -115,12 +107,7 @@ where
         let lane_limit = self.progress.cursor.logical_lane_count();
         let mut next = lanes.first_set(lane_limit);
         while let Some(lane_idx) = next {
-            match self.poll_received_framed_transport_frame_for_lane(
-                pending_recv,
-                lane_idx,
-                lane_idx as u8,
-                cx,
-            ) {
+            match self.poll_received_framed_transport_frame_for_lane(lane_idx, lane_idx as u8, cx) {
                 Poll::Ready(Ok(frame)) => {
                     state.ingress.stage_transport(frame);
                     return Poll::Ready(Ok(true));
@@ -190,7 +177,6 @@ where
     fn requeue_and_defer_unready_materialization(
         &mut self,
         state: &mut OfferResolveState<'r>,
-        pending_recv: &mut super::lane_port::PendingRecv,
         frontier_visited: &mut FrontierVisitSet,
         cx: &mut core::task::Context<'_>,
         route_token: RouteArmToken,
@@ -209,7 +195,6 @@ where
             state.pending.arm_yield_restart();
             return self.poll_resolve_pending_as(
                 state,
-                pending_recv,
                 cx,
                 MaterializationReadyOutcome::RestartFrontier,
             );
@@ -233,7 +218,6 @@ where
                 }
                 self.poll_resolve_pending_as(
                     state,
-                    pending_recv,
                     cx,
                     MaterializationReadyOutcome::RestartFrontier,
                 )
@@ -242,7 +226,6 @@ where
                 state.pending.arm_yield_restart();
                 self.poll_resolve_pending_as(
                     state,
-                    pending_recv,
                     cx,
                     MaterializationReadyOutcome::RestartFrontier,
                 )

@@ -4,7 +4,6 @@ use super::{
     OfferState, Port, RendezvousId, RouteCommitRowSetBuilder, RouteState, SendMeta,
     SendRouteAuthority, SendState, SessionCtx, SessionId, StateIndex, Transport, lane_port,
 };
-use crate::endpoint::kernel::{branch_recv, recv};
 use crate::global::role_program::ViewLanes;
 
 #[cfg(all(test, hibana_repo_tests))]
@@ -79,8 +78,6 @@ impl<'r> ResidentOperation<'r> {
                 public_active_op: PublicActiveOp::Idle,
                 public_offer_state: OfferState::new(),
                 public_route_branch: None,
-                public_recv_state: recv::RecvState::new(),
-                public_branch_recv_state: branch_recv::BranchRecvState::empty(),
                 public_send_state: SendState::Done,
             }),
         }
@@ -193,8 +190,6 @@ pub(crate) struct OperationIo<'r> {
     pub(in crate::endpoint) public_active_op: PublicActiveOp,
     pub(in crate::endpoint) public_offer_state: OfferState<'r>,
     pub(in crate::endpoint) public_route_branch: Option<MaterializedRouteBranch<'r>>,
-    pub(in crate::endpoint) public_recv_state: recv::RecvState,
-    pub(in crate::endpoint) public_branch_recv_state: branch_recv::BranchRecvState,
     pub(in crate::endpoint) public_send_state: SendState<'r>,
 }
 

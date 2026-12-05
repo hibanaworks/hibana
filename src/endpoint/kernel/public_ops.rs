@@ -365,28 +365,18 @@ where
                 lease
             };
         }
-        let lease = self.transition_public_op(PublicOpEdge::BeginRecv);
-        match lease {
-            super::core::PublicOpLease::Held => {}
-            super::core::PublicOpLease::Rejected | super::core::PublicOpLease::Faulted => {
-                return lease;
-            }
-        }
-        self.operation.public_recv_state = super::recv::RecvState::new();
-        lease
+        self.transition_public_op(PublicOpEdge::BeginRecv)
     }
 
     #[inline]
     pub(in crate::endpoint) fn reset_public_recv_state(&mut self, waiters: &mut WaiterTransfer) {
         self.clear_endpoint_waiter(waiters);
         let _ = self.transition_public_op(PublicOpEdge::FinishRecv);
-        self.operation.public_recv_state = super::recv::RecvState::new();
     }
 
     #[inline]
     pub(in crate::endpoint) fn terminal_clear_public_recv_state(&mut self) {
         self.clear_public_op_if_current(PublicActiveOp::Recv);
-        self.operation.public_recv_state = super::recv::RecvState::new();
     }
 
     #[inline]
@@ -395,21 +385,13 @@ where
         &mut self,
     ) -> super::core::PublicOpLease {
         let lease = self.transition_public_op(PublicOpEdge::BeginBranchRecv);
-        match lease {
-            super::core::PublicOpLease::Held => {}
-            super::core::PublicOpLease::Rejected => {
-                self.operation.public_branch_recv_state =
-                    super::branch_recv::BranchRecvState::empty();
-                return lease;
-            }
-            super::core::PublicOpLease::Faulted => return lease,
+        if lease != super::core::PublicOpLease::Held {
+            return lease;
         }
         if self.operation.public_route_branch.is_none() {
             self.public_op_busy_fault();
-            self.operation.public_branch_recv_state = super::branch_recv::BranchRecvState::empty();
             super::core::PublicOpLease::Rejected
         } else {
-            self.operation.public_branch_recv_state = super::branch_recv::BranchRecvState::armed();
             lease
         }
     }
@@ -421,11 +403,9 @@ where
     ) {
         self.clear_endpoint_waiter(waiters);
         if self.operation.public_active_op == PublicActiveOp::Poisoned {
-            self.operation.public_branch_recv_state = super::branch_recv::BranchRecvState::empty();
             return;
         }
         self.park_public_route_branch(PublicOpEdge::FinishBranchRecv);
-        self.operation.public_branch_recv_state = super::branch_recv::BranchRecvState::empty();
     }
 
     #[inline]
@@ -434,7 +414,6 @@ where
         if let Some(branch) = self.operation.public_route_branch.take() {
             branch.discard_terminal();
         }
-        self.operation.public_branch_recv_state = super::branch_recv::BranchRecvState::empty();
     }
 
     #[inline]

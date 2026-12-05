@@ -160,26 +160,11 @@ where
             return Poll::Ready(Err(err));
         }
         self.register_endpoint_waiter(waiters);
-        let mut recv_state = core::mem::replace(
-            &mut self.operation.public_recv_state,
-            super::recv::RecvState::new(),
-        );
-        match kernel_recv(
-            self,
-            logical_label,
-            payload_kind,
-            validate,
-            &mut recv_state,
-            cx,
-        ) {
-            Poll::Pending => {
-                self.operation.public_recv_state = recv_state;
-                Poll::Pending
-            }
+        match kernel_recv(self, logical_label, payload_kind, validate, cx) {
+            Poll::Pending => Poll::Pending,
             Poll::Ready(result) => {
                 self.clear_endpoint_waiter(waiters);
                 let _ = self.transition_public_op(PublicOpEdge::FinishRecv);
-                self.operation.public_recv_state = super::recv::RecvState::new();
                 match result {
                     Ok(payload) => Poll::Ready(Ok(payload)),
                     Err(RecvError::Unavailable) => Poll::Ready(Err(RecvError::Unavailable)),
@@ -213,35 +198,18 @@ where
             return Poll::Ready(Err(err));
         }
         self.register_endpoint_waiter(waiters);
-        let mut branch_recv_state = core::mem::replace(
-            &mut self.operation.public_branch_recv_state,
-            super::branch_recv::BranchRecvState::empty(),
-        );
         if self.operation.public_route_branch.is_none() {
             self.clear_endpoint_waiter(waiters);
-            self.operation.public_branch_recv_state = super::branch_recv::BranchRecvState::empty();
             self.public_op_busy_fault();
             let err = RecvError::PhaseInvariant;
             return Poll::Ready(Err(err));
         }
-        match kernel_branch_recv(
-            self,
-            logical_label,
-            payload_kind,
-            validate,
-            &mut branch_recv_state,
-            cx,
-        ) {
-            Poll::Pending => {
-                self.operation.public_branch_recv_state = branch_recv_state;
-                Poll::Pending
-            }
+        match kernel_branch_recv(self, logical_label, payload_kind, validate, cx) {
+            Poll::Pending => Poll::Pending,
             Poll::Ready(result) => match result {
                 Ok(payload) => {
                     self.clear_endpoint_waiter(waiters);
                     let _ = self.transition_public_op(PublicOpEdge::FinishBranchRecv);
-                    self.operation.public_branch_recv_state =
-                        super::branch_recv::BranchRecvState::empty();
                     let branch = crate::invariant_some(self.operation.public_route_branch.take());
                     if branch.offered_frame.is_some() {
                         crate::invariant();
@@ -254,8 +222,6 @@ where
                     }
                     self.clear_endpoint_waiter(waiters);
                     let _ = self.transition_public_op(PublicOpEdge::FinishBranchRecv);
-                    self.operation.public_branch_recv_state =
-                        super::branch_recv::BranchRecvState::empty();
                     self.poison_for_recv_error(&err);
                     Poll::Ready(Err(err))
                 }

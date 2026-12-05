@@ -72,7 +72,6 @@ where
 {
     pub(super) fn await_transport_payload_for_offer_lane(
         &mut self,
-        pending_recv: &mut lane_port::PendingRecv,
         offer_lane: u8,
         ingress: &mut OfferStagedIngress<'r>,
         cx: &mut core::task::Context<'_>,
@@ -81,7 +80,6 @@ where
             crate::invariant();
         }
         let frame = match self.poll_received_framed_transport_frame_for_lane(
-            pending_recv,
             offer_lane as usize,
             offer_lane,
             cx,
@@ -96,7 +94,6 @@ where
 
     pub(super) fn collect_offer_ingress(
         &mut self,
-        pending_recv: &mut lane_port::PendingRecv,
         facts: OfferFrontierFacts,
         cx: &mut core::task::Context<'_>,
         inspected_lanes: &mut [LaneWord; LANE_SET_VIEW_WORDS],
@@ -105,12 +102,7 @@ where
             return Poll::Ready(Ok(None));
         }
 
-        let frame = match self.poll_received_transport_frame_for_offer(
-            pending_recv,
-            facts,
-            cx,
-            inspected_lanes,
-        ) {
+        let frame = match self.poll_received_transport_frame_for_offer(facts, cx, inspected_lanes) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Ok(frame)) => frame,
             Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
@@ -121,7 +113,6 @@ where
 
     pub(super) fn poll_any_active_offer_transport_frame(
         &mut self,
-        pending_recv: &mut lane_port::PendingRecv,
         cx: &mut core::task::Context<'_>,
         inspected_lanes: &mut [LaneWord; LANE_SET_VIEW_WORDS],
         incoming: &[LaneWord; LANE_SET_VIEW_WORDS],
@@ -134,12 +125,7 @@ where
             }
             let (word, bit) = lane_word_index(lane_idx);
             inspected_lanes[word] |= bit;
-            match self.poll_received_framed_transport_frame_for_lane(
-                pending_recv,
-                lane_idx,
-                lane_idx as u8,
-                cx,
-            ) {
+            match self.poll_received_framed_transport_frame_for_lane(lane_idx, lane_idx as u8, cx) {
                 Poll::Ready(Ok(frame)) => return Poll::Ready(Ok(Some(frame))),
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
                 Poll::Pending => {}
@@ -150,7 +136,6 @@ where
 
     fn poll_received_transport_frame_for_offer(
         &mut self,
-        pending_recv: &mut lane_port::PendingRecv,
         facts: OfferFrontierFacts,
         cx: &mut core::task::Context<'_>,
         inspected_lanes: &mut [LaneWord; LANE_SET_VIEW_WORDS],
@@ -168,12 +153,7 @@ where
                 continue;
             }
             inspected_lanes[word] |= bit;
-            match self.poll_received_framed_transport_frame_for_lane(
-                pending_recv,
-                lane_idx,
-                lane_idx as u8,
-                cx,
-            ) {
+            match self.poll_received_framed_transport_frame_for_lane(lane_idx, lane_idx as u8, cx) {
                 Poll::Pending => continue,
                 Poll::Ready(Ok(frame)) => return Poll::Ready(Ok(frame)),
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),

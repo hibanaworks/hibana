@@ -61,4 +61,34 @@ theorem waiting_without_a_retained_frame_is_not_rejected (pending : Bool) :
 #print axioms only_excluded_candidates_are_rejected
 #print axioms pending_independent_input_is_not_rejected
 #print axioms waiting_without_a_retained_frame_is_not_rejected
+
+/-- Inputs observed at one receive poll. The retained frame owns the port,
+    while the transport decides whether a permitted poll remains pending. -/
+structure ReceivePoll where
+  lane : Nat
+  retained : Option Nat
+  pending : Bool
+
+def rememberPendingPort (previous : Option Nat) (call : ReceivePoll) : Option Nat :=
+  let afterSwitch := if previous = some call.lane then previous else none
+  if !pollable call.retained call.lane then afterSwitch
+  else if call.pending then some call.lane else none
+
+def pollTraceWithKey : Option Nat → List ReceivePoll → List Bool
+  | _, [] => []
+  | key, call :: rest =>
+      pollable call.retained call.lane ::
+        pollTraceWithKey (rememberPendingPort key call) rest
+
+/-- Changing or clearing the old remembered port cannot affect which receipt
+    guards are checked, including when pending polls alternate between ports. -/
+theorem receive_poll_trace_ignores_remembered_port (key : Option Nat)
+    (calls : List ReceivePoll) :
+    pollTraceWithKey key calls = calls.map (fun call => pollable call.retained call.lane) := by
+  induction calls generalizing key with
+  | nil => rfl
+  | cons call rest ih => simp only [pollTraceWithKey, List.map_cons, ih]
+
+#print axioms receive_poll_trace_ignores_remembered_port
+
 end ParkedReceive

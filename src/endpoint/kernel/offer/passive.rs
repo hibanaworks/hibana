@@ -82,7 +82,6 @@ where
     pub(super) fn poll_resolve_pending_state(
         &mut self,
         state: &mut OfferResolveState<'r>,
-        pending_recv: &mut lane_port::PendingRecv,
         cx: &mut core::task::Context<'_>,
     ) -> Poll<RecvResult<ResolveTokenOutcome>> {
         match state.pending {
@@ -98,7 +97,6 @@ where
             }
             ResolvePendingState::IntrinsicPassiveProgress { selected_arm } => {
                 match self.await_intrinsic_passive_progress(
-                    pending_recv,
                     state.selection(),
                     Some(selected_arm),
                     &mut state.ingress,
@@ -119,7 +117,6 @@ where
         &mut self,
         input: PassiveRouteEvidenceInput,
         mut state: PassiveRouteEvidenceContext<'_, 'r>,
-        pending_recv: &mut lane_port::PendingRecv,
         cx: &mut core::task::Context<'_>,
     ) -> Poll<RecvResult<PassiveRouteEvidenceOutcome>> {
         let PassiveRouteEvidenceInput {
@@ -134,12 +131,7 @@ where
                 break;
             }
             if !wire_turn.has_polled() {
-                frame_evidence.record(self.poll_passive_wire_turn(
-                    selection,
-                    pending_recv,
-                    &mut state,
-                    cx,
-                )?);
+                frame_evidence.record(self.poll_passive_wire_turn(selection, &mut state, cx)?);
                 wire_turn = PassiveWireTurn::Polled;
                 continue;
             }
@@ -201,14 +193,12 @@ where
     fn poll_passive_wire_turn(
         &mut self,
         selection: OfferScopeSelection,
-        pending_recv: &mut lane_port::PendingRecv,
         state: &mut PassiveRouteEvidenceContext<'_, 'r>,
         cx: &mut core::task::Context<'_>,
     ) -> RecvResult<FrameEvidenceResolution> {
         let recv_lane_idx = selection.offer_lane as usize;
         let recv_lane = recv_lane_idx as u8;
         let frame = match self.poll_received_framed_transport_frame_for_lane(
-            pending_recv,
             recv_lane_idx,
             recv_lane,
             cx,

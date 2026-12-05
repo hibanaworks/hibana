@@ -172,7 +172,6 @@ where
     }
     pub(super) fn await_intrinsic_passive_progress(
         &mut self,
-        pending_recv: &mut lane_port::PendingRecv,
         selection: OfferScopeSelection,
         selected_arm: Option<u8>,
         ingress: &mut OfferStagedIngress<'r>,
@@ -198,12 +197,7 @@ where
             return Poll::Ready(Ok(()));
         };
         if !ingress.has_transport() {
-            return self.await_transport_payload_for_offer_lane(
-                pending_recv,
-                progress_lane,
-                ingress,
-                cx,
-            );
+            return self.await_transport_payload_for_offer_lane(progress_lane, ingress, cx);
         }
         Poll::Ready(Ok(()))
     }

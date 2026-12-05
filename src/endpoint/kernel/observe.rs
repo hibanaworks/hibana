@@ -41,14 +41,12 @@ where
 
     pub(in crate::endpoint::kernel) fn poll_received_transport_frame_for_lane(
         &mut self,
-        pending_recv: &mut lane_port::PendingRecv,
         lane_idx: usize,
         lane_wire: u8,
         cx: &mut core::task::Context<'_>,
     ) -> Poll<RecvResult<lane_port::PreambleFrame<'r>>> {
         let port = self.port_for_lane(lane_idx);
         let transport_poll = lane_port::poll_recv_frame_preamble(
-            pending_recv,
             port,
             self.context.sid.raw(),
             lane_wire,
@@ -75,12 +73,11 @@ where
 
     pub(in crate::endpoint::kernel) fn poll_received_framed_transport_frame_for_lane(
         &mut self,
-        pending_recv: &mut lane_port::PendingRecv,
         lane_idx: usize,
         lane_wire: u8,
         cx: &mut core::task::Context<'_>,
     ) -> Poll<RecvResult<lane_port::PreambleFrame<'r>>> {
-        match self.poll_received_transport_frame_for_lane(pending_recv, lane_idx, lane_wire, cx) {
+        match self.poll_received_transport_frame_for_lane(lane_idx, lane_wire, cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(frame)) => {
                 if frame.is_deterministic() {
@@ -119,13 +116,12 @@ where
     #[inline]
     pub(in crate::endpoint::kernel) fn poll_accepted_transport_frame(
         &mut self,
-        pending_recv: &mut lane_port::PendingRecv,
         lane_idx: usize,
         expected: lane_port::FrameExpectation,
         cx: &mut core::task::Context<'_>,
     ) -> Poll<RecvResult<lane_port::ReceivedFrame<'r>>> {
         let port = self.port_for_lane(lane_idx);
-        let transport_poll = lane_port::poll_recv_frame(pending_recv, port, expected, cx);
+        let transport_poll = lane_port::poll_recv_frame(port, expected, cx);
         self.reconcile_retirements();
         if let Some(kind) = self.session_fault() {
             if let Poll::Ready(Ok(frame)) = transport_poll {

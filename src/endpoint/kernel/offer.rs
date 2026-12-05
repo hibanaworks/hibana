@@ -124,7 +124,6 @@ where
                     incoming[word] = bit;
                     inspected_lanes[word] &= !bit;
                     let frame = match self.poll_any_active_offer_transport_frame(
-                        &mut state.pending_recv,
                         cx,
                         &mut inspected_lanes,
                         &incoming,
@@ -188,7 +187,6 @@ where
             };
             let frontier = self.read_projected_offer_frontier(frontier_visited, None)?;
             match self.poll_any_active_offer_transport_frame(
-                &mut state.pending_recv,
                 cx,
                 inspected_lanes,
                 &frontier.incoming,
@@ -269,7 +267,6 @@ where
                 inspected_lanes[word] |= bit;
                 loop {
                     let other = match self.poll_any_active_offer_transport_frame(
-                        &mut state.pending_recv,
                         cx,
                         inspected_lanes,
                         &frontier.incoming,
@@ -387,12 +384,7 @@ where
                 crate::invariant();
             };
             let collected = if stage.ingress.is_empty() {
-                self.collect_offer_ingress(
-                    &mut state.pending_recv,
-                    stage.facts,
-                    cx,
-                    inspected_lanes,
-                )
+                self.collect_offer_ingress(stage.facts, cx, inspected_lanes)
             } else {
                 Poll::Ready(Ok(None))
             };
@@ -413,12 +405,8 @@ where
                     // No selected-scope frame is owned yet. Keep independent
                     // active receive lanes armed while this scope is waiting.
                     let incoming = self.read_projected_incoming(inspected_lanes);
-                    match self.poll_any_active_offer_transport_frame(
-                        &mut state.pending_recv,
-                        cx,
-                        inspected_lanes,
-                        &incoming,
-                    ) {
+                    match self.poll_any_active_offer_transport_frame(cx, inspected_lanes, &incoming)
+                    {
                         Poll::Ready(Ok(Some(frame))) => {
                             let mut ingress = OfferStagedIngress::empty();
                             ingress.stage_transport(frame);
@@ -484,15 +472,14 @@ where
             else {
                 crate::invariant();
             };
-            let resolved =
-                match self.resolve_token(stage, &mut state.pending_recv, frontier_visited, cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(err)) => {
-                        stage.discard_terminal();
-                        return Poll::Ready(Err(err));
-                    }
-                    Poll::Ready(Ok(resolved)) => resolved,
-                };
+            let resolved = match self.resolve_token(stage, frontier_visited, cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => {
+                    stage.discard_terminal();
+                    return Poll::Ready(Err(err));
+                }
+                Poll::Ready(Ok(resolved)) => resolved,
+            };
             match resolved {
                 ResolveTokenOutcome::RestartFrontier => {
                     restart = Some((

@@ -42,23 +42,21 @@ where
     pub(super) fn resolve_token(
         &mut self,
         state: &mut OfferResolveState<'r>,
-        pending_recv: &mut super::lane_port::PendingRecv,
         frontier_visited: &mut FrontierVisitSet,
         cx: &mut core::task::Context<'_>,
     ) -> Poll<RecvResult<ResolveTokenOutcome>> {
         if !state.pending.is_ready() {
-            return self.poll_resolve_pending_state(state, pending_recv, cx);
+            return self.poll_resolve_pending_state(state, cx);
         }
 
-        let authority =
-            match self.collect_route_authority(state, pending_recv, frontier_visited, cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(RouteAuthorityOutcome::RestartFrontier)) => {
-                    return Poll::Ready(Ok(ResolveTokenOutcome::RestartFrontier));
-                }
-                Poll::Ready(Ok(RouteAuthorityOutcome::Resolved(authority))) => authority,
-                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-            };
+        let authority = match self.collect_route_authority(state, frontier_visited, cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Ok(RouteAuthorityOutcome::RestartFrontier)) => {
+                return Poll::Ready(Ok(ResolveTokenOutcome::RestartFrontier));
+            }
+            Poll::Ready(Ok(RouteAuthorityOutcome::Resolved(authority))) => authority,
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+        };
 
         // Resolver and wire/tap callbacks can retire a co-resident view. No
         // admission grant is constructed until those effects are reconciled.
@@ -66,20 +64,15 @@ where
         if let Some(kind) = self.session_fault() {
             return Poll::Ready(Err(RecvError::SessionFault(kind)));
         }
-        let resolved = match self.ensure_materialization_ready(
-            state,
-            pending_recv,
-            authority,
-            frontier_visited,
-            cx,
-        ) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Ok(MaterializationReadyOutcome::RestartFrontier)) => {
-                return Poll::Ready(Ok(ResolveTokenOutcome::RestartFrontier));
-            }
-            Poll::Ready(Ok(MaterializationReadyOutcome::Ready(resolved))) => resolved,
-            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-        };
+        let resolved =
+            match self.ensure_materialization_ready(state, authority, frontier_visited, cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(MaterializationReadyOutcome::RestartFrontier)) => {
+                    return Poll::Ready(Ok(ResolveTokenOutcome::RestartFrontier));
+                }
+                Poll::Ready(Ok(MaterializationReadyOutcome::Ready(resolved))) => resolved,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            };
 
         Poll::Ready(Ok(ResolveTokenOutcome::Resolved(resolved)))
     }
@@ -88,7 +81,6 @@ where
     fn collect_route_authority(
         &mut self,
         state: &mut OfferResolveState<'r>,
-        pending_recv: &mut super::lane_port::PendingRecv,
         frontier_visited: &mut FrontierVisitSet,
         cx: &mut core::task::Context<'_>,
     ) -> Poll<RecvResult<RouteAuthorityOutcome>> {
@@ -144,16 +136,11 @@ where
                     Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
                 }
             }
-            OfferAuthorityPath::PassiveEvidence => self.collect_passive_route_authority(
-                state,
-                pending_recv,
-                frontier_visited,
-                cx,
-                frame_evidence,
-            ),
+            OfferAuthorityPath::PassiveEvidence => {
+                self.collect_passive_route_authority(state, frontier_visited, cx, frame_evidence)
+            }
             OfferAuthorityPath::LocalSources => self.poll_route_authority_after_local_sources_miss(
                 state,
-                pending_recv,
                 frontier_visited,
                 cx,
                 frame_evidence,
@@ -205,18 +192,11 @@ where
     fn collect_passive_route_authority(
         &mut self,
         state: &mut OfferResolveState<'r>,
-        pending_recv: &mut super::lane_port::PendingRecv,
         frontier_visited: &mut FrontierVisitSet,
         cx: &mut core::task::Context<'_>,
         frame_evidence: FrameEvidenceResolution,
     ) -> Poll<RecvResult<RouteAuthorityOutcome>> {
-        match self.passive_evidence_authority(
-            state,
-            pending_recv,
-            frontier_visited,
-            cx,
-            frame_evidence,
-        ) {
+        match self.passive_evidence_authority(state, frontier_visited, cx, frame_evidence) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(PassiveRouteAuthorityOutcome::RestartFrontier)) => {
                 Poll::Ready(Ok(RouteAuthorityOutcome::RestartFrontier))
@@ -224,7 +204,6 @@ where
             Poll::Ready(Ok(PassiveRouteAuthorityOutcome::EvidenceOnly(frame_evidence))) => self
                 .collect_route_authority_after_passive_evidence_only(
                     state,
-                    pending_recv,
                     frontier_visited,
                     cx,
                     frame_evidence,
@@ -236,7 +215,6 @@ where
     fn collect_route_authority_after_passive_evidence_only(
         &mut self,
         state: &mut OfferResolveState<'r>,
-        pending_recv: &mut super::lane_port::PendingRecv,
         frontier_visited: &mut FrontierVisitSet,
         cx: &mut core::task::Context<'_>,
         frame_evidence: FrameEvidenceResolution,
@@ -258,7 +236,6 @@ where
         }
         self.poll_route_authority_after_local_sources_miss(
             state,
-            pending_recv,
             frontier_visited,
             cx,
             frame_evidence,
@@ -269,7 +246,6 @@ where
     fn poll_route_authority_after_local_sources_miss(
         &mut self,
         state: &mut OfferResolveState<'r>,
-        pending_recv: &mut super::lane_port::PendingRecv,
         frontier_visited: &mut FrontierVisitSet,
         cx: &mut core::task::Context<'_>,
         frame_evidence: FrameEvidenceResolution,
@@ -280,7 +256,6 @@ where
         {
             match self.defer_missing_route_authority(
                 state,
-                pending_recv,
                 frontier_visited,
                 cx,
                 IngressEvidenceState::Absent,
@@ -294,7 +269,7 @@ where
             }
         }
 
-        self.poll_or_defer_route_authority(state, pending_recv, frontier_visited, cx)
+        self.poll_or_defer_route_authority(state, frontier_visited, cx)
     }
 
     fn controller_resolver_authority(
@@ -318,7 +293,6 @@ where
     fn passive_evidence_authority(
         &mut self,
         state: &mut OfferResolveState<'r>,
-        pending_recv: &mut super::lane_port::PendingRecv,
         frontier_visited: &mut FrontierVisitSet,
         cx: &mut core::task::Context<'_>,
         frame_evidence: FrameEvidenceResolution,
@@ -334,7 +308,6 @@ where
                 &mut state.progress,
                 frontier_visited,
             ),
-            pending_recv,
             cx,
         ) {
             Poll::Pending => Poll::Pending,
@@ -354,7 +327,6 @@ where
     fn poll_or_defer_route_authority(
         &mut self,
         state: &mut OfferResolveState<'r>,
-        pending_recv: &mut super::lane_port::PendingRecv,
         frontier_visited: &mut FrontierVisitSet,
         cx: &mut core::task::Context<'_>,
     ) -> Poll<RecvResult<RouteAuthorityOutcome>> {
@@ -372,7 +344,6 @@ where
         }
         match self.defer_missing_route_authority(
             state,
-            pending_recv,
             frontier_visited,
             cx,
             state.ingress.evidence_state(),
@@ -410,7 +381,6 @@ where
     fn defer_missing_route_authority(
         &mut self,
         state: &mut OfferResolveState<'r>,
-        pending_recv: &mut super::lane_port::PendingRecv,
         frontier_visited: &mut FrontierVisitSet,
         cx: &mut core::task::Context<'_>,
         ingress: IngressEvidenceState,
@@ -429,12 +399,7 @@ where
             FrontierDeferOutcome::Continue => Poll::Pending,
             FrontierDeferOutcome::Yielded => {
                 state.pending.arm_yield_restart();
-                self.poll_resolve_pending_as(
-                    state,
-                    pending_recv,
-                    cx,
-                    RouteResolveOutcome::RestartFrontier,
-                )
+                self.poll_resolve_pending_as(state, cx, RouteResolveOutcome::RestartFrontier)
             }
         }
     }
@@ -442,11 +407,10 @@ where
     pub(super) fn poll_resolve_pending_as<Outcome>(
         &mut self,
         state: &mut OfferResolveState<'r>,
-        pending_recv: &mut super::lane_port::PendingRecv,
         cx: &mut core::task::Context<'_>,
         restart: Outcome,
     ) -> Poll<RecvResult<Outcome>> {
-        match self.poll_resolve_pending_state(state, pending_recv, cx) {
+        match self.poll_resolve_pending_state(state, cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(ResolveTokenOutcome::RestartFrontier)) => Poll::Ready(Ok(restart)),
             Poll::Ready(Ok(ResolveTokenOutcome::Resolved(_))) => {

@@ -52,7 +52,6 @@ pub(crate) trait RecvKernelEndpoint<'r> {
         &mut self,
         logical_label: u8,
         payload_kind: crate::eff::EventPayload,
-        state: &mut super::recv::RecvState,
         cx: &mut core::task::Context<'_>,
     ) -> Poll<RecvResult<super::recv::MatchedRecvFrame<'r>>>;
 
@@ -77,7 +76,6 @@ pub(crate) trait BranchRecvKernelEndpoint<'r> {
     fn poll_branch_recv_kernel_transport_payload(
         &mut self,
         meta: RecvMeta,
-        pending_recv: &mut lane_port::PendingRecv,
         cx: &mut core::task::Context<'_>,
     ) -> Poll<RecvResult<lane_port::ReceivedFrame<'r>>>;
 
@@ -131,10 +129,9 @@ pub(crate) fn kernel_recv<'r>(
     logical_label: u8,
     payload_kind: crate::eff::EventPayload,
     validate: for<'a> fn(Payload<'a>) -> Result<(), CodecError>,
-    state: &mut super::recv::RecvState,
     cx: &mut core::task::Context<'_>,
 ) -> Poll<RecvResult<crate::endpoint::transfer::RecvOutput<'r>>> {
-    match endpoint.poll_recv_kernel_frame_source(logical_label, payload_kind, state, cx) {
+    match endpoint.poll_recv_kernel_frame_source(logical_label, payload_kind, cx) {
         Poll::Pending => Poll::Pending,
         Poll::Ready(Ok(frame)) => {
             Poll::Ready(
@@ -157,7 +154,6 @@ pub(crate) fn kernel_branch_recv<'r>(
     logical_label: u8,
     payload_kind: crate::eff::EventPayload,
     validate: for<'a> fn(Payload<'a>) -> Result<(), CodecError>,
-    state: &mut super::branch_recv::BranchRecvState,
     cx: &mut core::task::Context<'_>,
 ) -> Poll<RecvResult<crate::endpoint::transfer::RecvOutput<'r>>> {
     if !endpoint.has_branch_recv_kernel_branch() {
@@ -170,11 +166,7 @@ pub(crate) fn kernel_branch_recv<'r>(
             Poll::Pending => return Poll::Pending,
         };
     if let Some(meta) = prepared_meta {
-        let frame = match endpoint.poll_branch_recv_kernel_transport_payload(
-            meta,
-            state.pending_recv_mut(),
-            cx,
-        ) {
+        let frame = match endpoint.poll_branch_recv_kernel_transport_payload(meta, cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Ok(payload)) => payload,
             Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),

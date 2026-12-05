@@ -506,12 +506,10 @@ where
     fn poll_branch_recv_kernel_transport_payload(
         &mut self,
         meta: crate::global::typestate::RecvMeta,
-        pending_recv: &mut lane_port::PendingRecv,
         cx: &mut core::task::Context<'_>,
     ) -> Poll<RecvResult<lane_port::ReceivedFrame<'r>>> {
         let lane_idx = meta.lane as usize;
         self.poll_accepted_transport_frame(
-            pending_recv,
             lane_idx,
             lane_port::FrameExpectation {
                 session_raw: self.context.sid.raw(),

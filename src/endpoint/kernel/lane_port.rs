@@ -64,45 +64,6 @@ impl SendInput {
     }
 }
 
-pub(crate) struct PendingRecv {
-    port_key: Option<*const ()>,
-}
-
-impl PendingRecv {
-    #[inline]
-    pub(super) const fn new() -> Self {
-        Self { port_key: None }
-    }
-
-    #[inline]
-    fn clear(&mut self) {
-        self.port_key = None;
-    }
-
-    #[inline]
-    fn port_key_for<'r, T>(port: &Port<'r, T>) -> *const ()
-    where
-        T: Transport + 'r,
-    {
-        core::ptr::from_ref(port).cast()
-    }
-
-    #[inline]
-    fn begin_poll<'r, T>(&mut self, port: &Port<'r, T>)
-    where
-        T: Transport + 'r,
-    {
-        let port_key = Self::port_key_for(port);
-        if self.port_key != Some(port_key) {
-            self.clear();
-        }
-        if port.has_unresolved_recv_frame() {
-            crate::invariant();
-        }
-        self.port_key = Some(port_key);
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SendIoState {
     Unpolled,
@@ -244,7 +205,6 @@ pub(crate) unsafe fn endpoint_resident_payload<'a>(payload: Payload<'_>) -> Payl
 }
 
 pub(super) fn poll_recv_frame<'r, T>(
-    pending: &mut PendingRecv,
     port: &Port<'r, T>,
     expected: FrameExpectation,
     cx: &mut Context<'_>,
@@ -252,12 +212,11 @@ pub(super) fn poll_recv_frame<'r, T>(
 where
     T: Transport + 'r,
 {
-    let (payload, observed, resolution) =
-        match poll_recv_payload(pending, port, expected.session_raw, cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Ok(frame)) => frame,
-            Poll::Ready(Err(err)) => return Poll::Ready(Err(RecvError::Transport(err))),
-        };
+    let (payload, observed, resolution) = match poll_recv_payload(port, expected.session_raw, cx) {
+        Poll::Pending => return Poll::Pending,
+        Poll::Ready(Ok(frame)) => frame,
+        Poll::Ready(Err(err)) => return Poll::Ready(Err(RecvError::Transport(err))),
+    };
     let Some(observation) = observed else {
         return Poll::Ready(Ok(ReceivedFrame::from_descriptor_checked_payload(
             port,
@@ -308,7 +267,6 @@ where
 }
 
 pub(super) fn poll_recv_frame_preamble<'r, T>(
-    pending: &mut PendingRecv,
     port: &Port<'r, T>,
     expected_session_raw: u32,
     expected_lane_wire: u8,
@@ -318,12 +276,11 @@ pub(super) fn poll_recv_frame_preamble<'r, T>(
 where
     T: Transport + 'r,
 {
-    let (payload, observed, resolution) =
-        match poll_recv_payload(pending, port, expected_session_raw, cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Ok(frame)) => frame,
-            Poll::Ready(Err(err)) => return Poll::Ready(Err(RecvError::Transport(err))),
-        };
+    let (payload, observed, resolution) = match poll_recv_payload(port, expected_session_raw, cx) {
+        Poll::Pending => return Poll::Pending,
+        Poll::Ready(Ok(frame)) => frame,
+        Poll::Ready(Err(err)) => return Poll::Ready(Err(RecvError::Transport(err))),
+    };
     if let Some(observation) = observed
         && let Some(kind) = observation.mismatch_preamble(
             expected_session_raw,
@@ -359,7 +316,6 @@ type ObservedPayload<'r> = (
 );
 
 fn poll_recv_payload<'r, T>(
-    pending: &mut PendingRecv,
     port: &Port<'r, T>,
     session_raw: u32,
     cx: &mut Context<'_>,
@@ -367,28 +323,27 @@ fn poll_recv_payload<'r, T>(
 where
     T: Transport + 'r,
 {
-    pending.begin_poll(port);
+    if port.has_unresolved_recv_frame() {
+        crate::invariant();
+    }
     let transport = port.transport();
     let rx_ptr = port.rx_ptr();
     let poll =
         port.with_transport_callback(crate::session::types::SessionId::new(session_raw), || {
-            // SAFETY: Port owns the lane's Rx. No frame receipt is outstanding,
-            // and PendingRecv serializes in-flight polls by port identity.
+            // SAFETY: The endpoint kernel holds the actor's operation lease
+            // and mutable progress borrow. Port owns this Rx, and no frame
+            // receipt is outstanding.
             unsafe { transport.poll_recv(&mut *rx_ptr, cx) }
         });
     match poll {
         Poll::Pending => Poll::Pending,
-        Poll::Ready(Err(err)) => {
-            pending.clear();
-            Poll::Ready(Err(err))
-        }
+        Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
         Poll::Ready(Ok(received)) => {
             received.resolution().preview();
             let observed = received
                 .evidence()
                 .frame_header()
                 .map(FrameObservation::from_header);
-            pending.clear();
             Poll::Ready(Ok((received.payload(), observed, received.resolution())))
         }
     }

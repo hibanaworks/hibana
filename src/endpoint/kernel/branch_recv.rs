@@ -1,11 +1,8 @@
 //! Branch-recv path helpers for `RouteBranch::recv`.
 
 mod finish;
-mod state;
 
 use core::task::Poll;
-
-pub(crate) use state::BranchRecvState;
 
 use super::decision_state::RouteState;
 use super::{

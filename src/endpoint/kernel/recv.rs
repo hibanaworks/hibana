@@ -31,19 +31,6 @@ mod matching;
 pub(crate) use evidence::MatchedRecvFrame;
 pub(in crate::endpoint::kernel) use evidence::RecvDescriptor;
 
-pub(crate) struct RecvState {
-    pending_recv: lane_port::PendingRecv,
-}
-
-impl RecvState {
-    #[inline]
-    pub(crate) const fn new() -> Self {
-        Self {
-            pending_recv: lane_port::PendingRecv::new(),
-        }
-    }
-}
-
 impl<'r, T> OperationKernel<'_, 'r, T>
 where
     T: Transport + 'r,
@@ -111,7 +98,6 @@ where
         &mut self,
         target_label: u8,
         target_payload: crate::eff::EventPayload,
-        pending_recv: &mut lane_port::PendingRecv,
         cx: &mut core::task::Context<'_>,
     ) -> Poll<RecvResult<MatchedRecvFrame<'r>>> {
         let lane_limit = self.progress.cursor.logical_lane_count();
@@ -168,12 +154,7 @@ where
                 }
                 continue;
             }
-            let frame = match self.poll_received_transport_frame_for_lane(
-                pending_recv,
-                lane_idx,
-                lane_wire,
-                cx,
-            ) {
+            let frame = match self.poll_received_transport_frame_for_lane(lane_idx, lane_wire, cx) {
                 Poll::Pending => {
                     pending_lane = true;
                     continue;
@@ -267,7 +248,6 @@ where
                 target_label,
                 target_payload,
                 &words,
-                pending_recv,
                 cx,
             )?)
         {
@@ -294,7 +274,6 @@ where
         target_label: u8,
         target_payload: crate::eff::EventPayload,
         inspected: &[LaneWord; LANE_SET_VIEW_WORDS],
-        pending_recv: &mut lane_port::PendingRecv,
         cx: &mut core::task::Context<'_>,
     ) -> RecvResult<bool> {
         let incoming = self.read_projected_incoming(inspected);
@@ -318,15 +297,11 @@ where
                 }
                 continue;
             }
-            let frame = match self.poll_received_transport_frame_for_lane(
-                pending_recv,
-                lane_idx,
-                lane_idx as u8,
-                cx,
-            ) {
-                Poll::Pending => continue,
-                Poll::Ready(result) => result?,
-            };
+            let frame =
+                match self.poll_received_transport_frame_for_lane(lane_idx, lane_idx as u8, cx) {
+                    Poll::Pending => continue,
+                    Poll::Ready(result) => result?,
+                };
             if frame.is_deterministic() {
                 // A headerless frame carries no evidence about another
                 // contract. Leave its interpretation to that contract's call.
@@ -491,11 +466,9 @@ where
         &mut self,
         logical_label: u8,
         payload_kind: crate::eff::EventPayload,
-        state: &mut RecvState,
         cx: &mut core::task::Context<'_>,
     ) -> Poll<RecvResult<MatchedRecvFrame<'r>>> {
-        let pending_recv = &mut state.pending_recv;
-        self.poll_recv_frame_source(logical_label, payload_kind, pending_recv, cx)
+        self.poll_recv_frame_source(logical_label, payload_kind, cx)
     }
 
     #[inline]
