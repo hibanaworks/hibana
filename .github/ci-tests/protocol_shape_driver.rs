@@ -797,11 +797,23 @@ async fn replay(
                 Some(&observation.cut),
                 "a pre-I/O rejection changed progress, custody, fault or a retained preview: {command:?}"
             );
-            assert_eq!(
-                captured.borrow().len(),
-                call_records,
-                "a pre-I/O rejection emitted an observation: {command:?}"
-            );
+            // A resolver can choose a fork that needs an exact branch even
+            // when another choice admits the whole send. Its decision is
+            // audited at return, before any route or Endpoint commit.
+            for (producer, event) in &captured.borrow()[call_records..] {
+                use hibana::runtime::tap;
+                let id = (event.arg1() & 0xffff) as usize;
+                assert!(
+                    !command.receive
+                        && event.id() == tap::RESOLVER_AUDIT
+                        && *producer == observation.cut.actor.actor
+                        && event.arg0() == sid.raw()
+                        && event.causal_key() >> 8 == u16::from(*producer)
+                        && programs.resolver_roles.get(id) == Some(&view)
+                        && event.causal_key() & 255 == u16::from(decisions.choose(id).index()),
+                    "a pre-I/O rejection emitted an effect or wrong resolver audit: {command:?}: {event:?}"
+                );
+            }
         }
         if let Some(observation) = observation.as_mut() {
             let events = captured.borrow();

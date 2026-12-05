@@ -66,6 +66,11 @@ and the whole call is ambiguous or selects another ready occurrence with the
 same contract. Lean checks all direct and parked answers at that cut and
 retains their resolver inputs. Scoped executions and their admission probes
 still cover the continuation.
+The whole-send replay also checks that a rejected call leaves the actor cut
+unchanged and emits no transport, route or Endpoint effect. A resolver that
+selects an ambiguous parallel arm still emits its decision audit. The driver
+checks the audit against the call's actor, session, controller and resolver
+input. Calls with no eligible alternative reject before resolution.
 The delegated-file catalog includes a repeated request with parallel replies to
 the file view and its physical holder, both reply orders and two visits. The
 real Endpoint regression additionally retains the next send Future before the

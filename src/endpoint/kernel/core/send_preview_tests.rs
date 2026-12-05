@@ -258,6 +258,8 @@ async fn an_ambiguous_route_arm_does_not_reject_an_unambiguous_resolved_send()
     let mut sender = runtime.enter(session, &sender_program).unwrap();
     let mut receiver = runtime.enter(session, &receiver_program).unwrap();
     let mut service = runtime.enter(session, &service_program).unwrap();
+    let mut tap = runtime.tap();
+    tap.by_ref().for_each(drop);
 
     let error = (sender.send::<Shared>(&()))
         .await
@@ -265,6 +267,12 @@ async fn an_ambiguous_route_arm_does_not_reject_an_unambiguous_resolved_send()
     assert!(error.is_unavailable(), "{error:?}");
     assert_eq!(decision.1.get(), 1);
     assert!(network.queue_is_empty());
+    let audit = tap.next().expect("the selected arm must be audited");
+    assert_eq!(audit.id(), crate::runtime::tap::RESOLVER_AUDIT);
+    assert_eq!(audit.arg0(), session.raw());
+    assert_eq!(audit.arg1(), 17);
+    assert_eq!(audit.causal_key(), 1);
+    assert!(tap.next().is_none());
 
     decision.0.set(DecisionArm::Left);
     sender.send::<Shared>(&()).await?;
