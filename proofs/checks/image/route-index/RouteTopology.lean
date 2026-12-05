@@ -359,4 +359,20 @@ theorem offer_next_head_pruned (leftContains : Nat → Bool) (chain : List Nat)
 
 #print axioms offer_next_head_pruned
 
+/-- After validating the target as a right-arm witness, every later lookup
+    needs only the cached source interval of the left arm. -/
+theorem checked_target_reduces_route_separation
+    (start split stop candidate target : Nat) (right : split ≤ target ∧ target < stop) :
+    ((start ≤ candidate ∧ candidate < split ∧ split ≤ target ∧ target < stop) ∨
+      (start ≤ target ∧ target < split ∧ split ≤ candidate ∧ candidate < stop)) ↔
+      start ≤ candidate ∧ candidate < split := by
+  constructor
+  · rintro (⟨lower, upper, _, _⟩ | ⟨_, beforeSplit, _, _⟩)
+    · exact ⟨lower, upper⟩
+    · exact (Nat.not_lt_of_ge right.1 beforeSplit).elim
+  · rintro ⟨lower, upper⟩
+    exact Or.inl ⟨lower, upper, right.1, right.2⟩
+
+#print axioms checked_target_reduces_route_separation
+
 end Hibana.RouteTopology

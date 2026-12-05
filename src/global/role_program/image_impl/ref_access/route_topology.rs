@@ -12,7 +12,6 @@ struct OfferAlternativeReader<'a> {
     image: &'a RoleImageRef,
     bytes: &'a [u8],
     count: usize,
-    route_scopes: usize,
     route_index: usize,
     permutation: usize,
     heads: usize,
@@ -32,7 +31,6 @@ impl<'a> OfferAlternativeReader<'a> {
             image,
             bytes: image.blob.as_slice(),
             count,
-            route_scopes: image.columns.route_scopes.offset as usize,
             route_index: image.route_index_start as usize,
             permutation,
             heads,
@@ -49,24 +47,8 @@ impl<'a> OfferAlternativeReader<'a> {
         self.keys[step]
     }
 
-    const fn left_contains(&self, target: u16, step: usize) -> bool {
-        let slot = read_u16(self.bytes, self.forks + target as usize * 2);
-        let scope = match ScopeId::decode_raw(read_u16(
-            self.bytes,
-            self.route_scopes + slot as usize * 2,
-        )) {
-            Some(scope) => scope,
-            None => invalid_resident_descriptor(),
-        };
-        self.image.program().source_route_separates(
-            scope,
-            self.effect(step),
-            self.effect(target as usize),
-        )
-    }
-
-    const fn expected_fork(&self, before: usize, after: usize) -> Option<usize> {
-        let Some((scope, _)) = self
+    const fn expected_fork(&self, before: usize, after: usize) -> Option<(usize, [u16; 2])> {
+        let Some((scope, left)) = self
             .image
             .program()
             .source_separating_route(self.effect(before), self.effect(after))
@@ -80,7 +62,7 @@ impl<'a> OfferAlternativeReader<'a> {
         if slot == u16::MAX {
             invalid_resident_descriptor();
         }
-        Some(slot as usize)
+        Some((slot as usize, [left.start, left.end]))
     }
 }
 
@@ -154,6 +136,7 @@ impl RoleImageRef {
             return;
         }
         let mut active = u16::MAX;
+        let mut left_witnesses = [[0; 2]; E];
         let mut slot = plan.count;
         let mut current = read_u16(plan.bytes, plan.permutation + (slot - 1) * 2) as usize;
         let mut current_key = plan.key(current);
@@ -177,7 +160,12 @@ impl RoleImageRef {
             };
             if slot != 0 {
                 if previous_key == current_key {
-                    while active != u16::MAX && !plan.left_contains(active, previous) {
+                    let before = plan.effects[previous];
+                    while active != u16::MAX {
+                        let [start, split] = left_witnesses[active as usize];
+                        if start <= before && before < split {
+                            break;
+                        }
                         active = read_u16(plan.bytes, plan.outer + active as usize * 2);
                     }
                     expected_fork = plan.expected_fork(previous, current);
@@ -188,13 +176,16 @@ impl RoleImageRef {
             let fork = read_u16(plan.bytes, plan.forks + current * 2);
             let outer = read_u16(plan.bytes, plan.outer + current * 2);
             match expected_fork {
-                Some(expected) => {
+                Some((expected, left)) => {
                     if fork as usize != expected
                         || outer != active
                         || (outer != u16::MAX && outer as usize <= current)
                     {
                         invalid_resident_descriptor();
                     }
+                    // The source separator certifies the right witness.
+                    // Older rows only need membership in the left interval.
+                    left_witnesses[current] = left;
                     active = current as u16;
                 }
                 None => {

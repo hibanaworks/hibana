@@ -142,7 +142,7 @@ impl CompiledProgramRef {
         &self,
         before: usize,
         after: usize,
-    ) -> Option<(ScopeId, usize)> {
+    ) -> Option<(ScopeId, core::ops::Range<u16>)> {
         if before >= after || after >= self.columns.atom_count() {
             return None;
         }
@@ -153,7 +153,7 @@ impl CompiledProgramRef {
         if bytes[row + 8] == ScopeKind::Route as u8 {
             Some((
                 ScopeId::route((row / 9) as u16),
-                source_order_word(bytes, row + 2) as usize,
+                source_order_word(bytes, row)..source_order_word(bytes, row + 2),
             ))
         } else {
             None

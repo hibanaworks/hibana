@@ -327,7 +327,9 @@ fn compare<const E: usize, const B: usize>(tree: &Tree) {
             );
             let expected = before(first, second);
             assert_eq!(
-                image.source_separating_route(first, second),
+                image
+                    .source_separating_route(first, second)
+                    .map(|(route, left)| (route, left.end as usize)),
                 tree.separating_route(first, second, 0, 0),
                 "separating route {tree:?}: {first}->{second}"
             );
