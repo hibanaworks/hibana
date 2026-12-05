@@ -483,6 +483,8 @@ structure ShapePlan (source : Source) where
   entryChoices : List SourcePoint → List SourcePoint → List Nat → Bool
   entryChoices_eq : ∀ before after choice,
     entryChoices before after choice = shapeEntryChoices plan before after choice
+  origins : Array Nat
+  origins_eq : origins = ((plan.unfolding.occurrences 0).map Prod.fst).toArray
 
 def ShapePlan.of (plan : SourceOccurrenceCut source) : ShapePlan source :=
   let originals := shapeResolvers source 0
@@ -493,7 +495,7 @@ def ShapePlan.of (plan : SourceOccurrenceCut source) : ShapePlan source :=
     shapeResumptionRows plan, rfl,
     (fun event => (messages.find? (fun entry => entry.1 == event)).map Prod.snd), fun _ => rfl,
     shapeEntryChoicesFrom originals resolvers occurrences plan.path.selections,
-    fun _ _ _ => rfl⟩
+    fun _ _ _ => rfl, (occurrences.map Prod.fst).toArray, rfl⟩
 
 theorem ShapePlan.entryChoices_matches_source (prepared : ShapePlan source)
     (before after : List SourcePoint) (choice : List Nat) :
@@ -504,6 +506,13 @@ theorem ShapePlan.message_matches_source (prepared : ShapePlan source) (event : 
     prepared.message event = shapeMessage? source event := prepared.message_eq event
 
 #print axioms ShapePlan.message_matches_source
+
+theorem ShapePlan.origin_matches_unfolding (prepared : ShapePlan source) (event : Nat) :
+    prepared.origins[event]? =
+      ((prepared.plan.unfolding.occurrences 0)[event]?).map Prod.fst := by
+  simp [prepared.origins_eq]
+
+#print axioms ShapePlan.origin_matches_unfolding
 
 def ShapePlan.ready (prepared : ShapePlan source) (observed : SourcePoint → Bool)
     (point : SourcePoint) : Bool :=
@@ -1918,13 +1927,23 @@ def shapeOccurrenceStep (states : List (ShapePlan source × List SourcePoint))
   states.flatMap fun (plan, points) =>
     let observed := shapeObservationBits points
     plan.plan.path.bindings.filterMap fun entry =>
-      if entry.1 != command / 2 then none else do
+      if plan.origins[entry.1]? != some (command / 2) then none else do
         let after ← shapeBindingStep plan points observed entry (command % 2 == 1)
         if plan.entryChoices points after choice then some (plan, after) else none
 
 def shapeOccurrenceStates (plan : ShapePlan source) (word : List Nat) (inputs : List (List Nat)) :=
   (word.zip inputs).foldl (fun states (command, choice) =>
     shapeOccurrenceStep states command choice) [(plan, [])]
+
+-- A second visit advances the expanded binding while the runtime still
+-- reports the same original source event.
+theorem second_visit_keeps_the_original_committed_event :
+    let source := Source.roll (.send ⟨⟨0, 0⟩, ⟨0, 1⟩, 3, .wire 0⟩)
+    (shapePlans source).any (fun plan =>
+      !(shapeOccurrenceStates (ShapePlan.of plan) [0, 1, 0] [[], [], []]).isEmpty) = true := by
+  decide
+
+#print axioms second_visit_keeps_the_original_committed_event
 
 def shapeObservedCommands (commits : List (List Nat)) : List Nat :=
   commits.filterMap fun record =>
