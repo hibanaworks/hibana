@@ -1,6 +1,6 @@
 //! Construction-only lane summaries for lexical parallel borrows. Rows live
 //! after route bitmaps in the same immutable lane-byte column.
-use super::{event_rows::RoleLocalDirection, projection::LocalRows};
+use super::{OperationIndex, projection::LocalRows};
 use crate::global::const_dsl::{EffList, parallel_arm_ranges_from_enter};
 
 pub(super) const HEADER_BYTES: usize = 6;
@@ -12,19 +12,6 @@ pub(super) struct MaskRow {
     stop: u16,
     len: u8,
     bits: [u8; MASK_BYTES],
-}
-
-const fn logical_view<const E: usize>(
-    effects: &EffList<E>,
-    rows: LocalRows<'_, E>,
-    event: usize,
-    side: usize,
-) -> u8 {
-    let atom = effects.atom_at(event);
-    match rows.direction(effects, event, side) {
-        RoleLocalDirection::Local | RoleLocalDirection::Send => atom.from,
-        RoleLocalDirection::Recv => atom.to,
-    }
 }
 
 impl MaskRow {
@@ -52,8 +39,7 @@ impl MaskRow {
 
 /// Compiler iterator workspace. Nothing here is attached to a live session.
 pub(super) struct MaskRows {
-    marker: usize,
-    arm: u8,
+    arm_cursor: usize,
     range: Option<(usize, usize)>,
     views: [u8; MASK_BYTES],
     lanes: [[u8; MASK_BYTES]; 256],
@@ -63,8 +49,7 @@ pub(super) struct MaskRows {
 impl MaskRows {
     pub(super) const fn new() -> Self {
         Self {
-            marker: 0,
-            arm: 0,
+            arm_cursor: 0,
             range: None,
             views: [0; MASK_BYTES],
             lanes: [[0; MASK_BYTES]; 256],
@@ -75,7 +60,7 @@ impl MaskRows {
     pub(super) const fn next<const E: usize>(
         &mut self,
         effects: &EffList<E>,
-        rows: LocalRows<'_, E>,
+        (rows, operations): (LocalRows<'_, E>, &OperationIndex<E>),
     ) -> Option<MaskRow> {
         loop {
             if let Some((start, stop)) = self.range {
@@ -101,59 +86,137 @@ impl MaskRows {
                 }
                 self.range = None;
             }
-            let markers = effects.scope_markers();
-            if self.marker == markers.len() {
+            let Some((start, stop)) = Self::next_arm(effects, &mut self.arm_cursor) else {
                 return None;
-            }
-            let Some((left_start, left_stop, right_start, right_stop)) =
-                parallel_arm_ranges_from_enter(markers, self.marker)
-            else {
-                self.marker += 1;
-                self.arm = 0;
-                continue;
             };
-            let (start, stop) = if self.arm == 0 {
-                self.arm = 1;
-                (left_start, left_stop)
-            } else {
-                self.marker += 1;
-                self.arm = 0;
-                (right_start, right_stop)
-            };
-            if rows.range(effects, start, stop).is_absent_or_zero_len() {
+            let local = rows.range(effects, start, stop);
+            if local.is_absent_or_zero_len() {
                 continue;
             }
             self.range = Some((start, stop));
-            if start >= stop || stop > effects.len() || stop > u16::MAX as usize {
-                crate::invariant();
-            }
-            let mut event = start;
-            while event < stop {
-                let mut side = 0;
-                while side < rows.count(effects, event) {
-                    let view = logical_view(effects, rows, event, side) as usize;
-                    self.views[view / 8] |= 1 << (view % 8);
-                    let lane = effects.atom_at(event).lane as usize;
-                    self.lanes[view][lane / 8] |= 1 << (lane % 8);
-                    let len = (lane / 8 + 1) as u8;
-                    if len > self.lengths[view] {
-                        self.lengths[view] = len;
-                    }
-                    side += 1;
+            let mut step = local.start();
+            let end = local.end();
+            while step < end {
+                let key = operations.view_lane_key(step);
+                let view = (key >> 8) as usize;
+                let lane = key as u8 as usize;
+                self.views[view / 8] |= 1 << (view % 8);
+                self.lanes[view][lane / 8] |= 1 << (lane % 8);
+                let len = (lane / 8 + 1) as u8;
+                if len > self.lengths[view] {
+                    self.lengths[view] = len;
                 }
-                event += 1;
+                step += 1;
             }
         }
     }
 
-    pub(super) const fn byte_len<const E: usize>(
+    const fn next_arm<const E: usize>(
         effects: &EffList<E>,
-        rows: LocalRows<'_, E>,
+        cursor: &mut usize,
+    ) -> Option<(usize, usize)> {
+        let markers = effects.scope_markers();
+        while *cursor / 2 < markers.len() {
+            let marker = *cursor / 2;
+            let Some((left_start, left_stop, right_start, right_stop)) =
+                parallel_arm_ranges_from_enter(markers, marker)
+            else {
+                *cursor = 2 * (marker + 1);
+                continue;
+            };
+            let (start, stop) = if *cursor % 2 == 0 {
+                (left_start, left_stop)
+            } else {
+                (right_start, right_stop)
+            };
+            *cursor += 1;
+            if start < stop {
+                if stop > effects.len() || stop > u16::MAX as usize {
+                    crate::invariant();
+                }
+                return Some((start, stop));
+            }
+        }
+        None
+    }
+
+    #[cfg(all(test, hibana_repo_tests))]
+    pub(super) const fn next_reference<const E: usize>(
+        &mut self,
+        effects: &EffList<E>,
+        role: u8,
+    ) -> Option<MaskRow> {
+        while let Some((start, stop)) = Self::next_arm(effects, &mut self.arm_cursor) {
+            let mut bits = [0; MASK_BYTES];
+            let mut len = 0;
+            let mut event = start;
+            while event < stop {
+                let atom = effects.atom_at(event);
+                if atom.from == role || atom.to == role {
+                    let lane = atom.lane as usize;
+                    bits[lane / 8] |= 1 << (lane % 8);
+                    let used = (lane / 8 + 1) as u8;
+                    if used > len {
+                        len = used;
+                    }
+                }
+                event += 1;
+            }
+            if len != 0 {
+                return Some(MaskRow {
+                    view: role,
+                    start: start as u16,
+                    stop: stop as u16,
+                    len,
+                    bits,
+                });
+            }
+        }
+        None
+    }
+
+    #[cfg(all(test, hibana_repo_tests))]
+    pub(super) const fn reference_byte_len<const E: usize>(
+        effects: &EffList<E>,
+        role: u8,
     ) -> usize {
         let mut cursor = Self::new();
         let mut bytes = 0;
-        while let Some(row) = cursor.next(effects, rows) {
+        while let Some(row) = cursor.next_reference(effects, role) {
             bytes += row.len();
+        }
+        bytes
+    }
+
+    pub(super) const fn byte_len<const E: usize>(
+        effects: &EffList<E>,
+        (rows, operations): (LocalRows<'_, E>, &OperationIndex<E>),
+    ) -> usize {
+        let mut cursor = 0;
+        let mut bytes = 0;
+        while let Some((start, stop)) = Self::next_arm(effects, &mut cursor) {
+            let local = rows.range(effects, start, stop);
+            if local.is_absent_or_zero_len() {
+                continue;
+            }
+            // The first operation for a view adds its header. Additional
+            // operations only increase the byte count if their lane extends it.
+            let mut lengths = [0u8; 256];
+            let mut step = local.start();
+            let end = local.end();
+            while step < end {
+                let key = operations.view_lane_key(step);
+                let length = key as u8 / 8 + 1;
+                let previous = &mut lengths[(key >> 8) as usize];
+                if length > *previous {
+                    if *previous == 0 {
+                        bytes += HEADER_BYTES;
+                    }
+                    bytes += (length - *previous) as usize;
+                    *previous = length;
+                }
+                step += 1;
+            }
         }
         bytes
     }

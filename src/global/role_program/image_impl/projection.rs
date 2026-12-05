@@ -28,7 +28,7 @@ pub(super) use crate::global::const_dsl::route_arm_event_ranges_for_scope as rou
 pub(super) use crate::global::const_dsl::route_scope_slot_for_scope;
 pub(super) use crate::global::const_dsl::scope_segment_end_from_enter as scope_segment_end;
 pub(super) use dependency::DependencyCursor;
-pub(super) use lanes::{LANE_BITMAP_BYTES, LocalLaneFacts};
+pub(super) use lanes::LocalLaneFacts;
 pub(super) use resident::ResidentRowCursor;
 pub(super) use route::{RouteCommitCursor, route_commit_row_count};
 pub(crate) use scope_facts::ScopeFacts;

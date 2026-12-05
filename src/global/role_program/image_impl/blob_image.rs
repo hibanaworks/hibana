@@ -229,8 +229,10 @@ impl<const N: usize> RoleImageBytes<N> {
             panic!("role image plan mismatch");
         }
 
-        let active_lane_facts =
-            projection::LocalLaneFacts::for_eff_range(eff_list, rows, 0, eff_list.len());
+        let active_lane_facts = projection::LocalLaneFacts::from_operations(
+            operations,
+            rows.range(eff_list, 0, eff_list.len()),
+        );
         let active_lane_row = out.write_lane_bit_row(columns.lane_bits, 0, &active_lane_facts);
         let mut lane_bit_row = active_lane_row.end();
 
@@ -324,8 +326,9 @@ impl<const N: usize> RoleImageBytes<N> {
                 let mut arm = 0usize;
                 while arm < 2 {
                     let (start_eff, end_eff) = ranges[arm];
-                    let lane_facts = projection::LocalLaneFacts::for_eff_range(
-                        eff_list, rows, start_eff, end_eff,
+                    let lane_facts = projection::LocalLaneFacts::from_operations(
+                        operations,
+                        rows.range(eff_list, start_eff, end_eff),
                     );
                     let local_row = lane_facts.local_row();
                     local_rows[arm] = local_row;
@@ -343,8 +346,6 @@ impl<const N: usize> RoleImageBytes<N> {
                     let written_steps = out.write_route_arm_lane_steps(
                         columns.route_arm_lane_step_rows,
                         route_arm_lane_step_row,
-                        eff_list,
-                        rows,
                         &lane_facts,
                     );
                     let lane_step_row =
@@ -438,22 +439,26 @@ impl<const N: usize> RoleImageBytes<N> {
                 );
                 if !row.is_absent_or_zero_len() {
                     let first_entry = roll_entry;
-                    let mut role = 0usize;
-                    while columns.roll_entry_view_count != 0 && role < 256 {
-                        if let Some(actor) =
-                            rows.roll_entry_actor(eff_list, marker.offset(), end_eff, role as u8)
-                        {
-                            let offset = Self::column_offset(
-                                columns.roll_entry_views(),
-                                roll_entry,
-                                ROLE_IMAGE_ROLL_ENTRY_STRIDE,
-                            );
-                            out.write_u8(offset, role as u8);
-                            out.write_u16(offset + 1, actor);
-                            out.write_u32(offset + 3, receipt_ranges[role].raw());
-                            roll_entry += 1;
+                    let bounds = (marker.offset(), end_eff);
+                    let entries = rows.roll_entry_uses(eff_list, bounds.0, bounds.1);
+                    if columns.roll_entry_view_count != 0 {
+                        let mut role = 0usize;
+                        while role < entries.len() {
+                            if let Some(entry) = entries[role]
+                                && entry.local
+                            {
+                                let offset = Self::column_offset(
+                                    columns.roll_entry_views(),
+                                    roll_entry,
+                                    ROLE_IMAGE_ROLL_ENTRY_STRIDE,
+                                );
+                                out.write_u8(offset, role as u8);
+                                out.write_u16(offset + 1, rows.roll_entry_binding(entry));
+                                out.write_u32(offset + 3, receipt_ranges[role].raw());
+                                roll_entry += 1;
+                            }
+                            role += 1;
                         }
-                        role += 1;
                     }
                     if columns.roll_entry_ranges().len != 0 {
                         out.w32(
@@ -465,7 +470,7 @@ impl<const N: usize> RoleImageBytes<N> {
                     }
                     let mut packed = PackedRollScopeRow::new(marker.scope_id, row);
                     if let Some((transfer, witness)) =
-                        rows.roll_retirement(eff_list, marker.scope_id, end_eff)
+                        rows.roll_retirement(eff_list, (marker.scope_id, bounds), &entries)
                     {
                         packed = packed.with_retirement(transfer, witness);
                     }
@@ -477,7 +482,7 @@ impl<const N: usize> RoleImageBytes<N> {
         }
 
         let mut masks = super::parallel_masks::MaskRows::new();
-        while let Some(row) = masks.next(eff_list, rows) {
+        while let Some(row) = masks.next(eff_list, (rows, operations)) {
             let mut byte = 0;
             while byte < row.len() {
                 out.w8(

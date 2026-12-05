@@ -17,7 +17,7 @@ pub(crate) struct ActorLocalRows<const E: usize> {
     program: CompiledProgramRef,
     resources: [u8; 32],
     transfers: [u16; E],
-    transfer_count: usize,
+    transfer_offsets: [u16; 257],
     directions: [u8; E],
     starts: [u16; E],
     events: usize,
@@ -36,7 +36,7 @@ impl<const E: usize> ActorLocalRows<E> {
             program: *program,
             resources: [0; 32],
             transfers: [0; E],
-            transfer_count: 0,
+            transfer_offsets: [0; 257],
             directions: [0; E],
             starts: [0; E],
             events: program.columns.atom_count(),
@@ -53,25 +53,52 @@ impl<const E: usize> ActorLocalRows<E> {
         }
         let mut event = 0;
         while event < rows.events {
-            if let crate::eff::EventPayload::Endpoint(role) = program.event_atom_at(event).payload {
-                if event > u16::MAX as usize {
+            if let Some(role) = program.event_endpoint(event) {
+                if event >= u16::MAX as usize {
                     crate::invariant();
                 }
                 rows.resources[role as usize / 8] |= 1 << (role % 8);
-                rows.transfers[rows.transfer_count] = event as u16;
-                rows.transfer_count += 1;
+                rows.transfer_offsets[role as usize] += 1;
             }
             rows.starts[event] = rows.len;
             let directions = rows.directions[event];
-            if directions & (1 << RoleLocalDirection::Recv as u8) != 0 {
-                rows.receive_end = event + 1;
-            }
             let count = directions.count_ones() as u16;
             rows.len = match rows.len.checked_add(count) {
                 Some(len) => len,
                 None => panic!("actor local operation count exceeds compact domain"),
             };
             event += 1;
+        }
+        // A retirement witness must be a receive outside every repeating scope.
+        // Find the last possible witness once, before examining any handoff.
+        let mut end = 0u16;
+        let mut role = 0;
+        while role < 256 {
+            end += rows.transfer_offsets[role];
+            rows.transfer_offsets[role] = end;
+            role += 1;
+        }
+        rows.transfer_offsets[256] = end;
+        if end != 0 {
+            // Fill backwards from each group's end, retaining source order.
+            while event != 0 {
+                event -= 1;
+                if let Some(role) = program.event_endpoint(event) {
+                    let offset = &mut rows.transfer_offsets[role as usize];
+                    *offset -= 1;
+                    rows.transfers[*offset as usize] = event as u16;
+                }
+            }
+            event = rows.events;
+            while event != 0 {
+                event -= 1;
+                if rows.directions[event] & (1 << RoleLocalDirection::Recv as u8) != 0
+                    && program.source_nonrepeating(event)
+                {
+                    rows.receive_end = event + 1;
+                    break;
+                }
+            }
         }
         rows
     }
@@ -174,79 +201,105 @@ pub(crate) enum LocalRows<'a, const E: usize> {
     Actor(&'a ActorLocalRows<E>),
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::global::role_program::image_impl) struct RollEntryUse {
+    event: u16,
+    direction: RoleLocalDirection,
+    pub(in crate::global::role_program::image_impl) local: bool,
+}
+
+impl RollEntryUse {
+    const fn binding(self, program: &CompiledProgramRef) -> u16 {
+        let Some(actors) = program.actor_binding_at(self.event as usize) else {
+            crate::invariant();
+        };
+        actors[matches!(self.direction, RoleLocalDirection::Recv) as usize]
+    }
+}
+
 impl<const E: usize> LocalRows<'_, E> {
     /// Source proof received by this actor after an entry resource cannot return.
     /// The image stores only the proof's handoff and actual receive row.
     pub(in crate::global::role_program::image_impl) const fn roll_retirement(
         self,
         effects: &EffList<E>,
-        scope: ScopeId,
-        end: usize,
+        (scope, bounds): (ScopeId, (usize, usize)),
+        entries: &[Option<RollEntryUse>; 256],
     ) -> Option<(u16, u16)> {
         let Self::Actor(rows) = self else {
             return None;
         };
+        let (first, end) = bounds;
         if rows.receive_end <= end {
             return None;
         }
-        let mut first_transfer = 0;
-        let mut stop = rows.transfer_count;
-        while first_transfer < stop {
-            let middle = first_transfer + (stop - first_transfer) / 2;
-            if (rows.transfers[middle] as usize) < end {
-                first_transfer = middle + 1;
-            } else {
-                stop = middle;
-            }
-        }
-        if first_transfer == rows.transfer_count
-            || rows.transfers[first_transfer] as usize >= rows.receive_end
-        {
-            return None;
-        }
-        let Some((first, _, finish)) = rows.program.source_scope_bounds(scope) else {
+        let Some((source_start, _, source_end)) = rows.program.source_scope_bounds(scope) else {
             return None;
         };
-        // A retirement witness needs an entry use in this roll. Read the
-        // body's roles once before checking the later transfers.
-        let mut used = [0u8; 32];
-        let mut event = first;
-        while event < finish {
-            let (from, to) = rows.program.event_roles(event);
-            used[from as usize / 8] |= 1 << (from % 8);
-            used[to as usize / 8] |= 1 << (to % 8);
-            if let Some(resource) = rows.program.event_endpoint(event) {
-                used[resource as usize / 8] |= 1 << (resource % 8);
-            }
-            event += 1;
+        if source_start != first || source_end != end {
+            crate::invariant();
         }
-        // Knowledge starts at the handoff and propagates only to later
-        // events, so a handoff past the last local receive has no witness.
-        let mut candidate = first_transfer;
-        while candidate < rows.transfer_count {
-            let transfer = rows.transfers[candidate] as usize;
-            if transfer >= rows.receive_end {
-                break;
-            }
-            if let Some(resource) = rows.program.event_endpoint(transfer)
-                && used[resource as usize / 8] & (1 << (resource % 8)) != 0
-                && let Some(known) =
-                    super::super::retirement::knowledge(&rows.program, scope, transfer)
+        let mut earliest = rows.receive_end;
+        let mut witness = None;
+        let mut role = 0;
+        while role <= rows.program.facts.max_role as usize {
+            let start = rows.transfer_offsets[role] as usize;
+            let finish = rows.transfer_offsets[role + 1] as usize;
+            if let Some(initial) = entries[role]
+                && start < finish
             {
-                let event = known[rows.actor as usize];
-                if event != u16::MAX
-                    && rows.directions[event as usize] & (1 << RoleLocalDirection::Recv as u8) != 0
+                let mut first_transfer = start;
+                let mut stop = finish;
+                while first_transfer < stop {
+                    let middle = first_transfer + (stop - first_transfer) / 2;
+                    if (rows.transfers[middle] as usize) < end {
+                        first_transfer = middle + 1;
+                    } else {
+                        stop = middle;
+                    }
+                }
+                if first_transfer < finish
+                    && (rows.transfers[first_transfer] as usize) < earliest
+                    && let Some(entry) = super::super::retirement::actor_in_scope(
+                        &rows.program,
+                        bounds,
+                        initial.binding(&rows.program),
+                    )
                 {
-                    let step = self
-                        .range(effects, event as usize, event as usize + 1)
-                        .end()
-                        - 1;
-                    return Some((transfer as u16, step as u16));
+                    let mut slot = start;
+                    while slot < finish
+                        && !super::super::retirement::returns_to_entry(
+                            &rows.program, bounds, rows.transfers[slot] as usize, entry,
+                        )
+                    {
+                        slot += 1;
+                    }
+                    if slot == finish {
+                        slot = first_transfer;
+                        while slot < finish {
+                            let transfer = rows.transfers[slot] as usize;
+                            if transfer >= earliest {
+                                break;
+                            }
+                            if let Some(event) = super::super::retirement::receipt(
+                                &rows.program,
+                                (scope, bounds, transfer, entry),
+                                (rows.actor, rows.receive_end),
+                            ) && rows.directions[event] & (1 << RoleLocalDirection::Recv as u8) != 0
+                            {
+                                let step = self.range(effects, event, event + 1).end() - 1;
+                                earliest = transfer;
+                                witness = Some((transfer as u16, step as u16));
+                                break;
+                            }
+                            slot += 1;
+                        }
+                    }
                 }
             }
-            candidate += 1;
+            role += 1;
         }
-        None
+        witness
     }
 
     /// Actual local receipts from an irreversible receiver, after its mandatory
@@ -296,51 +349,67 @@ impl<const E: usize> LocalRows<'_, E> {
     /// The first source occurrence reads the resource's entry owner: no
     /// preceding occurrence in this fragment could have transferred it.
     /// Enumeration here constructs immutable facts, never an execution order.
-    pub(in crate::global::role_program::image_impl) const fn roll_entry_actor(
+    pub(in crate::global::role_program::image_impl) const fn roll_entry_uses(
         self,
         effects: &EffList<E>,
         start: usize,
         end: usize,
-        role: u8,
-    ) -> Option<u16> {
+    ) -> [Option<RollEntryUse>; 256] {
+        let mut entries = [None; 256];
         let Self::Actor(rows) = self else {
-            return None;
+            return entries;
         };
-        if rows.resources[role as usize / 8] & (1 << (role % 8)) == 0 {
-            return None;
-        }
+        let mut unseen = rows.resources;
         let mut event = start;
         while event < end {
             let atom = effects.atom_at(event);
-            let side = if atom.from == role
-                || matches!(atom.payload,
-                crate::eff::EventPayload::Endpoint(key) if key == role)
-            {
-                0
-            } else if atom.to == role {
-                1
-            } else {
-                event += 1;
-                continue;
+            let delegated = match atom.payload {
+                crate::eff::EventPayload::Endpoint(role) => Some(role),
+                _ => None,
             };
-            let Some(bindings) = rows.program.actor_binding_at(event) else {
-                crate::invariant();
-            };
-            let direction = if atom.from == atom.to {
-                RoleLocalDirection::Local
-            } else if side == 0 {
-                RoleLocalDirection::Send
-            } else {
-                RoleLocalDirection::Recv
-            };
-            // The existing actor projection already computed exact possible
-            // membership. Another actor's entry view is not a local obligation.
-            if rows.directions[event] & (1 << direction as u8) == 0 {
-                return None;
+            // At one event, both the sender and the transferred resource
+            // use the sending actor. Inspect them before the receiver.
+            let uses = [Some(atom.from), delegated, Some(atom.to)];
+            let mut candidate = 0;
+            while candidate < uses.len() {
+                if let Some(role) = uses[candidate] {
+                    let role = role as usize;
+                    let bit = 1 << (role % 8);
+                    let unseen_roles = &mut unseen[role / 8];
+                    if *unseen_roles & bit != 0 {
+                        // An entry owned elsewhere must also consume its first
+                        // use. Later acquisitions are outside the entry check.
+                        *unseen_roles &= !bit;
+                        let side = (candidate == 2) as usize;
+                        let direction = if atom.from == atom.to {
+                            RoleLocalDirection::Local
+                        } else if side == 0 {
+                            RoleLocalDirection::Send
+                        } else {
+                            RoleLocalDirection::Recv
+                        };
+                        entries[role] = Some(RollEntryUse {
+                            event: event as u16,
+                            direction,
+                            local: rows.directions[event] & (1 << direction as u8) != 0,
+                        });
+                    }
+                }
+                candidate += 1;
             }
-            return Some(bindings[side]);
+            event += 1;
         }
-        None
+        entries
+    }
+
+    pub(in crate::global::role_program::image_impl) const fn roll_entry_binding(
+        self,
+        entry: RollEntryUse,
+    ) -> u16 {
+        let Self::Actor(rows) = self else {
+            crate::invariant();
+        };
+        entry.binding(&rows.program)
     }
 
     pub(crate) const fn retains_context(self, scope: ScopeId) -> bool {

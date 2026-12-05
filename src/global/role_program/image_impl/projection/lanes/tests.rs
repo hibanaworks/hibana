@@ -55,7 +55,7 @@ fn local_lane_facts_reject_out_of_range_bitmap_read() {
 
 #[test]
 #[should_panic]
-fn local_lane_facts_reject_absent_lane_last_step() {
+fn local_lane_facts_reject_absent_relation() {
     let source = one_send_source();
     let facts = LocalLaneFacts::for_eff_range(
         source.eff_list(),
@@ -66,5 +66,5 @@ fn local_lane_facts_reject_absent_lane_last_step() {
         0,
         1,
     );
-    let _ = facts.last_step(1);
+    let _ = facts.relation(1);
 }

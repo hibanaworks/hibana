@@ -1,5 +1,6 @@
 //! Source-prefix ownership queries. These run during projection
 //! checking, never on the production runtime's hot path.
+use super::actors::ActorChoice;
 use super::{ActorPair, EndpointKey, Payload, Source};
 
 #[cfg(kani)]
@@ -131,7 +132,7 @@ pub(super) struct Query<'a> {
     pub(super) symbols: &'a [Option<super::Symbol>],
     first_symbol: &'a [u16; super::ENDPOINT_ROLES],
     initial: &'a [super::InitialOwner],
-    projected: &'a [ActorPair],
+    projected: (&'a [ActorPair], &'a [ActorChoice]),
     closed_before: usize,
 }
 
@@ -143,7 +144,7 @@ impl<'a> Query<'a> {
             symbols: &[],
             first_symbol: &[u16::MAX; super::ENDPOINT_ROLES],
             initial: &[],
-            projected: &[],
+            projected: (&[], &[]),
             closed_before: 0,
         }
     }
@@ -160,14 +161,17 @@ impl<'a> Query<'a> {
             symbols: facts.symbols.split_at(facts.symbol_len).0,
             first_symbol: &facts.first_symbol,
             initial: &facts.initial,
-            projected: &[],
+            projected: (&[], &[]),
             closed_before,
         }
     }
 
     /// The bindings have already been derived for this same validated source.
-    pub(super) const fn with_projected_actors(self, projected: &'a [ActorPair]) -> Self {
-        assert!(projected.len() == self.source.event_count());
+    pub(super) const fn with_projected_actors(
+        self,
+        projected: (&'a [ActorPair], &'a [ActorChoice]),
+    ) -> Self {
+        assert!(projected.0.len() == self.source.event_count());
         Self { projected, ..self }
     }
 
@@ -265,14 +269,14 @@ impl<'a> Query<'a> {
                 if let Payload::Endpoint(key) = message.payload
                     && key.same(at.key)
                 {
-                    // A concrete projection binding already identifies the
-                    // receiver's holder at this event, including when the
-                    // receiver is itself delegated.
-                    if start < self.projected.len() {
-                        let receiver = self.projected[start].receiver.0;
-                        if receiver <= u8::MAX as u16 {
-                            return Value::Atom(Atom::Actor(receiver as u8));
-                        }
+                    // A binding resolved by the already selected source arms
+                    // identifies the receiver at this occurrence, including
+                    // when the receiver is another delegated role.
+                    let (events, decisions) = self.projected;
+                    if start < events.len()
+                        && let Ok(actor) = events[start].receiver.resolve(decisions, context)
+                    {
+                        return Value::Atom(Atom::Actor(actor));
                     }
                     // A conditional owner still needs the source prefix at
                     // this event, before any later move of the receiver.

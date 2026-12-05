@@ -294,13 +294,21 @@ impl CompiledProgramRef {
 
     /// Nonrepeating occurrences whose route conditions are already required by
     /// the complete queried scope. An unrelated choice is never assumed.
-    pub(crate) const fn source_mandatory_with_scope(&self, scope: ScopeId, event: usize) -> bool {
-        if !self.source_nonrepeating(event) {
-            return false;
-        }
-        let Some((first, _, finish)) = self.source_scope_bounds(scope) else {
-            return false;
-        };
+    pub(crate) const fn source_mandatory_in_context(
+        &self,
+        bounds: (usize, usize),
+        event: usize,
+    ) -> bool {
+        self.source_nonrepeating(event) && self.source_routes_required_in_context(bounds, event)
+    }
+
+    /// Route requirements for an in-range source event with repetition
+    /// checked by the caller.
+    pub(crate) const fn source_routes_required_in_context(
+        &self,
+        (first, finish): (usize, usize),
+        event: usize,
+    ) -> bool {
         let mut parent = self.source_order_u16(self.source_scopes as usize * 9 + event * 2);
         while parent != u16::MAX {
             let row = parent as usize * 9;
@@ -362,6 +370,28 @@ impl CompiledProgramRef {
             scope = self.source_order_u16(row + 6);
         }
         None
+    }
+
+    /// End of the outermost roll enclosing one occurrence. All points
+    /// from the occurrence to this exclusive bound are repeatable.
+    pub(crate) const fn source_repeating_end(&self, event: usize) -> Option<usize> {
+        let atoms = self.columns.atom_count();
+        let links = self.source_scopes as usize * 9 + atoms * 2;
+        if event >= atoms || self.source_scopes == 0 || links == self.source_order.len() {
+            return None;
+        }
+        let mut scope = self.source_order_u16(links + event * 2);
+        if scope == u16::MAX {
+            return None;
+        }
+        loop {
+            let row = scope as usize * 9;
+            let parent = self.source_order_u16(row + 6);
+            if parent == u16::MAX {
+                return Some(self.source_order_u16(row + 4) as usize);
+            }
+            scope = parent;
+        }
     }
 
     pub(crate) const fn source_roll_has_parallel_entry(
@@ -649,28 +679,21 @@ impl CompiledProgramRef {
     }
 
     pub(crate) const fn actor_binding_at(&self, event: usize) -> Option<[u16; 2]> {
-        let Some(columns) = self.ownership_columns() else {
+        if !self.has_actor_bindings() || event >= self.columns.atom_count() {
             return None;
-        };
-        let Some(offset) =
-            self.column_offset(columns.bindings, event, PROGRAM_IMAGE_ACTOR_BINDING_STRIDE)
-        else {
-            return None;
-        };
+        }
+        // The checked image already retains the binding column's base.
+        let offset = self.actor_binding_start as usize + event * PROGRAM_IMAGE_ACTOR_BINDING_STRIDE;
         Some([self.read_u16_at(offset), self.read_u16_at(offset + 2)])
     }
 
     pub(crate) const fn actor_decision_at(&self, index: usize) -> Option<(ScopeId, [u16; 2])> {
-        let Some(columns) = self.ownership_columns() else {
+        if !self.has_actor_bindings() || index >= self.actor_decision_count() {
             return None;
-        };
-        let Some(offset) = self.column_offset(
-            columns.decisions,
-            index,
-            PROGRAM_IMAGE_ACTOR_DECISION_STRIDE,
-        ) else {
-            return None;
-        };
+        }
+        let offset = self.actor_binding_start as usize
+            + self.columns.atom_count() * PROGRAM_IMAGE_ACTOR_BINDING_STRIDE
+            + index * PROGRAM_IMAGE_ACTOR_DECISION_STRIDE;
         let Some(scope) = ScopeId::decode_raw(self.read_u16_at(offset)) else {
             crate::invariant();
         };

@@ -229,8 +229,6 @@ impl<const N: usize> RoleImageBytes<N> {
                     let written_steps = out.write_route_arm_lane_steps(
                         columns.route_arm_lane_step_rows,
                         route_arm_lane_step_row,
-                        eff_list,
-                        projection::LocalRows::Role(&role_rows),
                         &lane_facts,
                     );
                     let lane_step_row =
@@ -337,7 +335,7 @@ impl<const N: usize> RoleImageBytes<N> {
         }
 
         let mut masks = crate::global::role_program::image_impl::parallel_masks::MaskRows::new();
-        while let Some(row) = masks.next(eff_list, projection::LocalRows::Role(&role_rows)) {
+        while let Some(row) = masks.next_reference(eff_list, role) {
             let mut byte = 0;
             while byte < row.len() {
                 out.w8(

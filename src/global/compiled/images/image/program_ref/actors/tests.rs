@@ -26,6 +26,10 @@ fn a_route_choice_excludes_only_resources_confined_to_its_other_arm_in_this_visi
     let outer = image.source_roll_containing(0, 5).unwrap();
     let inner = image.source_roll_containing(0, 3).unwrap();
     assert_ne!(outer, inner);
+    for event in 0..5 {
+        assert_eq!(image.source_repeating_end(event), Some(5));
+    }
+    assert_eq!(image.source_repeating_end(5), None);
     // Entering the outer right arm excludes all three ways a role can
     // participate in the other arm (sender, receiver and owned payload).
     for role in [1, 2, 7] {

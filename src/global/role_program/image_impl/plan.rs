@@ -141,7 +141,7 @@ impl RoleImageColumnCounts {
             panic!("local event lane outside role logical domain");
         }
         let resident_rows = Self::resident_row_count(eff_list, rows);
-        let route_facts = Self::route_facts(source, rows, operations.retained());
+        let route_facts = Self::route_facts(source, rows, operations);
         let roll_scopes = Self::roll_scope_count(eff_list, rows);
         let roll_entry_views = Self::roll_entry_view_count(eff_list, rows);
         let mut owned_receipts = 0;
@@ -178,7 +178,7 @@ impl RoleImageColumnCounts {
             resident_boundaries,
             lane_bits: active_lane_bits
                 + route_facts.lane_bits
-                + super::parallel_masks::MaskRows::byte_len(eff_list, rows),
+                + super::parallel_masks::MaskRows::byte_len(eff_list, (rows, operations)),
             route_arm_lane_steps: route_facts.route_arm_lane_steps,
             route_commit_rows: route_facts.route_commit_rows,
             roll_scopes,
@@ -211,14 +211,10 @@ impl RoleImageColumnCounts {
                     rows,
                 );
                 if !row.is_absent_or_zero_len() {
+                    let entries = rows.roll_entry_uses(eff_list, marker.offset(), end);
                     let mut role = 0usize;
-                    while role < 256 {
-                        if rows
-                            .roll_entry_actor(eff_list, marker.offset(), end, role as u8)
-                            .is_some()
-                        {
-                            count += 1;
-                        }
+                    while role < entries.len() {
+                        count += matches!(entries[role], Some(entry) if entry.local) as usize;
                         role += 1;
                     }
                 }
@@ -243,9 +239,10 @@ impl RoleImageColumnCounts {
     const fn route_facts<const E: usize>(
         source: (&EffList<E>, &projection::ScopeFacts<E>),
         rows: projection::LocalRows<'_, E>,
-        retained: &[bool],
+        operations: &super::OperationIndex<E>,
     ) -> RouteImagePlanRouteFacts {
         let (eff_list, scopes) = source;
+        let retained = operations.retained();
         let markers = eff_list.scope_markers();
         if !projection::scope_markers_contain_kind(markers, ScopeKind::Route) {
             return RouteImagePlanRouteFacts {
@@ -284,8 +281,10 @@ impl RoleImageColumnCounts {
                 let mut arm_lane_bits = [0usize; 2];
                 while arm < 2 {
                     let (start, end) = ranges[arm];
-                    let lanes =
-                        projection::LocalLaneFacts::for_eff_range(eff_list, rows, start, end);
+                    let lanes = projection::LocalLaneFacts::from_operations(
+                        operations,
+                        rows.range(eff_list, start, end),
+                    );
                     arm_lane_bits[arm] = lanes.lane_bit_len();
                     facts.lane_bits += lanes.lane_bit_len();
                     facts.route_arm_lane_steps += lanes.relation_count();

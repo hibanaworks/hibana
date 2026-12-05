@@ -2,14 +2,13 @@ use super::{RoleImageBytes, RoleImageColumns, projection};
 #[cfg(all(test, hibana_repo_tests))]
 use crate::global::const_dsl::{EffList, ScopeEvent};
 use crate::global::{
-    role_program::{ROLE_IMAGE_EVENT_STRIDE, RoleLocalDirection},
+    role_program::RoleLocalDirection,
     typestate::{LocalConflict, PackedEventConflict},
 };
 
 struct OfferAlternativeColumns<'a> {
     columns: &'a RoleImageColumns,
     route_index: usize,
-    permutation: usize,
     heads: usize,
     forks: usize,
     outer: usize,
@@ -27,7 +26,6 @@ impl<'a> OfferAlternativeColumns<'a> {
         Self {
             columns,
             route_index,
-            permutation,
             heads,
             forks: heads + count * 2,
             outer: heads + count * 4,
@@ -76,32 +74,6 @@ impl<const N: usize> RoleImageBytes<N> {
         u16::from_le_bytes([self.bytes[offset], self.bytes[offset + 1]])
     }
 
-    const fn topology_direction(
-        &self,
-        columns: &RoleImageColumns,
-        step: usize,
-    ) -> RoleLocalDirection {
-        RoleLocalDirection::from_validated_flags(
-            self.bytes[columns.events.offset as usize + step * ROLE_IMAGE_EVENT_STRIDE + 8],
-        )
-    }
-
-    const fn topology_conflict(
-        &self,
-        columns: &RoleImageColumns,
-        step: usize,
-    ) -> PackedEventConflict {
-        let row =
-            self.topology_u16(columns.events.offset as usize + step * ROLE_IMAGE_EVENT_STRIDE + 4);
-        if row == u16::MAX {
-            PackedEventConflict::none()
-        } else {
-            PackedEventConflict::from_validated_raw(
-                self.topology_u16(columns.conflicts.offset as usize + row as usize * 2),
-            )
-        }
-    }
-
     const fn alternative_left_contains(
         &self,
         columns: &OfferAlternativeColumns<'_>,
@@ -119,13 +91,12 @@ impl<const N: usize> RoleImageBytes<N> {
     /// right row owns the record, so the target needs no serialized field.
     const fn alternative_fork<const E: usize>(
         &self,
-        scopes: &projection::ScopeFacts<E>,
+        (operations, scopes): (&super::super::OperationIndex<E>, &projection::ScopeFacts<E>),
         columns: &OfferAlternativeColumns<'_>,
-        before: usize,
-        after: usize,
+        (before, after): (usize, usize),
     ) -> Option<usize> {
-        let mut conflict = self.topology_conflict(columns.columns, before);
-        if conflict.raw() == self.topology_conflict(columns.columns, after).raw() {
+        let mut conflict = operations.row(before).conflict;
+        if conflict.raw() == operations.row(after).conflict.raw() {
             return None;
         }
         while let Some(LocalConflict::RouteArm { scope, arm }) = conflict.to_conflict() {
@@ -169,7 +140,7 @@ impl<const N: usize> RoleImageBytes<N> {
         }
         let mut active = u16::MAX;
         let mut slot = count;
-        let mut current = self.topology_u16(layout.permutation + (slot - 1) * 2) as usize;
+        let mut current = operations.view_lane_at(slot - 1) as usize;
         let mut current_key = operations.view_lane_key(current);
         while slot != 0 {
             slot -= 1;
@@ -180,7 +151,7 @@ impl<const N: usize> RoleImageBytes<N> {
             let previous = if slot == 0 {
                 current
             } else {
-                self.topology_u16(layout.permutation + (slot - 1) * 2) as usize
+                operations.view_lane_at(slot - 1) as usize
             };
             let previous_key = if slot == 0 {
                 current_key
@@ -196,7 +167,7 @@ impl<const N: usize> RoleImageBytes<N> {
                 {
                     active = self.topology_u16(outer + active as usize * 2);
                 }
-                fork = self.alternative_fork(scopes, &layout, previous, current);
+                fork = self.alternative_fork((operations, scopes), &layout, (previous, current));
             } else {
                 active = u16::MAX;
             }
@@ -233,7 +204,7 @@ impl<const N: usize> RoleImageBytes<N> {
         let mut step = count;
         while step != 0 {
             step -= 1;
-            let lane = self.bytes[columns.lanes.offset as usize + step] as usize;
+            let lane = operations.row(step).lane as usize;
             self.write_u16(successors + step * 2, next[lane]);
             next[lane] = step as u16;
         }
@@ -287,30 +258,44 @@ impl<const N: usize> RoleImageBytes<N> {
                 self.write_u16(heads + slot * 2, next);
             }
         }
+        if columns.route_arms.len == 0 {
+            return;
+        }
+        // A route arm starts with one direction. The first step of the
+        // other direction is the nearest such step in the suffix, if it
+        // lies inside this arm. Build the suffix information once.
+        let mut opposite = [[u16::MAX; E]; 2];
+        let mut first = [u16::MAX; 2];
+        step = count;
+        while step != 0 {
+            step -= 1;
+            let direction = matches!(
+                operations.row(step).event.direction(),
+                RoleLocalDirection::Recv
+            ) as usize;
+            opposite[step / E][step % E] = first[1 - direction];
+            first[direction] = step as u16;
+        }
         let entries = columns.route_entry_steps().start;
         let mut arm = 0;
         while arm < columns.route_arms.len as usize {
             let at = columns.route_arms.offset as usize + arm * 8;
             let len = self.topology_u16(at) as usize;
-            let first = self.topology_u16(at + 2) as usize;
-            let mut recv = u16::MAX;
-            let mut send = u16::MAX;
-            step = first;
-            while step < first + len && (recv == u16::MAX || send == u16::MAX) {
-                if matches!(
-                    self.topology_direction(columns, step),
+            let start = self.topology_u16(at + 2) as usize;
+            let mut entry = [u16::MAX; 2];
+            if len != 0 {
+                let direction = matches!(
+                    operations.row(start).event.direction(),
                     RoleLocalDirection::Recv
-                ) {
-                    if recv == u16::MAX {
-                        recv = step as u16;
-                    }
-                } else if send == u16::MAX {
-                    send = step as u16;
+                ) as usize;
+                entry[direction] = start as u16;
+                let other = opposite[start / E][start % E];
+                if (other as usize) < start + len {
+                    entry[1 - direction] = other;
                 }
-                step += 1;
             }
-            self.write_u16(entries + arm * 4, recv);
-            self.write_u16(entries + arm * 4 + 2, send);
+            self.write_u16(entries + arm * 4, entry[1]);
+            self.write_u16(entries + arm * 4 + 2, entry[0]);
             arm += 1;
         }
     }

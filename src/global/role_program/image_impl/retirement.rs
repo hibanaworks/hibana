@@ -2,7 +2,7 @@
 //! These temporary facts build/check immutable image rows, never live owners.
 use crate::global::{compiled::images::CompiledProgramRef, const_dsl::ScopeId};
 
-const fn actor_in_scope(
+pub(super) const fn actor_in_scope(
     program: &CompiledProgramRef,
     (first, finish): (usize, usize),
     mut reference: u16,
@@ -31,28 +31,16 @@ const fn actor_in_scope(
     Some(reference as u8)
 }
 
-/// A completed receipt in `known[actor]` proves departure from the entry owner.
-/// Every edge uses a mandatory, nonrepeating source message and the same actor
-/// on its receive/send boundary. Lexical order across par is not a causal edge.
-pub(super) const fn knowledge(
+/// Find the entry owner of the one resource named by a stored witness.
+/// Its first occurrence determines the binding, including an unresolved binding.
+pub(super) const fn permanent_entry_owner(
     program: &CompiledProgramRef,
-    scope: ScopeId,
-    transfer: usize,
-) -> Option<[u16; 256]> {
-    if !program.source_mandatory_with_scope(scope, transfer)
-        || !program.roll_precedes(scope, transfer)
-    {
-        return None;
-    }
-    let Some(resource) = program.event_endpoint(transfer) else {
-        return None;
-    };
-    let Some((first, _, finish)) = program.source_scope_bounds(scope) else {
-        return None;
-    };
-    let bounds = (first, finish);
+    bounds: (usize, usize),
+    resource: u8,
+    transfers: &[u16],
+) -> Option<u8> {
+    let (first, finish) = bounds;
     let mut event = first;
-    let mut entry = None;
     while event < finish {
         let (from, to) = program.event_roles(event);
         let side = if from == resource
@@ -65,15 +53,62 @@ pub(super) const fn knowledge(
             event += 1;
             continue;
         };
-        let Some(actors) = program.actor_binding_at(event) else {
+        let Some(binding) = program.actor_binding_at(event) else {
+            crate::invariant();
+        };
+        let Some(entry) = actor_in_scope(program, bounds, binding[side]) else {
             return None;
         };
-        entry = actor_in_scope(program, bounds, actors[side]);
-        break;
+        let mut slot = 0;
+        while slot < transfers.len() {
+            let transfer = transfers[slot] as usize;
+            if matches!(program.event_endpoint(transfer), Some(role) if role == resource)
+                && returns_to_entry(program, bounds, transfer, entry)
+            {
+                return None;
+            }
+            slot += 1;
+        }
+        return Some(entry);
     }
-    let Some(entry) = entry else {
-        return None;
+    None
+}
+
+pub(super) const fn returns_to_entry(
+    program: &CompiledProgramRef,
+    bounds: (usize, usize),
+    transfer: usize,
+    entry: u8,
+) -> bool {
+    let Some([_, receiver]) = program.actor_binding_at(transfer) else {
+        crate::invariant();
     };
+    if let Some(receiver) = actor_in_scope(program, bounds, receiver)
+        && receiver != entry
+    {
+        return false;
+    }
+    !(transfer < bounds.0
+        && program.source_nonrepeating(transfer)
+        && program.source_precedes(transfer, bounds.0))
+}
+
+/// Find the first receipt of a permanent departure by this actor. Every edge
+/// uses a mandatory, nonrepeating source message and the same physical actor
+/// on its receive/send boundary. Lexical order across par is not a causal edge.
+pub(super) const fn receipt(
+    program: &CompiledProgramRef,
+    (scope, bounds, transfer, entry): (ScopeId, (usize, usize), usize, u8),
+    (actor, limit): (u8, usize),
+) -> Option<usize> {
+    if transfer >= limit || limit > program.columns.atom_count() {
+        return None;
+    }
+    if !program.source_mandatory_in_context(bounds, transfer)
+        || !program.roll_precedes(scope, transfer)
+    {
+        return None;
+    }
     let Some([_, receiver]) = program.actor_binding_at(transfer) else {
         return None;
     };
@@ -84,46 +119,37 @@ pub(super) const fn knowledge(
         return None;
     }
 
-    // A once-only source predecessor is already past. Every other possible
-    // return, including an earlier repeatable occurrence, keeps reentry open.
-    event = 0;
-    while event < program.columns.atom_count() {
-        if matches!(program.event_endpoint(event), Some(role) if role == resource)
-            && !(program.source_nonrepeating(event) && program.source_precedes(event, first))
-        {
-            let Some([_, target]) = program.actor_binding_at(event) else {
-                return None;
-            };
-            match actor_in_scope(program, bounds, target) {
-                Some(target) if target != entry => (),
-                Some(_) | None => return None,
-            }
-        }
-        event += 1;
+    if receiver == actor {
+        return Some(transfer);
     }
-
     let mut known = [u16::MAX; 256];
     known[receiver as usize] = transfer as u16;
-    event = transfer + 1;
-    while event < program.columns.atom_count() {
-        if program.source_mandatory_with_scope(scope, event) {
-            let Some([sender, receiver]) = program.actor_binding_at(event) else {
-                return None;
-            };
-            if let (Some(sender), Some(receiver)) = (
-                actor_in_scope(program, bounds, sender),
-                actor_in_scope(program, bounds, receiver),
-            ) {
-                let before = known[sender as usize];
-                if before != u16::MAX
-                    && known[receiver as usize] == u16::MAX
-                    && program.source_precedes(before as usize, event)
-                {
-                    known[receiver as usize] = event as u16;
+    let mut event = transfer + 1;
+    while event < limit {
+        if let Some(end) = program.source_repeating_end(event) {
+            event = end;
+            continue;
+        }
+        let Some([sender, receiver]) = program.actor_binding_at(event) else {
+            return None;
+        };
+        if let Some(sender) = actor_in_scope(program, bounds, sender) {
+            let before = known[sender as usize];
+            // An event can teach only a new recipient of a known actor.
+            // Choices and source order need checking only for those edges.
+            if before != u16::MAX
+                && let Some(receiver) = actor_in_scope(program, bounds, receiver)
+                && known[receiver as usize] == u16::MAX
+                && program.source_routes_required_in_context(bounds, event)
+                && program.source_precedes(before as usize, event)
+            {
+                if receiver == actor {
+                    return Some(event);
                 }
+                known[receiver as usize] = event as u16;
             }
         }
         event += 1;
     }
-    Some(known)
+    None
 }

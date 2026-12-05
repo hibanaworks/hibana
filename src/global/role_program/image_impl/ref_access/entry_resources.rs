@@ -1,7 +1,7 @@
 //! Re-derive entry obligations from checked global atoms and local membership.
 //! Missing rows cannot disable the check. Nothing survives as runtime state.
 use super::{RoleImageRef, invalid_resident_descriptor, validation::ValidationRows};
-use crate::global::compiled::images::CompiledProgramRef;
+use crate::global::compiled::images::{CompiledProgramRef, PROGRAM_IMAGE_ATOM_ONLY_EVENT_CAPACITY};
 
 /// A resource received by an actor with no possible outgoing handoff cannot
 /// return. Conditional senders conservatively prevent this conclusion. These
@@ -85,13 +85,18 @@ impl RoleImageRef {
             invalid_resident_descriptor();
         }
         let mut resources = [0u8; 32];
+        let mut transfers = [0u16; PROGRAM_IMAGE_ATOM_ONLY_EVENT_CAPACITY];
+        let mut transfer_count = 0;
         let mut event = 0;
         while owned && event < self.program.columns.atom_count() {
             if let Some(role) = self.program.event_endpoint(event) {
                 resources[role as usize / 8] |= 1 << (role % 8);
+                transfers[transfer_count] = event as u16;
+                transfer_count += 1;
             }
             event += 1;
         }
+        let transfers = transfers.split_at(transfer_count).0;
         let mut expected = 0;
         let mut slot = 0;
         let mut marker = 0;
@@ -128,17 +133,34 @@ impl RoleImageRef {
                 {
                     invalid_resident_descriptor();
                 }
-                let Some(known) =
-                    super::super::retirement::knowledge(self.program, scope, transfer as usize)
-                else {
+                let event = rows.effects[witness] as usize;
+                let transfer = transfer as usize;
+                if transfer > event {
+                    invalid_resident_descriptor();
+                }
+                let Some(resource) = self.program.event_endpoint(transfer) else {
                     invalid_resident_descriptor();
                 };
-                let before = known[self.role as usize];
-                let event = rows.effects[witness] as usize;
-                if before == u16::MAX
-                    || !self.program.source_mandatory_with_scope(scope, event)
-                    || !(before as usize == event
-                        || self.program.source_precedes(before as usize, event))
+                let bounds = (start, end);
+                let Some(entry) = super::super::retirement::permanent_entry_owner(
+                    self.program,
+                    bounds,
+                    resource,
+                    transfers,
+                ) else {
+                    invalid_resident_descriptor();
+                };
+                let Some(before) = super::super::retirement::receipt(
+                    self.program,
+                    (scope, bounds, transfer, entry),
+                    (self.role, event + 1),
+                ) else {
+                    invalid_resident_descriptor();
+                };
+                if !self
+                    .program
+                    .source_mandatory_in_context((start, end), event)
+                    || !(before == event || self.program.source_precedes(before, event))
                 {
                     invalid_resident_descriptor();
                 }

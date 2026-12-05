@@ -1,6 +1,59 @@
 use super::super::super::{Message, validate};
 use super::*;
 
+#[test]
+fn indexed_uses_include_each_message_position_and_distinguish_components() {
+    let key = EndpointKey {
+        component: 1,
+        role: 2,
+    };
+    let alias = EndpointKey {
+        component: 0,
+        role: 2,
+    };
+    let peer = EndpointKey {
+        component: 0,
+        role: 3,
+    };
+    let wire = Payload::Wire { schema: 0 };
+    let send = |from, to, payload| {
+        Source::Send(Message {
+            from,
+            to,
+            label: 0,
+            payload,
+        })
+    };
+    let alias_use = send(alias, peer, wire);
+    let from_use = send(key, peer, wire);
+    let to_use = send(peer, key, wire);
+    let payload_use = send(peer, alias, Payload::Endpoint(key));
+    let parallel = Source::par(&alias_use, &from_use);
+    let choice = Source::route(&to_use, &payload_use, None);
+    let source = Source::seq(&parallel, &choice);
+    let image = ActorImage::<4, 1>::causal_fixture(&[[0, 1]; 4], &[]);
+    let messages = core::array::from_fn::<_, 4, _>(|event| Some(source.message_at(event)));
+    let checker = Checker::<4>::new(
+        &source,
+        (image.event_actors(), &[]),
+        (Query::wire(&source), &messages),
+    );
+    for (subtree, begin, stop) in [
+        (&alias_use, 0, 1),
+        (&from_use, 1, 2),
+        (&to_use, 2, 3),
+        (&payload_use, 3, 4),
+        (&parallel, 0, 2),
+        (&choice, 2, 4),
+        (&source, 0, 4),
+    ] {
+        for key in [key, alias, peer] {
+            assert_eq!(checker.uses_in(key, (begin, stop)), subtree.uses(key));
+        }
+    }
+    assert!(!checker.uses_in(key, (1, 1)));
+}
+
 fn connected<const E: usize>(needed: &mut [u8; E], actors: &[u16; E]) {
     let original = *needed;
     let mut parents = ACTOR_ROOTS;
@@ -1114,15 +1167,15 @@ fn subtree_closure_preserves_global_offsets_and_ignores_its_external_prefix() {
                     let mut local = full;
                     assert_eq!(
                         checker.dependency_prefix(
-                            &root,
-                            (0, first, last + 1, last),
+                            (&root, [0, root.event_count()]),
+                            (first, last + 1, last),
                             &mut full,
                             &mut [0; ACTOR_WORDS],
                             &path,
                         ),
                         checker.dependency_prefix(
-                            window,
-                            (start, first, last + 1, last),
+                            (window, [start, start + window.event_count()]),
+                            (first, last + 1, last),
                             &mut local,
                             &mut [0; ACTOR_WORDS],
                             &path,
@@ -1373,6 +1426,58 @@ fn checked_owner_queries_keep_the_selected_holders_inside_and_after_a_roll() {
 }
 
 #[test]
+fn projected_receiver_uses_the_selected_holder_of_a_delegated_role() {
+    let control = |role| EndpointKey { component: 0, role };
+    let carrier = EndpointKey {
+        component: 1,
+        role: 10,
+    };
+    let resource = EndpointKey {
+        component: 2,
+        role: 11,
+    };
+    let transfer = |from, to, resource, label| {
+        Source::Send(Message {
+            from,
+            to,
+            label,
+            payload: Payload::Endpoint(resource),
+        })
+    };
+    let left = transfer(control(1), control(2), carrier, 1);
+    let right = transfer(control(1), control(3), carrier, 2);
+    let choose = Source::route(&left, &right, None);
+    let loan = transfer(control(0), carrier, resource, 3);
+    let source = Source::seq(&choose, &loan);
+    let mut facts = Scratch::<8, 4>::new();
+    let mut image = ActorImage::<4, 4>::new();
+    super::super::compile_actor_image_into(&source, &mut facts, &mut image).unwrap();
+    let events = image.event_actors();
+    assert!(events[2].receiver.0 >= 256);
+    let scope = Scope {
+        start: 0,
+        split: 1,
+        stop: 2,
+    };
+    let reference = Query::from_facts(&source, &facts, facts.event_len + 1);
+    let projected = Query::from_facts(&source, &facts, facts.event_len + 1)
+        .with_projected_actors((events, &image.choices[..image.choice_len]));
+    let target = At {
+        key: resource,
+        cut: 3,
+    };
+    for query in [reference, projected] {
+        assert!(matches!(query.owner(target, &Context::new(&[])),
+            Evaluation::Choice(found) if found == scope));
+        for (arm, owner) in [(Arm::Left, 2), (Arm::Right, 3)] {
+            let path = [Selection { scope, arm }];
+            assert!(matches!(query.owner(target, &Context::new(&path)),
+                Evaluation::Atom(Atom::Actor(found)) if found == owner));
+        }
+    }
+}
+
+#[test]
 fn projected_transfer_receivers_merge_only_the_same_physical_owner() {
     let control = |role| EndpointKey { component: 0, role };
     let resource = EndpointKey {
@@ -1404,7 +1509,7 @@ fn projected_transfer_receivers_merge_only_the_same_physical_owner() {
         super::super::compile_actor_image_into(&root, &mut facts, &mut image).unwrap();
         let reference = Query::from_facts(&root, &facts, facts.event_len + 1);
         let checked = Query::from_facts(&root, &facts, facts.event_len + 1)
-            .with_projected_actors(image.event_actors());
+            .with_projected_actors((image.event_actors(), &image.choices[..image.choice_len]));
         let scope = Scope {
             start: 1,
             split: 2,
@@ -1467,7 +1572,8 @@ fn reentry_inspects_a_resource_only_when_it_can_depart_after_the_roll() {
         let mut facts = Scratch::<8, 3>::new();
         let mut image = ActorImage::<3, 0>::new();
         super::super::super::compile_actor_image_into(&source, &mut facts, &mut image).unwrap();
-        assert_eq!(conflict(&source, &image, &facts), expected);
+        let checker = Checker::<3>::validated(&source, &image, &facts);
+        assert_eq!(checker.conflict_in((0, source.event_count())), expected);
     }
 }
 
@@ -1750,8 +1856,8 @@ fn bounded_closure_matches_all_prior_action_edges_across_mixed_shapes() {
                                 {
                                     let mut single = actual;
                                     let result = checker.dependency_prefix(
-                                        &root,
-                                        (0, floor, at + 1, at),
+                                        (&root, [0, root.event_count()]),
+                                        (floor, at + 1, at),
                                         &mut single,
                                         &mut [0; ACTOR_WORDS],
                                         &path,

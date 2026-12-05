@@ -1,8 +1,7 @@
 use super::super::super::{
     ColumnRange, PackedLaneRange, ROLE_IMAGE_LANE_STRIDE, RoleImageBytes, RouteArmLaneStepRow,
 };
-use super::super::projection::{LANE_BITMAP_BYTES, LocalLaneFacts};
-use crate::global::const_dsl::EffList;
+use super::super::projection::LocalLaneFacts;
 
 impl<const N: usize> RoleImageBytes<N> {
     const fn zero_extended_lane_bit_from_row(
@@ -79,46 +78,21 @@ impl<const N: usize> RoleImageBytes<N> {
         PackedLaneRange::new(row_start, len)
     }
 
-    pub(super) const fn write_route_arm_lane_steps<const E: usize>(
+    pub(super) const fn write_route_arm_lane_steps(
         &mut self,
         column: ColumnRange,
         row_start: usize,
-        eff_list: &EffList<E>,
-        rows: super::projection::LocalRows<'_, E>,
         facts: &LocalLaneFacts,
     ) -> usize {
-        let (start_eff, end_eff) = facts.eff_range();
-        let mut written = 0usize;
-        let local_row = facts.local_row();
-        let mut local_step = local_row.start();
-        let mut emitted = [0u8; LANE_BITMAP_BYTES];
-        let mut eff_idx = start_eff;
-        while eff_idx < end_eff {
-            let atom = eff_list.atom_at(eff_idx);
-            let mut side = 0;
-            while side < rows.count(eff_list, eff_idx) {
-                let lane = atom.lane as usize;
-                let byte_idx = lane / 8;
-                let bit = 1u8 << (lane % 8);
-                if emitted[byte_idx] & bit == 0 {
-                    emitted[byte_idx] |= bit;
-                    self.write_route_arm_lane_step(
-                        column,
-                        row_start + written,
-                        RouteArmLaneStepRow::new(atom.lane, local_step, facts.last_step(atom.lane)),
-                    );
-                    written += 1;
-                }
-                local_step += 1;
-                side += 1;
-            }
-            eff_idx += 1;
-        }
-        if local_step != local_row.end() {
-            crate::invariant();
-        }
-        if written != facts.relation_count() {
-            crate::invariant();
+        let mut written = 0;
+        while written < facts.relation_count() {
+            let (lane, first, last) = facts.relation(written);
+            self.write_route_arm_lane_step(
+                column,
+                row_start + written,
+                RouteArmLaneStepRow::new(lane, first, last),
+            );
+            written += 1;
         }
         written
     }

@@ -44,10 +44,26 @@ impl ActorRef {
     const fn same(self, other: Self) -> bool {
         self.0 == other.0
     }
+
+    pub(super) const fn resolve(
+        mut self,
+        decisions: &[ActorChoice],
+        path: &Context<'_>,
+    ) -> Result<u8, Scope> {
+        while self.0 as usize >= Self::NODE_BASE {
+            let choice = decisions[self.0 as usize - Self::NODE_BASE];
+            self = match path.get(choice.scope) {
+                Some(Arm::Left) => choice.left,
+                Some(Arm::Right) => choice.right,
+                None => return Err(choice.scope),
+            };
+        }
+        Ok(self.0 as u8)
+    }
 }
 
 #[derive(Clone, Copy)]
-struct ActorChoice {
+pub(super) struct ActorChoice {
     scope: Scope,
     left: ActorRef,
     right: ActorRef,
@@ -146,16 +162,6 @@ impl<const E: usize, const D: usize> ActorImage<E, D> {
         source: &Source<'_>,
     ) -> Option<(Scope, Option<u8>, Option<usize>)> {
         knowledge::conflict(source, self)
-    }
-
-    /// A resource-changing continuation cannot leave a remote reentry sender
-    /// able to initiate another visit without the entry owner's permission.
-    pub const fn has_reentry_knowledge<const S: usize>(
-        &self,
-        source: &Source<'_>,
-        facts: &Scratch<S, E>,
-    ) -> bool {
-        reentry::conflict(source, self, facts).is_none()
     }
 
     #[cfg(hibana_profile)]

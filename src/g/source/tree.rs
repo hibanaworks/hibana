@@ -30,6 +30,14 @@ pub struct Message {
     pub payload: Payload,
 }
 
+impl Message {
+    pub(super) const fn uses(self, key: EndpointKey) -> bool {
+        self.from.same(key)
+            || self.to.same(key)
+            || matches!(self.payload, Payload::Endpoint(payload) if payload.same(key))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Summary {
     events: usize,
@@ -249,11 +257,7 @@ impl<'a> Source<'a> {
             return false;
         }
         match self {
-            Self::Send(message) => {
-                message.from.same(key)
-                    || message.to.same(key)
-                    || matches!(message.payload, Payload::Endpoint(payload) if payload.same(key))
-            }
+            Self::Send(message) => message.uses(key),
             Self::Seq(left, right, _)
             | Self::Par(left, right, _)
             | Self::Route { left, right, .. } => left.uses(key) || right.uses(key),

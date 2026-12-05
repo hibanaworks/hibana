@@ -272,15 +272,7 @@ impl<const CAPACITY: usize> ProgramSourceData<CAPACITY> {
     }
 
     pub(crate) const fn reentry_knowledge<Steps: ProgramShape>() -> bool {
-        match &SourceActors::<Steps, CAPACITY>::OWNERSHIP {
-            Ok(Some(ownership)) => ownership
-                .actors
-                .has_reentry_knowledge(&Steps::SOURCE_NODE, ownership.facts),
-            Ok(None) => true,
-            Err(error) => super::diagnostic_message::panic_diagnostic(
-                super::ProjectionDiagnostic::from_ownership_error(*error),
-            ),
-        }
+        SourceActors::<Steps, CAPACITY>::REENTRY_KNOWLEDGE
     }
 
     pub(crate) const fn receive_causal(&self) -> bool {
@@ -330,10 +322,11 @@ pub(super) fn profile_construction<Steps: ProgramShape, const CAPACITY: usize>(
         super::profiling::SourcePass::Reentry => {
             match &SourceActors::<Steps, CAPACITY>::OWNERSHIP {
                 Ok(Some(ownership)) => core::hint::black_box(&ownership.actors)
-                    .has_reentry_knowledge(
+                    .reentry_conflict(
                         core::hint::black_box(&Steps::SOURCE_NODE),
                         core::hint::black_box(ownership.facts),
-                    ),
+                    )
+                    .is_none(),
                 Ok(None) => true,
                 Err(error) => super::diagnostic_message::panic_diagnostic(
                     super::ProjectionDiagnostic::from_ownership_error(*error),

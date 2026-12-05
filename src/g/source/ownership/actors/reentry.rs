@@ -8,6 +8,7 @@ use super::super::{
     Scratch, Selection, Source,
 };
 use super::{ActorChoice, ActorImage, ActorPair, ActorRef};
+use crate::g::{ProgramShape, source::SourceActors};
 
 const ACTOR_COUNT: usize = u8::MAX as usize + 1;
 const ACTOR_WORDS: usize = ACTOR_COUNT / u64::BITS as usize;
@@ -29,23 +30,60 @@ mod kani;
 #[path = "reentry/tests.rs"]
 mod tests;
 
+#[cfg(hibana_profile)]
 pub(super) const fn conflict<const S: usize, const E: usize, const D: usize>(
     source: &Source<'_>,
     image: &ActorImage<E, D>,
     facts: &Scratch<S, E>,
 ) -> Option<(usize, EndpointKey)> {
-    if source.event_count() != image.event_len || facts.event_len != image.event_len {
-        panic!("reentry source, ownership facts and actor image disagree");
-    }
-    let decisions = image.choices.split_at(image.choice_len).0;
-    let data = (image.event_actors(), decisions);
-    let query = Query::from_facts(source, facts, facts.event_len + 1).with_projected_actors(data.0);
-    let messages = facts.events.split_at(facts.event_len).0;
     with_source_capacity!(source.event_count(), |WORK| Checker::<WORK>::conflict(
-        source,
-        data,
-        (query, messages)
+        source, image, facts
     ))
+}
+
+// A separate constant checks the rolls whose first source event belongs to
+// its interval. All obligations use the same ownership and source indexes.
+macro_rules! reentry_intervals {
+    ($($part:ident => $index:literal),+ $(,)?) => {
+        $(const $part: bool = Self::reentry_interval($index, Self::REENTRY_INTERVALS);)+
+        const REENTRY_INTERVALS: usize = [$($index),+].len();
+
+        pub(in crate::g::source) const REENTRY_KNOWLEDGE: bool =
+            true $(&& Self::$part)+;
+    };
+}
+
+impl<Steps: ProgramShape, const CAPACITY: usize> SourceActors<Steps, CAPACITY> {
+    const REENTRY_CHECKER: Option<Checker<'static, CAPACITY>> = match &Self::OWNERSHIP {
+        Ok(Some(ownership)) => Some(Checker::validated(
+            &Steps::SOURCE_NODE,
+            &ownership.actors,
+            ownership.facts,
+        )),
+        Ok(None) => None,
+        Err(error) => crate::g::diagnostic_message::panic_diagnostic(
+            crate::g::ProjectionDiagnostic::from_ownership_error(*error),
+        ),
+    };
+
+    const fn reentry_interval(index: usize, count: usize) -> bool {
+        match &Self::REENTRY_CHECKER {
+            Some(checker) => {
+                let width = checker.root.event_count().div_ceil(count);
+                checker
+                    .conflict_in((index * width, (index + 1) * width))
+                    .is_none()
+            }
+            None => true,
+        }
+    }
+
+    reentry_intervals!(
+        REENTRY_0 => 0, REENTRY_1 => 1, REENTRY_2 => 2, REENTRY_3 => 3,
+        REENTRY_4 => 4, REENTRY_5 => 5, REENTRY_6 => 6, REENTRY_7 => 7,
+        REENTRY_8 => 8, REENTRY_9 => 9, REENTRY_10 => 10, REENTRY_11 => 11,
+        REENTRY_12 => 12, REENTRY_13 => 13, REENTRY_14 => 14, REENTRY_15 => 15,
+    );
 }
 
 struct Checker<'a, const E: usize> {
@@ -94,15 +132,34 @@ const fn wire_events<const E: usize>(source: &Source<'_>) -> [Option<Message>; E
 }
 
 impl<const E: usize> Checker<'_, E> {
-    // Keep native profiling's stack frame proportional to the selected
-    // event capacity. The source-row reservation also counts markers.
+    #[cfg(hibana_profile)]
     #[inline(never)]
-    const fn conflict(
+    const fn conflict<const S: usize, const ROWS: usize, const D: usize>(
         source: &Source<'_>,
-        actors: (&[ActorPair], &[ActorChoice]),
-        input: (Query<'_>, &[Option<Message>]),
+        image: &ActorImage<ROWS, D>,
+        facts: &Scratch<S, ROWS>,
     ) -> Option<(usize, EndpointKey)> {
-        Self::new(source, actors, input).nested(source, 0, &mut [None; E])
+        Self::validated(source, image, facts).conflict_in((0, source.event_count()))
+    }
+
+    const fn validated<'a, const S: usize, const ROWS: usize, const D: usize>(
+        source: &'a Source<'a>,
+        image: &'a ActorImage<ROWS, D>,
+        facts: &'a Scratch<S, ROWS>,
+    ) -> Checker<'a, E> {
+        if source.event_count() != image.event_len || facts.event_len != image.event_len {
+            panic!("reentry source, ownership facts and actor image disagree");
+        }
+        let decisions = image.choices.split_at(image.choice_len).0;
+        let events = image.event_actors();
+        let query = Query::from_facts(source, facts, facts.event_len + 1)
+            .with_projected_actors((events, decisions));
+        let messages = facts.events.split_at(facts.event_len).0;
+        Self::new(source, (events, decisions), (query, messages))
+    }
+
+    const fn conflict_in(&self, interval: (usize, usize)) -> Option<(usize, EndpointKey)> {
+        self.nested(self.root, 0, &mut [None; E], interval)
     }
 
     const fn new<'a>(
@@ -231,6 +288,23 @@ impl<const E: usize> Checker<'_, E> {
         first
     }
 
+    // A subtree occupies one interval of the flattened message ordinals.
+    const fn uses_in(&self, key: EndpointKey, (begin, end): (usize, usize)) -> bool {
+        let role = key.role as usize;
+        let mut first = self.first_role_use(role, begin);
+        while first < self.use_offsets[role + 1] {
+            let event = self.use_events[first / 3][first % 3] as usize;
+            if event >= end {
+                break;
+            }
+            if self.message_at(event).uses(key) {
+                return true;
+            }
+            first += 1;
+        }
+        false
+    }
+
     const fn uses_before_return(
         &self,
         key: EndpointKey,
@@ -244,10 +318,7 @@ impl<const E: usize> Checker<'_, E> {
             if event > end {
                 break;
             }
-            let message = self.message_at(event);
-            if (message.from.same(key)
-                || message.to.same(key)
-                || matches!(message.payload, Payload::Endpoint(payload) if payload.same(key)))
+            if self.message_at(event).uses(key)
                 && (event == end || self.before(event, end))
                 && !matches!(self.present_at(event, path), Ok(false))
             {
@@ -398,18 +469,6 @@ impl<const E: usize> Checker<'_, E> {
         }
     }
 
-    const fn actor(&self, mut reference: ActorRef, path: &Context<'_>) -> Result<u8, Scope> {
-        while reference.0 >= 256 {
-            let choice = self.decisions[reference.0 as usize - 256];
-            reference = match path.get(choice.scope) {
-                Some(Arm::Left) => choice.left,
-                Some(Arm::Right) => choice.right,
-                None => return Err(choice.scope),
-            };
-        }
-        Ok(reference.0 as u8)
-    }
-
     const fn may_use_actor(
         &self,
         mut reference: ActorRef,
@@ -480,14 +539,12 @@ impl<const E: usize> Checker<'_, E> {
 
     const fn side(&self, event: usize, side: usize, path: &Context<'_>) -> Result<u8, Scope> {
         let pair = self.events[event];
-        self.actor(
-            if side == 0 {
-                pair.sender
-            } else {
-                pair.receiver
-            },
-            path,
-        )
+        let reference = if side == 0 {
+            pair.sender
+        } else {
+            pair.receiver
+        };
+        reference.resolve(self.decisions, path)
     }
 
     const fn run(
@@ -634,8 +691,8 @@ impl<const E: usize> Checker<'_, E> {
                     returning[returned] = 2;
                     let (source, start) = self.return_window(event, returned);
                     match self.dependency_prefix(
-                        source,
-                        (start, event, returned + 1, returned),
+                        (source, [start, start + source.event_count()]),
+                        (event, returned + 1, returned),
                         &mut returning,
                         &mut [0; ACTOR_WORDS],
                         path,
@@ -785,7 +842,7 @@ impl<const E: usize> Checker<'_, E> {
             }
             match self.excluded_until(self.event_scopes[event].0, event, path) {
                 Ok(Some(next)) => candidate = self.first_role_transfer(role, next),
-                Ok(None) => match self.actor(receiver, path) {
+                Ok(None) => match receiver.resolve(self.decisions, path) {
                     Ok(actor) if actor == owner => return Ok(Some(event)),
                     Ok(_) => (),
                     Err(scope) => return Err(scope),
@@ -811,38 +868,59 @@ impl<const E: usize> Checker<'_, E> {
             // same-message send/receive edges cannot cross an unordered pair.
             return Ok(false);
         }
-        // A source-ordered local edge, including either message's send/receive
-        // edge, already witnesses reachability. Do not construct its entire
-        // transitive closure. Unknown presence/binding falls through unchanged.
-        if matches!(self.present_at(first.0, path), Ok(true))
-            && matches!(self.present_at(second.0, path), Ok(true))
-            && strictly_ordered
-        {
-            if let (Ok(left), Ok(right)) = (
+        let target_present = self.present_at(second.0, path);
+        // An already selected path through the source can prove the edge
+        // without building the target's full predecessor set.
+        if strictly_ordered
+            && matches!(target_present, Ok(true))
+            && matches!(self.present_at(first.0, path), Ok(true))
+            && let (Ok(origin), Ok(target)) = (
                 self.side(first.0, first.1, path),
                 self.side(second.0, second.1, path),
-            ) && (left == right
-                || (first.1 == 0
-                    && matches!(self.side(first.0, 1, path), Ok(actor) if actor == right))
-                || (second.1 == 1
-                    && matches!(self.side(second.0, 0, path), Ok(actor) if actor == left)))
-            {
-                return Ok(true);
-            }
-            if first.1 == 0
-                && second.1 == 1
-                && let (Ok(left), Ok(right)) =
-                    (self.side(first.0, 1, path), self.side(second.0, 0, path))
-                && left == right
+            )
+        {
+            let receiver = if first.1 == 0 {
+                match self.side(first.0, 1, path) {
+                    Ok(actor) => Some(actor),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            let sender = if second.1 == 1 {
+                match self.side(second.0, 0, path) {
+                    Ok(actor) => Some(actor),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            if origin == target
+                || matches!(receiver, Some(actor) if actor == target)
+                || matches!(sender, Some(actor) if actor == origin)
+                || matches!((receiver, sender), (Some(left), Some(right)) if left == right)
+                || self.known_causal_path(
+                    (first.0, second.0),
+                    (origin, receiver),
+                    (target, sender),
+                    path,
+                )
             {
                 return Ok(true);
             }
         }
         let mut needed = [0; E];
         needed[second.0] = 1 << second.1;
+        let (source, start) = if matches!(target_present, Ok(true)) {
+            // All enclosing routes of the target have been selected. Neither
+            // sibling outside this window can contribute to its predecessors.
+            self.return_window(first.0, second.0)
+        } else {
+            (self.root, 0)
+        };
         match self.dependency_prefix(
-            self.root,
-            (0, first.0, second.0 + 1, second.0),
+            (source, [start, start + source.event_count()]),
+            (first.0, second.0 + 1, second.0),
             &mut needed,
             &mut [0; ACTOR_WORDS],
             path,
@@ -850,6 +928,58 @@ impl<const E: usize> Checker<'_, E> {
             Ok(()) => Ok(needed[first.0] & (1 << first.1) != 0),
             Err(scope) => Err(scope),
         }
+    }
+
+    // Every retained point witnesses a path from the origin. Extend it
+    // only across structural source order, including between two intervening
+    // messages. A preorder scan alone would wrongly connect parallel arms.
+    const fn known_causal_path(
+        &self,
+        (first, last): (usize, usize),
+        (origin, receiver): (u8, Option<u8>),
+        (target, sender): (u8, Option<u8>),
+        path: &Context<'_>,
+    ) -> bool {
+        let mut witnesses = [u16::MAX; ACTOR_COUNT];
+        witnesses[origin as usize] = first as u16;
+        if let Some(receiver) = receiver {
+            witnesses[receiver as usize] = first as u16;
+        }
+        let mut event = first + 1;
+        while event < last {
+            let pair = self.events[event];
+            if let Ok(sender_actor) = pair.sender.resolve(self.decisions, path) {
+                let prior = witnesses[sender_actor as usize];
+                if prior != u16::MAX && self.before(prior as usize, event) {
+                    match self.excluded_until(self.event_scopes[event].0, event, path) {
+                        Ok(Some(end)) => {
+                            event = end;
+                            continue;
+                        }
+                        Err(scope) => {
+                            event = scope.stop as usize;
+                            continue;
+                        }
+                        Ok(None) => (),
+                    }
+                    if let Ok(receiver) = pair.receiver.resolve(self.decisions, path) {
+                        if (receiver == target
+                            || matches!(sender, Some(actor) if actor == receiver))
+                            && self.before(event, last)
+                        {
+                            return true;
+                        }
+                        // An already witnessed point remains valid. Keeping one
+                        // per actor is sufficient for this positive search.
+                        if witnesses[receiver as usize] == u16::MAX {
+                            witnesses[receiver as usize] = event as u16;
+                        }
+                    }
+                }
+            }
+            event += 1;
+        }
+        false
     }
 
     /// A local entry resource can guard a remote resource's entire absence.
@@ -880,7 +1010,7 @@ impl<const E: usize> Checker<'_, E> {
             }
             if let Payload::Endpoint(key) = self.message_at(guard).payload
                 && !key.same(body.key)
-                && body.source.uses(key)
+                && self.uses_in(key, (body.start, floor))
             {
                 let result = self.guard_covers_departure(
                     (body.start, key),
@@ -1428,7 +1558,8 @@ impl<const E: usize> Checker<'_, E> {
         path: &Context<'_>,
     ) -> Result<(), Scope> {
         let begin = if floor > start { floor } else { start };
-        let mut limit = start + source.event_count();
+        let stop = start + source.event_count();
+        let mut limit = stop;
         while limit > begin && needed[limit - 1] == 0 {
             limit -= 1;
         }
@@ -1437,8 +1568,8 @@ impl<const E: usize> Checker<'_, E> {
             first_seed += 1;
         }
         self.dependency_prefix(
-            source,
-            (start, begin, limit, first_seed),
+            (source, [start, stop]),
+            (begin, limit, first_seed),
             needed,
             &mut [0; ACTOR_WORDS],
             path,
@@ -1458,7 +1589,7 @@ impl<const E: usize> Checker<'_, E> {
         let sender = if (pair.sender.0 as usize) < ACTOR_COUNT {
             pair.sender.0 as usize
         } else {
-            match self.actor(pair.sender, path) {
+            match pair.sender.resolve(self.decisions, path) {
                 Ok(actor) => actor as usize,
                 Err(scope) => return Err(scope),
             }
@@ -1468,7 +1599,7 @@ impl<const E: usize> Checker<'_, E> {
         if receiver >= ACTOR_COUNT
             && (bits & 2 != 0 || incoming[0] | incoming[1] | incoming[2] | incoming[3] != 0)
         {
-            receiver = match self.actor(pair.receiver, path) {
+            receiver = match pair.receiver.resolve(self.decisions, path) {
                 Ok(actor) => actor as usize,
                 Err(scope) => return Err(scope),
             };
@@ -1495,202 +1626,189 @@ impl<const E: usize> Checker<'_, E> {
 
     const fn dependency_prefix(
         &self,
-        source: &Source<'_>,
-        (start, floor, limit, first_seed): (usize, usize, usize, usize),
+        (mut source, [mut start, mut stop]): (&Source<'_>, [usize; 2]),
+        (floor, mut limit, first_seed): (usize, usize, usize),
         needed: &mut [u8; E],
         incoming: &mut [u64; ACTOR_WORDS],
         path: &Context<'_>,
     ) -> Result<(), Scope> {
-        let stop = start + source.event_count();
-        if floor >= limit || stop <= floor || start >= limit {
-            return Ok(());
-        }
-        let end = if stop < limit { stop } else { limit };
-        let active = incoming[0] | incoming[1] | incoming[2] | incoming[3] != 0;
-        // An unvisited subtree can only start from an original seed or
-        // from demand propagated across its boundary. The latter still
-        // visits predecessors that precede the earliest possible seed.
-        if !active && end <= first_seed {
-            return Ok(());
-        }
-        if stop - start > 1 && source.is_sequential() {
-            let begin = if start > floor { start } else { floor };
-            let mut event = end;
-            let mut active = active;
-            while event > begin {
-                event -= 1;
-                if active || needed[event] != 0 {
-                    match self.dependency_event(event, needed, incoming, path) {
-                        Ok(()) => active = true,
-                        Err(scope) => return Err(scope),
-                    }
-                }
-            }
-            return Ok(());
-        }
-        let limit = if !active && first_seed + 1 < limit {
-            let begin = if start > floor { start } else { floor };
-            // A backward walk with no incoming demand can start at its
-            // last seed. A query seeded at one operation already has that bound.
-            let mut event = end;
-            while event > begin && needed[event - 1] == 0 {
-                event -= 1;
-            }
-            if event == begin {
+        loop {
+            if floor >= limit || stop <= floor || start >= limit {
                 return Ok(());
             }
-            event
-        } else {
-            limit
-        };
-        match source {
-            Source::Send(_) => self.dependency_event(start, needed, incoming, path),
-            Source::Seq(left, right, _) => {
-                let split = start + left.event_count();
-                match self.dependency_prefix(
-                    right,
-                    (split, floor, limit, first_seed),
-                    needed,
-                    incoming,
-                    path,
-                ) {
-                    Ok(()) => (),
-                    Err(scope) => return Err(scope),
-                }
-                self.dependency_prefix(
-                    left,
-                    (start, floor, limit, first_seed),
-                    needed,
-                    incoming,
-                    path,
-                )
+            let end = if stop < limit { stop } else { limit };
+            let active = incoming[0] | incoming[1] | incoming[2] | incoming[3] != 0;
+            // An unvisited subtree can only start from an original seed or
+            // from demand propagated across its boundary. The latter still
+            // visits predecessors that precede the earliest possible seed.
+            if !active && end <= first_seed {
+                return Ok(());
             }
-            Source::Par(left, right, _) => {
-                let split = start + left.event_count();
-                if !active && (split <= first_seed || split >= limit) {
-                    let (seeded, start) = if split <= first_seed {
-                        (right, split)
-                    } else {
-                        (left, start)
-                    };
-                    return self.dependency_prefix(
-                        seeded,
-                        (start, floor, limit, first_seed),
-                        needed,
-                        incoming,
-                        path,
-                    );
-                }
-                let mut left_after = *incoming;
-                match self.dependency_prefix(
-                    left,
-                    (start, floor, limit, first_seed),
-                    needed,
-                    &mut left_after,
-                    path,
-                ) {
-                    Ok(()) => (),
-                    Err(scope) => return Err(scope),
-                }
-                match self.dependency_prefix(
-                    right,
-                    (split, floor, limit, first_seed),
-                    needed,
-                    incoming,
-                    path,
-                ) {
-                    Ok(()) => (),
-                    Err(scope) => return Err(scope),
-                }
-                let mut word = 0;
-                while word < ACTOR_WORDS {
-                    incoming[word] |= left_after[word];
-                    word += 1;
-                }
-                Ok(())
-            }
-            Source::Route { left, right, .. } => {
-                let split = start + left.event_count();
-                let scope = Scope {
-                    start: start as u16,
-                    split: split as u16,
-                    stop: stop as u16,
-                };
-                match path.get(scope) {
-                    Some(Arm::Left) => self.dependency_prefix(
-                        left,
-                        (start, floor, limit, first_seed),
-                        needed,
-                        incoming,
-                        path,
-                    ),
-                    Some(Arm::Right) => self.dependency_prefix(
-                        right,
-                        (split, floor, limit, first_seed),
-                        needed,
-                        incoming,
-                        path,
-                    ),
-                    None => {
-                        let mut left_incoming = *incoming;
-                        match self.dependency_prefix(
-                            left,
-                            (start, floor, limit, first_seed),
-                            needed,
-                            &mut left_incoming,
-                            &path.select(Selection {
-                                scope,
-                                arm: Arm::Left,
-                            }),
-                        ) {
-                            Ok(()) => (),
+            if stop - start > 1 && source.is_sequential() {
+                let begin = if start > floor { start } else { floor };
+                let mut event = end;
+                let mut active = active;
+                while event > begin {
+                    event -= 1;
+                    if active || needed[event] != 0 {
+                        match self.dependency_event(event, needed, incoming, path) {
+                            Ok(()) => active = true,
                             Err(scope) => return Err(scope),
                         }
-                        match self.dependency_prefix(
-                            right,
-                            (split, floor, limit, first_seed),
-                            needed,
-                            incoming,
-                            &path.select(Selection {
-                                scope,
-                                arm: Arm::Right,
-                            }),
-                        ) {
-                            Ok(()) => (),
-                            Err(scope) => return Err(scope),
-                        }
-                        // Each arm writes only its own rows. Outside the
-                        // route, backward demand is observed only by the
-                        // physical actors of the earlier source positions.
-                        let differing = [
-                            incoming[0] ^ left_incoming[0],
-                            incoming[1] ^ left_incoming[1],
-                            incoming[2] ^ left_incoming[2],
-                            incoming[3] ^ left_incoming[3],
-                        ];
-                        if differing[0] | differing[1] | differing[2] | differing[3] != 0 {
-                            let mut before = start;
-                            while before > floor {
-                                before -= 1;
-                                let pair = self.events[before];
-                                if self.may_use_actor(pair.sender, &differing, path)
-                                    || self.may_use_actor(pair.receiver, &differing, path)
-                                {
-                                    return Err(scope);
-                                }
-                            }
-                        }
-                        Ok(())
                     }
                 }
+                return Ok(());
             }
-            Source::Roll(body, _) => self.dependency_prefix(
-                body,
-                (start, floor, limit, first_seed),
-                needed,
-                incoming,
-                path,
-            ),
+            limit = if !active && first_seed + 1 < end {
+                let begin = if start > floor { start } else { floor };
+                // A backward walk with no incoming demand can start at its
+                // last seed. A query seeded at one operation already has that bound.
+                let mut event = end;
+                while event > begin && needed[event - 1] == 0 {
+                    event -= 1;
+                }
+                if event == begin {
+                    return Ok(());
+                }
+                event
+            } else {
+                end
+            };
+            match source {
+                Source::Send(_) => return self.dependency_event(start, needed, incoming, path),
+                Source::Seq(left, right, _) => {
+                    let split = start + left.event_count();
+                    if split <= floor {
+                        source = right;
+                        start = split;
+                        continue;
+                    }
+                    if split < limit {
+                        match self.dependency_prefix(
+                            (right, [split, stop]),
+                            (floor, limit, first_seed),
+                            needed,
+                            incoming,
+                            path,
+                        ) {
+                            Ok(()) => (),
+                            Err(scope) => return Err(scope),
+                        }
+                    }
+                    source = left;
+                    stop = split;
+                }
+                Source::Par(left, right, _) => {
+                    let split = start + left.event_count();
+                    if split <= floor || !active && split <= first_seed {
+                        source = right;
+                        start = split;
+                        continue;
+                    }
+                    if split >= limit {
+                        source = left;
+                        stop = split;
+                        continue;
+                    }
+                    let mut left_after = *incoming;
+                    match self.dependency_prefix(
+                        (left, [start, split]),
+                        (floor, limit, first_seed),
+                        needed,
+                        &mut left_after,
+                        path,
+                    ) {
+                        Ok(()) => (),
+                        Err(scope) => return Err(scope),
+                    }
+                    match self.dependency_prefix(
+                        (right, [split, stop]),
+                        (floor, limit, first_seed),
+                        needed,
+                        incoming,
+                        path,
+                    ) {
+                        Ok(()) => (),
+                        Err(scope) => return Err(scope),
+                    }
+                    let mut word = 0;
+                    while word < ACTOR_WORDS {
+                        incoming[word] |= left_after[word];
+                        word += 1;
+                    }
+                    return Ok(());
+                }
+                Source::Route { left, right, .. } => {
+                    let split = start + left.event_count();
+                    let scope = Scope {
+                        start: start as u16,
+                        split: split as u16,
+                        stop: stop as u16,
+                    };
+                    match path.get(scope) {
+                        Some(Arm::Left) => {
+                            source = left;
+                            stop = split;
+                        }
+                        Some(Arm::Right) => {
+                            source = right;
+                            start = split;
+                        }
+                        None => {
+                            let mut left_incoming = *incoming;
+                            match self.dependency_prefix(
+                                (left, [start, split]),
+                                (floor, limit, first_seed),
+                                needed,
+                                &mut left_incoming,
+                                &path.select(Selection {
+                                    scope,
+                                    arm: Arm::Left,
+                                }),
+                            ) {
+                                Ok(()) => (),
+                                Err(scope) => return Err(scope),
+                            }
+                            match self.dependency_prefix(
+                                (right, [split, stop]),
+                                (floor, limit, first_seed),
+                                needed,
+                                incoming,
+                                &path.select(Selection {
+                                    scope,
+                                    arm: Arm::Right,
+                                }),
+                            ) {
+                                Ok(()) => (),
+                                Err(scope) => return Err(scope),
+                            }
+                            // Each arm writes only its own rows. Outside the
+                            // route, backward demand is observed only by the
+                            // physical actors of the earlier source positions.
+                            let differing = [
+                                incoming[0] ^ left_incoming[0],
+                                incoming[1] ^ left_incoming[1],
+                                incoming[2] ^ left_incoming[2],
+                                incoming[3] ^ left_incoming[3],
+                            ];
+                            if differing[0] | differing[1] | differing[2] | differing[3] != 0 {
+                                let mut before = start;
+                                while before > floor {
+                                    before -= 1;
+                                    let pair = self.events[before];
+                                    if self.may_use_actor(pair.sender, &differing, path)
+                                        || self.may_use_actor(pair.receiver, &differing, path)
+                                    {
+                                        return Err(scope);
+                                    }
+                                }
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+                Source::Roll(body, _) => source = body,
+            }
         }
     }
 
@@ -1782,64 +1900,70 @@ impl<const E: usize> Checker<'_, E> {
         source: &Source<'_>,
         start: usize,
         selections: &mut [Option<Arm>; E],
+        interval: (usize, usize),
     ) -> Option<(usize, EndpointKey)> {
+        if start >= interval.1 || start + source.event_count() <= interval.0 {
+            return None;
+        }
         match source {
             Source::Send(_) => None,
             Source::Seq(left, right, _) | Source::Par(left, right, _) => {
-                match self.nested(left, start, selections) {
-                    None => self.nested(right, start + left.event_count(), selections),
+                match self.nested(left, start, selections, interval) {
+                    None => self.nested(right, start + left.event_count(), selections, interval),
                     conflict => conflict,
                 }
             }
             Source::Route { left, right, .. } => {
                 let split = start + left.event_count();
                 selections[split] = Some(Arm::Left);
-                let mut conflict = self.nested(left, start, selections);
+                let mut conflict = self.nested(left, start, selections, interval);
                 if conflict.is_none() {
                     selections[split] = Some(Arm::Right);
-                    conflict = self.nested(right, split, selections);
+                    conflict = self.nested(right, split, selections, interval);
                 }
                 selections[split] = None;
                 conflict
             }
             Source::Roll(inner, _) => {
-                let end = start + inner.event_count();
-                // Collection already contains each complete resource key once.
-                // Reentry checks quantify over those keys, not every ordinary
-                // message followed by another search for its first transfer.
-                let mut index = 0;
-                while index < self.query.symbols.len() {
-                    let Some(symbol) = self.query.symbols[index] else {
-                        panic!("collected reentry resource");
-                    };
-                    let role = symbol.key.role as usize;
-                    let first = self.transfer_offsets[role];
-                    let stop = self.transfer_offsets[role + 1];
-                    // Ownership validation equates both sides of this roll.
-                    // A resource with no later transfer keeps that owner and
-                    // has no departure for this reentry check to inspect.
-                    if matches!(symbol.kind, EndpointKind::Delegated)
-                        && first < stop
-                        && self.transfer_events[stop - 1] as usize >= end
-                        && inner.uses(symbol.key)
-                    {
-                        let body = Body {
-                            source: inner,
-                            start,
-                            key: symbol.key,
+                if start >= interval.0 {
+                    let end = start + inner.event_count();
+                    // Collection already contains each complete resource key once.
+                    // Reentry checks quantify over those keys, not every ordinary
+                    // message followed by another search for its first transfer.
+                    let mut index = 0;
+                    while index < self.query.symbols.len() {
+                        let Some(symbol) = self.query.symbols[index] else {
+                            panic!("collected reentry resource");
                         };
-                        if !self.selected_body(
-                            &body,
-                            selections,
-                            (None, None),
-                            (start, self.departure_limit(&body)),
-                        ) {
-                            return Some((start, symbol.key));
+                        let role = symbol.key.role as usize;
+                        let first = self.transfer_offsets[role];
+                        let stop = self.transfer_offsets[role + 1];
+                        // Ownership validation equates both sides of this roll.
+                        // A resource with no later transfer keeps that owner and
+                        // has no departure for this reentry check to inspect.
+                        if matches!(symbol.kind, EndpointKind::Delegated)
+                            && first < stop
+                            && self.transfer_events[stop - 1] as usize >= end
+                            && self.uses_in(symbol.key, (start, end))
+                        {
+                            let body = Body {
+                                source: inner,
+                                start,
+                                key: symbol.key,
+                            };
+                            if !self.selected_body(
+                                &body,
+                                selections,
+                                (None, None),
+                                (start, self.departure_limit(&body)),
+                            ) {
+                                return Some((start, symbol.key));
+                            }
                         }
+                        index += 1;
                     }
-                    index += 1;
                 }
-                self.nested(inner, start, selections)
+                self.nested(inner, start, selections, interval)
             }
         }
     }
