@@ -3,7 +3,7 @@ use crate::{
     endpoint::kernel::EndpointArenaLayout,
     global::{
         event_program::LocalEventProgram,
-        role_program::{DENSE_LANE_ABSENT, DenseLaneOrdinal, RoleImageRef},
+        role_program::{DENSE_LANE_ABSENT, DenseLaneOrdinal, RoleImageRef, ViewLanes},
     },
 };
 
@@ -47,38 +47,35 @@ impl RoleDescriptorRef {
         views
     }
 
-    pub(crate) fn has_view_lane(&self, role: u8, lane: usize) -> bool {
+    pub(crate) fn view_lanes(&self, role: u8) -> ViewLanes {
         let program = LocalEventProgram::from_rows(self.resident);
-        // Existing session membership uses lane zero even for a role with no
-        // visible operations. It carries no additional protocol authority.
-        if lane == 0 {
-            return true;
-        }
-        for step in 0..self.local_len() {
-            let row = crate::invariant_some(program.event_row_at(step));
-            if row.atom().lane as usize == lane && row.logical_role() == role {
-                return true;
-            }
-        }
-        false
-    }
-
-    pub(crate) fn view_lane_slot_count(&self, role: u8) -> usize {
-        let program = LocalEventProgram::from_rows(self.resident);
-        let mut count = 1;
+        // The session opens lane zero even when the view has no wire events.
+        let mut lanes = ViewLanes::with_session_lane();
         for step in 0..self.local_len() {
             let row = crate::invariant_some(program.event_row_at(step));
             if row.logical_role() == role {
-                count = count.max(row.atom().lane as usize + 1);
+                lanes.insert(row.atom().lane as usize);
             }
         }
-        count
+        lanes
+    }
+
+    pub(crate) fn view_slot_lanes(&self, role: u8) -> ViewLanes {
+        let mut lanes = self.view_lanes(role);
+        if role == self.role()
+            && let Some(primary) = self.first_active_lane()
+        {
+            // The whole operation uses the actor's primary slot. A reserved
+            // primary slot does not open a port for a different logical view.
+            lanes.insert(primary);
+        }
+        lanes
     }
 
     pub(crate) fn all_view_lane_slots(&self) -> usize {
         self.logical_views()
             .roles()
-            .map(|role| self.view_lane_slot_count(role))
+            .map(|role| self.view_slot_lanes(role).slot_count())
             .sum()
     }
     #[inline(always)]

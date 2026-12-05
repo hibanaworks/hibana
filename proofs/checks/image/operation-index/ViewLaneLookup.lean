@@ -92,4 +92,41 @@ theorem reused_slots_preserve_inspection_trace (rows : List Nat)
 #print axioms consecutive_inspection_needs_no_search
 #print axioms reused_slots_preserve_inspection_trace
 
+/-- Count occupied lanes strictly before the given wire lane. -/
+def laneRank (present : Nat → Bool) : Nat → Nat
+  | 0 => 0
+  | next + 1 => laneRank present next + if present next then 1 else 0
+
+/-- Prefix counts of whole words and the masked tail equal the scalar rank. -/
+theorem lane_rank_by_blocks (present : Nat → Bool) (offset width : Nat) :
+    laneRank present (offset + width) =
+      laneRank present offset + laneRank (fun lane => present (offset + lane)) width := by
+  induction width with
+  | zero => simp [laneRank]
+  | succ width ih => simp [laneRank, ih, Nat.add_assoc]
+
+theorem occupied_lane_rank_strict (present : Nat → Bool) (lower upper : Nat)
+    (occupied : present lower = true) (ordered : lower < upper) :
+    laneRank present lower < laneRank present upper := by
+  induction upper with
+  | zero => omega
+  | succ upper ih =>
+    by_cases equal : lower = upper
+    · subst lower
+      simp [laneRank, occupied]
+    · have below : lower < upper := by omega
+      have previous := ih below
+      simp only [laneRank]
+      omega
+
+/-- Each projected lane has a distinct slot inside the allocated count. -/
+theorem occupied_lane_slot_bounded (present : Nat → Bool) (lane capacity : Nat)
+    (occupied : present lane = true) (inside : lane < capacity) :
+    laneRank present lane < laneRank present capacity :=
+  occupied_lane_rank_strict present lane capacity occupied inside
+
+#print axioms lane_rank_by_blocks
+#print axioms occupied_lane_rank_strict
+#print axioms occupied_lane_slot_bounded
+
 end Hibana.ViewLaneLookup

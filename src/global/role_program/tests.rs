@@ -430,6 +430,24 @@ fn logical_lane_count_stays_inside_wire_lane_domain() {
 }
 
 #[test]
+fn resident_lane_slots_follow_wire_order_across_sparse_words() {
+    let mut lanes = ViewLanes::with_session_lane();
+    for lane in [255, 33, 31, 64, 33, 224] {
+        lanes.insert(lane);
+    }
+
+    let expected = [0, 31, 33, 64, 224, 255];
+    assert_eq!(lanes.slot_count(), expected.len());
+    assert!(lanes.lanes().eq(expected));
+    for lane in 0..=LANE_DOMAIN_SIZE {
+        assert_eq!(
+            lanes.slot(lane),
+            expected.iter().position(|&wired| wired == lane)
+        );
+    }
+}
+
+#[test]
 fn lane_set_view_iterates_set_bits_without_empty_lane_scan() {
     let mut words = [0u32; 4];
     let (word, bit) = lane_word_index(3);

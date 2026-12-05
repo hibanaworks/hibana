@@ -3,16 +3,16 @@ use super::{
     RendezvousId, RoleImageSlice, SessionCluster, SessionId,
 };
 
-struct SecondaryEndpointLaneAttach<'lease, const ROLE: u8, T>
+use crate::global::role_program::ViewLanes;
+
+struct SecondaryEndpointLaneAttach<'lease, T>
 where
     T: crate::transport::Transport + 'lease,
 {
     dst: *mut crate::endpoint::kernel::ResidentActor<'lease, T>,
     rv_id: RendezvousId,
     sid: SessionId,
-    role_image: RoleImageSlice<ROLE>,
-    logical_lane_count: usize,
-    occupied_lane_index: usize,
+    lanes: ViewLanes,
     logical_role: u8,
 }
 
@@ -68,9 +68,9 @@ where
     T: crate::transport::Transport + 'cfg,
 {
     #[inline(never)]
-    fn attach_secondary_endpoint_lanes<'lease, const ROLE: u8>(
+    fn attach_secondary_endpoint_lanes<'lease>(
         &'lease self,
-        attach: SecondaryEndpointLaneAttach<'lease, ROLE, T>,
+        attach: SecondaryEndpointLaneAttach<'lease, T>,
     ) -> Result<(), AttachError>
     where
         'cfg: 'lease,
@@ -79,22 +79,10 @@ where
             dst,
             rv_id,
             sid,
-            role_image,
-            logical_lane_count,
-            occupied_lane_index,
+            lanes,
             logical_role,
         } = attach;
-        let mut logical_idx = 0usize;
-        while logical_idx < logical_lane_count {
-            if logical_idx == occupied_lane_index
-                || !role_image
-                    .descriptor()
-                    .has_view_lane(logical_role, logical_idx)
-            {
-                logical_idx += 1;
-                continue;
-            }
-
+        for logical_idx in lanes.lanes().filter(|&lane| lane != 0) {
             let physical_lane = Lane::new(logical_idx as u32);
             let lease = self
                 .lease_port(rv_id, sid, physical_lane, logical_role)
@@ -117,7 +105,6 @@ where
                     access.lane_guard,
                 );
             }
-            logical_idx += 1;
         }
         Ok(())
     }
@@ -142,8 +129,7 @@ where
             public_ops,
             public_slot_ownership,
         } = args;
-        let logical_lane_count = role_image.descriptor().view_lane_slot_count(ROLE);
-        let primary_lane_index = Self::primary_endpoint_lane_index(role_image, logical_lane_count);
+        let primary_lane_index = role_image.first_active_lane().unwrap_or(0);
         let session_lane_index = 0usize;
         let session_wire_lane = Lane::new(session_lane_index as u32);
         let session_lease = self
@@ -221,13 +207,11 @@ where
                     );
                 }
             }
-            self.attach_secondary_endpoint_lanes::<ROLE>(SecondaryEndpointLaneAttach {
+            self.attach_secondary_endpoint_lanes(SecondaryEndpointLaneAttach {
                 dst,
                 rv_id,
                 sid,
-                role_image,
-                logical_lane_count: role_image.descriptor().view_lane_slot_count(logical_role),
-                occupied_lane_index: session_lane_index,
+                lanes: role_image.descriptor().view_lanes(logical_role),
                 logical_role,
             })?;
         }
@@ -286,20 +270,6 @@ where
         // published slot already has an Endpoint owner that releases it.
         drop(binding);
         Ok(endpoint)
-    }
-
-    #[inline]
-    fn primary_endpoint_lane_index<const ROLE: u8>(
-        role_image: RoleImageSlice<ROLE>,
-        logical_lane_count: usize,
-    ) -> usize {
-        let Some(primary_lane_index) = role_image.first_active_lane() else {
-            return 0;
-        };
-        if primary_lane_index >= logical_lane_count {
-            crate::invariant();
-        }
-        primary_lane_index
     }
 
     #[inline]

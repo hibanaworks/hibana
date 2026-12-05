@@ -407,10 +407,11 @@ where
 
     /// Get port for a specific lane.
     pub(crate) fn port_for_lane(&self, lane_idx: usize) -> &Port<'r, T> {
-        if self.io.ports[lane_idx].is_none() {
-            crate::invariant();
-        }
-        crate::invariant_some(self.io.ports[lane_idx].as_ref())
+        crate::invariant_some(self.bound_port(lane_idx))
+    }
+
+    pub(in crate::endpoint::kernel) fn bound_port(&self, lane: usize) -> Option<&Port<'r, T>> {
+        self.io.ports.get(self.lanes.slot(lane)?)?.as_ref()
     }
 
     #[inline]
@@ -532,6 +533,7 @@ where
                 // common cursor borrow excludes any other kernel entry.
                 operation: unsafe { &mut *operation.state.get() },
                 operations: self.operations,
+                lanes: self.lanes,
                 views: self.views,
                 region: crate::endpoint::carrier::OperationRegion::WHOLE,
                 held: self.held,

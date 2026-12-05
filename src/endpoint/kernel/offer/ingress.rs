@@ -129,8 +129,7 @@ where
         let lane_limit = self.progress.cursor.logical_lane_count();
         let previously_inspected = *inspected_lanes;
         for lane_idx in incoming_offer_lanes(incoming, &previously_inspected, lane_limit) {
-            if !self.owns_lane(lane_idx) || self.io.ports.get(lane_idx).is_none_or(Option::is_none)
-            {
+            if !self.owns_lane(lane_idx) || self.bound_port(lane_idx).is_none() {
                 continue;
             }
             let (word, bit) = lane_word_index(lane_idx);
@@ -164,7 +163,7 @@ where
             let (word, bit) = lane_word_index(lane_idx);
             if !self.owns_lane(lane_idx)
                 || inspected_lanes[word] & bit != 0
-                || self.io.ports.get(lane_idx).is_none_or(Option::is_none)
+                || self.bound_port(lane_idx).is_none()
             {
                 continue;
             }

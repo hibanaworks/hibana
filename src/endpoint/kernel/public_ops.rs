@@ -477,9 +477,9 @@ where
                 None
             }
         };
-        for lane in 0..self.io.ports.len() {
+        for (slot, lane) in self.lanes.lanes().enumerate() {
             if self.owns_lane(lane)
-                && let Some(port) = self.io.ports[lane].take()
+                && let Some(port) = self.io.ports[slot].take()
             {
                 drop(port);
             }

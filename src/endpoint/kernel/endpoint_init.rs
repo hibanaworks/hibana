@@ -148,14 +148,15 @@ where
         for (ordinal, role) in views.roles().enumerate() {
             let view = view_ptr.add(ordinal);
             let io = ::core::ptr::addr_of_mut!((*view).io).cast::<EndpointIo<'r, T>>();
-            let logical_lane_count = descriptor.view_lane_slot_count(role);
+            let lanes = descriptor.view_slot_lanes(role);
+            let slot_count = lanes.slot_count();
             super::lane_slots::LaneSlotArray::init_from_parts(
                 ::core::ptr::addr_of_mut!((*io).ports),
                 storage_base
                     .add(storage_layout.port_slots_offset())
                     .cast::<Option<Port<'r, T>>>()
                     .add(lane_offset),
-                logical_lane_count,
+                slot_count,
             );
             super::lane_slots::LaneSlotArray::init_from_parts(
                 ::core::ptr::addr_of_mut!((*io).guards),
@@ -163,17 +164,17 @@ where
                     .add(storage_layout.guard_slots_offset())
                     .cast::<Option<LaneGuard<'r, T>>>()
                     .add(lane_offset),
-                logical_lane_count,
+                slot_count,
             );
             let operations = storage_base
                 .add(storage_layout.operation_slots_offset())
                 .cast::<ResidentOperation<'r>>()
                 .add(lane_offset);
-            for lane in 0..logical_lane_count {
+            for lane in 0..slot_count {
                 operations.add(lane).write(ResidentOperation::new());
             }
             ::core::ptr::addr_of_mut!((*view).operations)
-                .write(ResidentArray::from_parts(operations, logical_lane_count));
+                .write(ResidentArray::from_parts(operations, slot_count));
             ::core::ptr::addr_of_mut!((*view).public_header).write(
                 crate::endpoint::carrier::KernelEndpointHeader::new(
                     actor_header,
@@ -187,14 +188,15 @@ where
             } else {
                 0
             };
-            if view_primary >= logical_lane_count {
+            if lanes.slot(view_primary).is_none() {
                 crate::invariant();
             }
             ::core::ptr::addr_of_mut!((*view).primary_lane).write(view_primary);
+            ::core::ptr::addr_of_mut!((*view).lanes).write(lanes);
             if role == initial_role && !(*view).public_header.issue_initial(1) {
                 crate::invariant();
             }
-            lane_offset += logical_lane_count;
+            lane_offset += slot_count;
         }
         ::core::ptr::addr_of_mut!((*context).sid).write(sid);
         ::core::ptr::addr_of_mut!((*context).program).write(descriptor.program());
@@ -436,7 +438,8 @@ pub(crate) unsafe fn write_port_slot<'r, T>(
     before a public endpoint borrow can access that lane. */
     unsafe {
         let view = crate::invariant_some((*dst).views.get(role));
-        (&mut *view.io.get()).ports[logical_lane] = Some(port);
+        let slot = crate::invariant_some(view.lanes.slot(logical_lane));
+        (&mut *view.io.get()).ports[slot] = Some(port);
     }
 }
 
@@ -453,6 +456,7 @@ pub(crate) unsafe fn write_guard_slot<'r, T>(
     the guard into that one slot. */
     unsafe {
         let view = crate::invariant_some((*dst).views.get(role));
-        (&mut *view.io.get()).guards[logical_lane] = Some(guard);
+        let slot = crate::invariant_some(view.lanes.slot(logical_lane));
+        (&mut *view.io.get()).guards[slot] = Some(guard);
     }
 }

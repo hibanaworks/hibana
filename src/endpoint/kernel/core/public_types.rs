@@ -5,6 +5,7 @@ use super::{
     SendRouteAuthority, SendState, SessionCtx, SessionId, StateIndex, Transport, lane_port,
 };
 use crate::endpoint::kernel::{branch_recv, recv};
+use crate::global::role_program::ViewLanes;
 
 #[cfg(all(test, hibana_repo_tests))]
 mod tests;
@@ -34,6 +35,7 @@ where
 pub(crate) struct ResidentView<'r, T: Transport + 'r> {
     pub(crate) public_header: crate::endpoint::carrier::KernelEndpointHeader,
     pub(in crate::endpoint::kernel) primary_lane: usize,
+    pub(in crate::endpoint::kernel) lanes: ViewLanes,
     pub(crate) retired_next: core::cell::Cell<Option<core::ptr::NonNull<ResidentView<'r, T>>>>,
     pub(crate) io: core::cell::UnsafeCell<EndpointIo<'r, T>>,
     pub(in crate::endpoint::kernel) operations: ResidentArray<ResidentOperation<'r>>,
@@ -87,7 +89,7 @@ impl<'r> ResidentOperation<'r> {
 
 impl<'r, T: Transport + 'r> ResidentView<'r, T> {
     pub(crate) fn operation(&self, lane: usize) -> Option<&ResidentOperation<'r>> {
-        self.operations.as_slice().get(lane)
+        self.operations.as_slice().get(self.lanes.slot(lane)?)
     }
 
     pub(crate) fn operations(&self) -> impl Iterator<Item = &ResidentOperation<'r>> {
@@ -222,6 +224,7 @@ pub(crate) struct OperationKernel<'op, 'r, T: Transport + 'r> {
     pub(crate) io: &'op mut EndpointIo<'r, T>,
     pub(crate) operation: &'op mut OperationIo<'r>,
     pub(in crate::endpoint::kernel) operations: &'op [ResidentOperation<'r>],
+    pub(in crate::endpoint::kernel) lanes: &'op ViewLanes,
     pub(in crate::endpoint::kernel) views: &'op ActorViews<'r, T>,
     pub(crate) region: crate::endpoint::carrier::OperationRegion,
     pub(crate) held: Option<crate::endpoint::peers::HeldViews>,
@@ -331,6 +334,7 @@ impl<'r, T: Transport + 'r> ResidentActor<'r, T> {
             // entry while this operation state's mutable borrow is active.
             operation: unsafe { &mut *operation.state.get() },
             operations: view.operations.as_slice(),
+            lanes: &view.lanes,
             views: &self.views,
             region,
             held: None,

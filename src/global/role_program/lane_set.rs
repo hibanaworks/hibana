@@ -57,6 +57,57 @@ pub(crate) const fn lane_byte_index(lane: usize) -> (usize, u8) {
     (lane / bits, 1u8 << (lane % bits))
 }
 
+/// The wire lanes with storage in one resident logical view.
+pub(crate) struct ViewLanes([LaneWord; LANE_SET_VIEW_WORDS]);
+
+impl ViewLanes {
+    pub(crate) const fn with_session_lane() -> Self {
+        let mut words = [0; LANE_SET_VIEW_WORDS];
+        words[0] = 1;
+        Self(words)
+    }
+
+    pub(crate) fn insert(&mut self, lane: usize) {
+        let (word, bit) = lane_word_index(lane);
+        self.0[word] |= bit;
+    }
+
+    pub(crate) fn slot_count(&self) -> usize {
+        self.0.iter().map(|word| word.count_ones() as usize).sum()
+    }
+
+    #[inline]
+    pub(crate) fn slot(&self, lane: usize) -> Option<usize> {
+        let (word, bit) = lane_word_index(lane);
+        let mask = *self.0.get(word)?;
+        if mask & bit == 0 {
+            return None;
+        }
+        let preceding: usize = self.0[..word]
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum();
+        Some(preceding + (mask & (bit - 1)).count_ones() as usize)
+    }
+
+    pub(crate) fn lanes(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0
+            .iter()
+            .copied()
+            .enumerate()
+            .flat_map(|(word, mut bits)| {
+                core::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    Some(word * LaneWord::BITS as usize + bit)
+                })
+            })
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LaneSetView<'a> {
     pub(crate) ptr: *const u8,

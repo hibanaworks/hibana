@@ -222,6 +222,7 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
                         // current one, under the common cursor borrow.
                         operation: unsafe { &mut *operation.state.get() },
                         operations: view.operations.as_slice(),
+                        lanes: &view.lanes,
                         views: self.views,
                         region: retired.region,
                         held: self.held,
@@ -253,6 +254,7 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
                         // the common cursor borrow is retained.
                         operation: unsafe { &mut *operation.state.get() },
                         operations: view.operations.as_slice(),
+                        lanes: &view.lanes,
                         views: self.views,
                         region: OperationRegion::WHOLE,
                         held: None,
