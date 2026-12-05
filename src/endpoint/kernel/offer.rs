@@ -101,19 +101,18 @@ where
                     // direction again, checking its current frame and eligibility.
                     // Preserve any real ingress already owned by the pending choice.
                     let visited = match &mut state.execution {
-                        OfferExecution::Selecting { frontier_visited }
-                            if state.carried_ingress.is_empty() =>
-                        {
-                            frontier_visited
+                        OfferExecution::Selecting {
+                            frontier_visited,
+                            ingress,
                         }
-                        OfferExecution::Collecting {
+                        | OfferExecution::Collecting {
                             frontier_visited,
-                            stage,
-                        } if stage.ingress.is_empty() => frontier_visited,
-                        OfferExecution::Resolving {
+                            stage: OfferCollectState { ingress, .. },
+                        }
+                        | OfferExecution::Resolving {
                             frontier_visited,
-                            stage,
-                        } if stage.ingress.is_empty() => frontier_visited,
+                            stage: OfferResolveState { ingress, .. },
+                        } if ingress.is_empty() => frontier_visited,
                         OfferExecution::Uninitialized
                         | OfferExecution::Selecting { .. }
                         | OfferExecution::Collecting { .. }
@@ -135,10 +134,12 @@ where
                             return Poll::Ready(Err(error));
                         }
                     };
+                    let mut ingress = OfferStagedIngress::empty();
+                    ingress.stage_transport(frame);
                     state.execution = OfferExecution::Selecting {
                         frontier_visited: visited.take(),
+                        ingress,
                     };
-                    state.carried_ingress.stage_transport(frame);
                     try_choice_first = false;
                 }
                 Poll::Ready(Ok(None)) => {}
@@ -169,6 +170,7 @@ where
         }
         state.execution = OfferExecution::Selecting {
             frontier_visited: self.progress.frontier_state.empty_frontier_visit_set(),
+            ingress: OfferStagedIngress::empty(),
         };
         Poll::Ready(Ok(None))
     }
@@ -181,10 +183,14 @@ where
         inspected_lanes: &mut [LaneWord; LANE_SET_VIEW_WORDS],
         deferred_lane: Option<&mut Option<u8>>,
     ) -> Poll<RecvResult<Option<u8>>> {
-        let projected = if state.carried_transport_lane_wire().is_none() {
-            let OfferExecution::Selecting { frontier_visited } = &state.execution else {
-                crate::invariant();
-            };
+        let OfferExecution::Selecting {
+            frontier_visited,
+            ingress,
+        } = &mut state.execution
+        else {
+            crate::invariant();
+        };
+        let projected = if ingress.is_empty() {
             let frontier = self.read_projected_offer_frontier(frontier_visited, None)?;
             match self.poll_any_active_offer_transport_frame(
                 cx,
@@ -192,11 +198,7 @@ where
                 &frontier.incoming,
             ) {
                 Poll::Pending => {}
-                Poll::Ready(Ok(Some(frame))) => {
-                    let mut ingress = OfferStagedIngress::empty();
-                    ingress.stage_transport(frame);
-                    state.carry_ingress(ingress);
-                }
+                Poll::Ready(Ok(Some(frame))) => ingress.stage_transport(frame),
                 Poll::Ready(Ok(None)) => {}
                 Poll::Ready(Err(err)) => {
                     state.discard_terminal();
@@ -207,51 +209,37 @@ where
         } else {
             None
         };
-        let carried_lane = state.carried_transport_lane_wire();
-        let carried_key = state.carried_transport_frame_key();
-        let carried_observation =
-            state.carried_transport_observation(self.context.sid.raw(), self.public_header.role());
-        let selection_result = {
-            let OfferExecution::Selecting { frontier_visited } = &mut state.execution else {
-                crate::invariant();
-            };
-            self.select_scope(
-                carried_lane,
-                carried_key,
-                carried_observation,
-                frontier_visited,
-                projected,
-            )
-        };
+        let selection_result = self.select_scope(
+            ingress.transport_lane_wire(),
+            ingress.transport_frame_key(),
+            ingress.transport_observation(self.context.sid.raw(), self.public_header.role()),
+            frontier_visited,
+            projected,
+        );
         let selection = match selection_result {
             Ok(None) => {
                 // Lookup visits belong to one search. No frame was selected,
                 // so the next external wake must be able to search afresh.
-                state.execution = OfferExecution::Selecting {
-                    frontier_visited: self.progress.frontier_state.empty_frontier_visit_set(),
-                };
+                *frontier_visited = self.progress.frontier_state.empty_frontier_visit_set();
                 return Poll::Pending;
             }
             Ok(Some(ObservedIngressSelection::Branch(selection))) => selection,
             Ok(Some(ObservedIngressSelection::OrdinaryReceive(index))) => {
-                let mut ingress = state.take_carried_ingress();
-                let OfferExecution::Selecting { frontier_visited } = &state.execution else {
-                    crate::invariant();
-                };
+                let mut ordinary = core::mem::replace(ingress, OfferStagedIngress::empty());
                 // Ordinary input supplies no route knowledge. Preserve an
                 // independently runnable choice instead of letting an unrelated
                 // queued input hide it, as the route-only offer already did.
                 let frontier = match self.read_projected_offer_frontier(frontier_visited, None) {
                     Ok(frontier) => frontier,
                     Err(error) => {
-                        ingress.discard_terminal();
+                        ordinary.discard_terminal();
                         return Poll::Ready(Err(error));
                     }
                 };
                 if frontier.ready_without_input
                     && let Some(deferred_lane) = deferred_lane.filter(|lane| lane.is_none())
                 {
-                    let payload = crate::invariant_some(ingress.take_transport());
+                    let payload = crate::invariant_some(ordinary.take_transport());
                     let lane = payload.lane_wire();
                     self.requeue_transport_frame(payload)?;
                     *deferred_lane = Some(lane);
@@ -262,7 +250,7 @@ where
                 // Keep the first ordinary frame local while inspecting the
                 // remaining ready directions once. An arrived route input
                 // still wins; ordinary data neither selects nor hides it.
-                let ordinary_lane = crate::invariant_some(ingress.transport_lane_wire());
+                let ordinary_lane = crate::invariant_some(ordinary.transport_lane_wire());
                 let (word, bit) = lane_word_index(usize::from(ordinary_lane));
                 inspected_lanes[word] |= bit;
                 loop {
@@ -274,7 +262,7 @@ where
                         Poll::Ready(Ok(Some(frame))) => frame,
                         Poll::Ready(Ok(None)) | Poll::Pending => break,
                         Poll::Ready(Err(error)) => {
-                            ingress.discard_terminal();
+                            ordinary.discard_terminal();
                             return Poll::Ready(Err(error));
                         }
                     };
@@ -283,10 +271,6 @@ where
                     inspected_lanes[word] |= bit;
                     let mut next = OfferStagedIngress::empty();
                     next.stage_transport(other);
-                    let OfferExecution::Selecting { frontier_visited } = &mut state.execution
-                    else {
-                        crate::invariant();
-                    };
                     let selection = self.select_scope(
                         Some(lane),
                         next.transport_frame_key(),
@@ -299,44 +283,43 @@ where
                     );
                     match selection {
                         Ok(Some(ObservedIngressSelection::Branch(_))) => {
-                            let payload = crate::invariant_some(ingress.take_transport());
+                            let payload = crate::invariant_some(ordinary.take_transport());
                             if let Err(error) = self.requeue_transport_frame(payload) {
                                 next.discard_terminal();
                                 return Poll::Ready(Err(error));
                             }
-                            state.carry_ingress(next);
+                            *ingress = next;
                             return Poll::Ready(Ok(None));
                         }
                         Ok(_) => {
                             if let Err(error) = self.requeue_transport_frame(crate::invariant_some(
                                 next.take_transport(),
                             )) {
-                                ingress.discard_terminal();
+                                ordinary.discard_terminal();
                                 return Poll::Ready(Err(error));
                             }
                         }
                         Err(error) => {
                             next.discard_terminal();
-                            ingress.discard_terminal();
+                            ordinary.discard_terminal();
                             return Poll::Ready(Err(error));
                         }
                     }
                 }
-                return match self.prepare_ordinary_receive(index, &mut ingress) {
+                return match self.prepare_ordinary_receive(index, &mut ordinary) {
                     Poll::Ready(Ok(Some(event))) => {
                         Poll::Ready(Ok(Some(self.produce_branch(event))))
                     }
                     Poll::Ready(Ok(None)) => Poll::Ready(Ok(None)),
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(Err(error)) => {
-                        ingress.discard_terminal();
+                        ordinary.discard_terminal();
                         state.discard_terminal();
                         Poll::Ready(Err(error))
                     }
                 };
             }
             Ok(Some(ObservedIngressSelection::PendingReceive(lane))) => {
-                let mut ingress = state.take_carried_ingress();
                 let payload = crate::invariant_some(ingress.take_transport());
                 if let Err(error) = self.requeue_transport_frame(payload) {
                     state.discard_terminal();
@@ -351,18 +334,12 @@ where
                 return Poll::Ready(Err(err));
             }
         };
-        let (frontier_visited, facts) = {
-            let OfferExecution::Selecting { frontier_visited } = &mut state.execution else {
-                crate::invariant();
-            };
-            let facts = self.prepare_frontier_facts(selection, frontier_visited);
-            (frontier_visited.take(), facts)
-        };
+        let facts = self.prepare_frontier_facts(selection, frontier_visited);
         state.execution = OfferExecution::Collecting {
-            frontier_visited,
+            frontier_visited: frontier_visited.take(),
             stage: OfferCollectState {
                 facts,
-                ingress: state.take_carried_ingress(),
+                ingress: core::mem::replace(ingress, OfferStagedIngress::empty()),
             },
         };
         Poll::Ready(Ok(None))
@@ -397,8 +374,8 @@ where
                     let visited = frontier_visited.take();
                     state.execution = OfferExecution::Selecting {
                         frontier_visited: visited,
+                        ingress,
                     };
-                    state.carry_ingress(ingress);
                     return Poll::Ready(Ok(None));
                 }
                 Poll::Pending => {
@@ -413,8 +390,8 @@ where
                             let visited = frontier_visited.take();
                             state.execution = OfferExecution::Selecting {
                                 frontier_visited: visited,
+                                ingress,
                             };
-                            state.carry_ingress(ingress);
                             return Poll::Ready(Ok(None));
                         }
                         Poll::Ready(Err(error)) => {
@@ -575,8 +552,10 @@ where
             return Poll::Ready(Ok(None));
         }
         if let Some((frontier_visited, ingress)) = restart {
-            state.carry_ingress(ingress);
-            state.execution = OfferExecution::Selecting { frontier_visited };
+            state.execution = OfferExecution::Selecting {
+                frontier_visited,
+                ingress,
+            };
             return Poll::Ready(Ok(None));
         }
         let label = crate::invariant_some(branch_label);

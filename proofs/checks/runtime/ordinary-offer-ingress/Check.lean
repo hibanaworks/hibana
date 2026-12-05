@@ -85,6 +85,31 @@ theorem independent_offer_stays_enabled (s : State Payload) (lane other : Nat)
     other ∈ (restore s lane frame).offers := by
   simp [restore, different, enabled]
 
+inductive OfferPhase where
+  | selecting
+  | collecting
+  | resolving
+
+/-- The selecting frame and a later phase's frame are two placements of the
+same owner. Other frames inspected within a poll are not stored in either slot. -/
+def splitIngress (phase : OfferPhase) (frame : Option Payload) :
+    Option Payload × Option Payload :=
+  match phase with
+  | .selecting => (frame, none)
+  | .collecting | .resolving => (none, frame)
+
+theorem detaching_from_any_phase_returns_exactly_the_staged_frame
+    (phase : OfferPhase) (frame : Option Payload) :
+    (splitIngress phase frame).1.toList ++ (splitIngress phase frame).2.toList =
+      frame.toList := by
+  cases phase <;> simp [splitIngress]
+
+theorem phase_transfer_preserves_staged_frame
+    (before after : OfferPhase) (frame : Option Payload) :
+    splitIngress after ((splitIngress before frame).1.orElse (fun _ =>
+      (splitIngress before frame).2)) = splitIngress after frame := by
+  cases before <;> cases frame <;> rfl
+
 #print axioms ordinary_has_no_branch_authority
 #print axioms preview_requires_unique_branch
 #print axioms missing_and_ambiguous_reject
@@ -96,4 +121,6 @@ theorem independent_offer_stays_enabled (s : State Payload) (lane other : Nat)
 #print axioms restore_preserves_other_queue
 #print axioms restored_lane_excluded_during_choice
 #print axioms independent_offer_stays_enabled
+#print axioms detaching_from_any_phase_returns_exactly_the_staged_frame
+#print axioms phase_transfer_preserves_staged_frame
 end OrdinaryOfferIngress

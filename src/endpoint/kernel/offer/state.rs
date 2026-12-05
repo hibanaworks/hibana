@@ -135,6 +135,7 @@ pub(super) enum OfferExecution<'a> {
     Uninitialized,
     Selecting {
         frontier_visited: super::FrontierVisitSet,
+        ingress: OfferStagedIngress<'a>,
     },
     Collecting {
         frontier_visited: super::FrontierVisitSet,
@@ -166,25 +167,9 @@ impl OfferExecution<'_> {
     }
 }
 
-pub(in crate::endpoint::kernel) struct OfferDetachedIngress<'r> {
-    pub(in crate::endpoint::kernel) carried_transport_payload: Option<lane_port::PreambleFrame<'r>>,
-    pub(in crate::endpoint::kernel) stage_transport_payload: Option<lane_port::PreambleFrame<'r>>,
-}
-
-impl OfferDetachedIngress<'_> {
-    #[inline]
-    pub(in crate::endpoint::kernel) fn discard_terminal(&mut self) {
-        if let Some(payload) = self.carried_transport_payload.take() {
-            payload.discard_uncommitted();
-        }
-        if let Some(payload) = self.stage_transport_payload.take() {
-            payload.discard_uncommitted();
-        }
-    }
-}
-
+/// The current phase owns the staged frame across polls. An unrelated frame
+/// examined in the same poll is held locally until it is restored or selected.
 pub(crate) struct OfferState<'r> {
-    pub(super) carried_ingress: OfferStagedIngress<'r>,
     pub(super) execution: OfferExecution<'r>,
 }
 
@@ -192,61 +177,28 @@ impl<'r> OfferState<'r> {
     #[inline]
     pub(crate) const fn new() -> Self {
         Self {
-            carried_ingress: OfferStagedIngress::empty(),
             execution: OfferExecution::Uninitialized,
         }
     }
 
     #[inline]
-    pub(super) fn take_carried_ingress(&mut self) -> OfferStagedIngress<'r> {
-        core::mem::replace(&mut self.carried_ingress, OfferStagedIngress::empty())
-    }
-
-    #[inline]
-    pub(super) fn carried_transport_lane_wire(&self) -> Option<u8> {
-        self.carried_ingress.transport_lane_wire()
-    }
-
-    #[inline]
-    pub(super) fn carried_transport_frame_key(&self) -> Option<InboundFrameKey> {
-        self.carried_ingress.transport_frame_key()
-    }
-
-    #[inline]
-    pub(super) fn carried_transport_observation(
-        &self,
-        session_raw: u32,
-        target_role: u8,
-    ) -> Option<lane_port::FrameObservation> {
-        self.carried_ingress
-            .transport_observation(session_raw, target_role)
-    }
-
-    #[inline]
-    pub(super) fn carry_ingress(&mut self, ingress: OfferStagedIngress<'r>) {
-        self.carried_ingress = ingress;
-    }
-
-    #[inline]
     pub(in crate::endpoint::kernel) fn take_detached_ingress(
         &mut self,
-    ) -> OfferDetachedIngress<'r> {
-        let mut items = OfferDetachedIngress {
-            carried_transport_payload: self.carried_ingress.take_transport(),
-            stage_transport_payload: None,
-        };
-        items.stage_transport_payload = match &mut self.execution {
-            OfferExecution::Uninitialized | OfferExecution::Selecting { .. } => None,
+    ) -> Option<lane_port::PreambleFrame<'r>> {
+        let payload = match &mut self.execution {
+            OfferExecution::Uninitialized => None,
+            OfferExecution::Selecting { ingress, .. } => ingress.take_transport(),
             OfferExecution::Collecting { stage, .. } => stage.ingress.take_transport(),
             OfferExecution::Resolving { stage, .. } => stage.ingress.take_transport(),
         };
         self.execution = OfferExecution::Uninitialized;
-        items
+        payload
     }
 
     #[inline]
     pub(in crate::endpoint::kernel) fn discard_terminal(&mut self) {
-        let mut detached = self.take_detached_ingress();
-        detached.discard_terminal();
+        if let Some(payload) = self.take_detached_ingress() {
+            payload.discard_uncommitted();
+        }
     }
 }

@@ -125,22 +125,11 @@ where
         &mut self,
         state: &mut OfferState<'r>,
     ) {
-        let detached = state.take_detached_ingress();
-        let mut requeue_failed = false;
-        for payload in [
-            detached.carried_transport_payload,
-            detached.stage_transport_payload,
-        ]
-        .into_iter()
-        .flatten()
-        {
+        if let Some(payload) = state.take_detached_ingress() {
             let port = self.port_for_lane(payload.lane_idx());
             if payload.requeue_on(port, self.context.sid).is_err() {
-                requeue_failed = true;
+                self.fail_session(SessionFaultKind::TransportClosed);
             }
-        }
-        if requeue_failed {
-            self.fail_session(SessionFaultKind::TransportClosed);
         }
     }
 
