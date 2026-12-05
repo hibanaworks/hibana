@@ -305,6 +305,80 @@ theorem operation_key_exact (outbound wantedOutbound : Bool)
   · rintro ⟨_, rfl, rfl⟩
     rfl
 
+/-- Restrict a checked message-key interval by the source range already
+owned by a fragment. The second search starts at the first bound. -/
+def sourceSubrange (origin : Nat → Nat) (n start stop : Nat) : Nat × Nat :=
+  let first := lower origin start 0 n (n + 1)
+  (first, lower origin stop first n (n + 1))
+
+private theorem lower_reads_logarithmic (key : Nat → Nat)
+    (query lo hi fuel height : Nat) (width : hi - lo < 2 ^ height) :
+    lowerReads key query lo hi fuel ≤ height := by
+  induction height generalizing lo hi fuel with
+  | zero =>
+    simp only [Nat.pow_zero] at width
+    have closed : ¬lo < hi := by omega
+    cases fuel <;> simp [lowerReads, closed]
+  | succ height ih =>
+    cases fuel with
+    | zero => simp [lowerReads]
+    | succ fuel =>
+      by_cases active : lo < hi
+      · let mid := lo + (hi - lo) / 2
+        have half : hi - lo < 2 ^ height * 2 := by
+          simpa only [Nat.pow_succ] using width
+        have leftWidth : mid - lo < 2 ^ height := by dsimp [mid]; omega
+        have rightWidth : hi - (mid + 1) < 2 ^ height := by dsimp [mid]; omega
+        have left := ih lo mid fuel leftWidth
+        have right := ih (mid + 1) hi fuel rightWidth
+        simp only [lowerReads, active, ↓reduceIte]
+        change (1 + if key mid < query then lowerReads key query (mid + 1) hi fuel
+                    else lowerReads key query lo mid fuel) ≤ height + 1
+        split <;> omega
+      · simp [lowerReads, active]
+
+/-- Bounding both searches also bounds all source ordinal reads before the
+selected interval is iterated. The second interval is contained in the first. -/
+theorem source_subrange_reads_logarithmic (origin : Nat → Nat) (n start stop height : Nat)
+    (width : n < 2 ^ height) :
+    let first := lower origin start 0 n (n + 1)
+    lowerReads origin start 0 n (n + 1) +
+      lowerReads origin stop first n (n + 1) ≤ 2 * height := by
+  dsimp
+  have left := lower_reads_logarithmic origin start 0 n (n + 1) height (by omega)
+  have right := lower_reads_logarithmic origin stop (lower origin start 0 n (n + 1)) n
+    (n + 1) height (by omega)
+  omega
+
+theorem source_subrange_exact (origin : Nat → Nat) (n start stop i : Nat)
+    (ordered : Ordered origin n) (bounds : start ≤ stop) (inside : i < n) :
+    let slots := sourceSubrange origin n start stop
+    (slots.1 ≤ i ∧ i < slots.2) ↔ (start ≤ origin i ∧ origin i < stop) := by
+  let first := lower origin start 0 n (n + 1)
+  have firstExact := lower_exact origin n start ordered
+  have valid : first ≤ n := firstExact.1
+  have leftPrefix : ∀ j, j < first → origin j < stop := by
+    intro j before
+    have begin := (firstExact.2 j (by omega)).mpr before
+    omega
+  have lastExact := lower_partition origin n stop (n + 1) ordered first n
+    (by omega) (by omega) leftPrefix (by intro j past within; omega)
+  have left := firstExact.2 i inside
+  have right := lastExact.2.2 i inside
+  change (first ≤ i ∧ i < lower origin stop first n (n + 1)) ↔
+    (start ≤ origin i ∧ origin i < stop)
+  omega
+
+/-- Each fixed-key run is ordered by constructor-checked local step ordinals.
+The checked projection places those steps in nondecreasing source order. -/
+theorem checked_step_order_implies_source_order (effect steps : Nat → Nat)
+    (rowCount slotCount : Nat) (checkedSource : Ordered effect rowCount)
+    (checkedSlots : Ordered steps slotCount)
+    (inRange : ∀ i, i < slotCount → steps i < rowCount) :
+    Ordered (fun i => effect (steps i)) slotCount := by
+  intro i j order bound
+  exact checkedSource (steps i) (steps j) (checkedSlots i j order bound) (inRange j bound)
+
 theorem source_restriction_preserves_exact_candidates (key origin : Nat → Nat)
     (n query i start stop : Nat) (ordered : Ordered key n) (inside : i < n) :
     ((operationRange key query 0 n (n + 1)).1 ≤ i ∧
@@ -329,6 +403,9 @@ theorem completion_prefilter_preserves_admission
 #print axioms live_candidates_exact
 #print axioms message_key_exact
 #print axioms operation_key_exact
+#print axioms source_subrange_exact
+#print axioms source_subrange_reads_logarithmic
+#print axioms checked_step_order_implies_source_order
 #print axioms source_restriction_preserves_exact_candidates
 #print axioms completion_prefilter_preserves_admission
 

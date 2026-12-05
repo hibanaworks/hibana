@@ -28,14 +28,8 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
             if matches!(view, EventArmView::Committed) {
                 return self.selected_arm_for_scope(scope);
             }
-            let mut row = 0;
-            while row < rows.len() {
-                if let Some(selected) = rows.get(&self.progress.cursor, row)
-                    && selected.scope() == scope
-                {
-                    return Some(selected.selected_arm());
-                }
-                row += 1;
+            if let Some(arm) = rows.arm_for_scope(&self.progress.cursor, scope) {
+                return Some(arm);
             }
             if scope == event.scope() {
                 event.route_arm()
@@ -47,9 +41,8 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
                     })
             }
         };
-        // The common admission includes roll-entry custody. No callback or
-        // progress mutation precedes it, so do not repeat that preflight.
-        let enabled = match self.event_enabled(
+        // Recheck custody on each fresh poll before the transport callback.
+        let admission = match self.admit_send_event(
             index,
             EventCommitMeta::new(
                 event.eff_index(),
@@ -61,7 +54,7 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
             ),
             &mut arm,
         ) {
-            Ok(enabled) => enabled,
+            Ok(admission) => admission,
             Err(EventAdmissionError::OtherViewPending) => return Poll::Pending,
             Err(EventAdmissionError::Invariant | EventAdmissionError::EntryViewUnavailable) => {
                 return Poll::Ready(Err(SendError::PhaseInvariant));
@@ -73,6 +66,7 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
                 return Poll::Ready(Err(SendError::OutOfOrder));
             }
         };
+        let enabled = admission.enabled();
         if enabled.progress_step() != event.progress_step()
             || enabled.cursor_after() != prepared.cursor_after()
         {
@@ -89,7 +83,7 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
         )
         .with_lane_relocation(prepared.lane_relocation());
         let fresh = self
-            .prepare_enabled_event_commit_delta(delta, enabled)
+            .prepare_admitted_event_commit_delta(delta, admission)
             .map_err(|_| SendError::PhaseInvariant)?;
         match (
             self.context

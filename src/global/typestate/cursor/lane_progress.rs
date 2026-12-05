@@ -194,16 +194,16 @@ impl EventCursor {
         &self,
         view: u8,
         lane: u8,
-        mut start: usize,
+        start: usize,
         selected: &mut dyn FnMut(ScopeId) -> Option<u8>,
     ) -> Option<usize> {
         use super::scope_route::ConflictAdmission;
+        use core::ops::ControlFlow;
 
         let program = self.machine().event_program();
-        while let Some(step) = program.view_lane_step_at_or_after(view, lane, start) {
+        program.find_view_lane_step(view, lane, start, |step| {
             if self.local_event_done(step) {
-                start = step + 1;
-                continue;
+                return ControlFlow::Continue(step + 1);
             }
             let conflict = self.machine().event_conflict_for_index(step);
             match self.event_conflict_row_admission(conflict, ScopeId::none(), None, selected) {
@@ -212,18 +212,18 @@ impl EventCursor {
                     let slot = crate::invariant_some(program.route_scope_slot(scope));
                     // The committed choice excludes the complete arm. Resume
                     // this view's index after it, including across other views.
-                    start =
+                    let end =
                         crate::invariant_some(program.route_arm_event_row_by_slot(slot, arm)).end();
-                    continue;
+                    return ControlFlow::Continue(end);
                 }
                 ConflictAdmission::Invalid => crate::invariant(),
             }
-            if self.event_actor_is_local(step, selected) != Some(false) {
-                return Some(step);
+            if self.event_actor_is_local(step, selected) == Some(false) {
+                ControlFlow::Continue(step + 1)
+            } else {
+                ControlFlow::Break(())
             }
-            start = step + 1;
-        }
-        None
+        })
     }
 
     /// A retained visit can expose its first pending incoming continuation

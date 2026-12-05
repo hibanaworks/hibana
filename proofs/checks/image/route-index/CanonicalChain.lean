@@ -2,6 +2,43 @@ import Std
 
 namespace Hibana.CanonicalRouteChain
 
+/-- For a validated route word, comparison of the packed decision after
+clearing the reentry bit is exactly equality of the scope and arm. -/
+theorem packedDecisionEquality (left right : BitVec 16)
+    (leftRoute : left.getLsbD 15 = false) (rightRoute : right.getLsbD 15 = false) :
+    (left &&& 0xBFFF = right &&& 0xBFFF) ↔
+    (left.extractLsb' 1 13 = right.extractLsb' 1 13 ∧
+      left.getLsbD 0 = right.getLsbD 0) := by
+  have maskLower : ∀ (i : Fin 14), (0xBFFF : BitVec 16).getLsbD i.val = true := by
+    decide
+  rw [BitVec.eq_of_getLsbD_eq_iff]
+  constructor
+  · intro same
+    refine ⟨BitVec.eq_of_getLsbD_eq_iff.mpr ?_, ?_⟩
+    · intro i hi
+      have bit := same (1 + i) (by omega)
+      have mask := maskLower ⟨1 + i, by omega⟩
+      simp only [BitVec.getLsbD_and, mask, Bool.and_true] at bit
+      simp [hi, bit]
+    · simpa using same 0 (by decide)
+  · rintro ⟨scope, arm⟩ i hi
+    simp only [BitVec.getLsbD_and]
+    by_cases low : i < 14
+    · have mask := maskLower ⟨i, low⟩
+      simp only [mask, Bool.and_true]
+      cases i with
+      | zero => exact arm
+      | succ i =>
+        have smaller : i < 13 := by omega
+        have bit := BitVec.eq_of_getLsbD_eq_iff.mp scope i smaller
+        simpa [BitVec.getLsbD_extractLsb', smaller, Nat.add_comm] using bit
+    · have markOrTag : i = 14 ∨ i = 15 := by omega
+      rcases markOrTag with rfl | rfl
+      · simp
+      · rw [leftRoute, rightRoute]
+
+#print axioms packedDecisionEquality
+
 /-- A descriptor chain follows one parent at every row and ends at a root. -/
 inductive ToRoot (parent : Nat → Option Nat) : Nat → List Nat → Prop where
   | root {node} : parent node = none → ToRoot parent node [node]
@@ -163,5 +200,109 @@ theorem sealed_guard_rows_need_no_per_row_bound (supplied : α)
 
 #print axioms sealed_chain_fits_local_scopes
 #print axioms sealed_guard_rows_need_no_per_row_bound
+
+/-- Visit the outer-to-inner chain, preserving query errors at every level.
+A successful result remembers the target returned by the selected query. -/
+def deepestDispatch (probe : Nat → Except ε (Option α)) :
+    List Nat → Except ε (Option (Nat × α))
+  | [] => .ok none
+  | scope :: tail => do
+      let target ← probe scope
+      let inner ← deepestDispatch probe tail
+      .ok (inner.or (target.map (fun value => (scope, value))))
+
+theorem deepest_dispatch_remembers_target (probe : Nat → Except ε (Option α))
+    (chain : List Nat) (scope : Nat) (target : α)
+    (selected : deepestDispatch probe chain = .ok (some (scope, target))) :
+    probe scope = .ok (some target) := by
+  induction chain with
+  | nil => simp [deepestDispatch] at selected
+  | cons root tail ih =>
+      cases query : probe root with
+      | error problem => simp [deepestDispatch, query, bind, Except.bind] at selected
+      | ok outer =>
+          cases descent : deepestDispatch probe tail with
+          | error problem =>
+              simp [deepestDispatch, query, descent, bind, Except.bind] at selected
+          | ok inner =>
+              cases inner with
+              | none =>
+                  cases outer with
+                  | none =>
+                      simp [deepestDispatch, query, descent, bind, Except.bind] at selected
+                  | some outerTarget =>
+                      simp [deepestDispatch, query, descent, bind, Except.bind] at selected
+                      rcases selected with ⟨rfl, rfl⟩
+                      exact query
+              | some choice =>
+                  have same : choice = (scope, target) := by
+                    simpa [deepestDispatch, query, descent, bind, Except.bind] using selected
+                  exact ih (by simp [descent, same])
+
+def deepestDispatchAcc (probe : Nat → Except ε (Option α)) :
+    List Nat → Option (Nat × α) → Except ε (Option (Nat × α))
+  | [], kept => .ok kept
+  | scope :: tail, kept => do
+      let target ← probe scope
+      deepestDispatchAcc probe tail ((target.map (fun value => (scope, value))).or kept)
+
+theorem deepest_dispatch_accumulator (probe : Nat → Except ε (Option α))
+    (chain : List Nat) (kept : Option (Nat × α)) :
+    deepestDispatchAcc probe chain kept = (do
+      let inner ← deepestDispatch probe chain
+      .ok (inner.or kept)) := by
+  induction chain generalizing kept with
+  | nil => rfl
+  | cons scope tail ih =>
+      cases query : probe scope with
+      | error problem => simp [deepestDispatchAcc, deepestDispatch, query, bind, Except.bind]
+      | ok target =>
+          simp only [deepestDispatchAcc, deepestDispatch, query, bind, Except.bind]
+          rw [ih]
+          cases result : deepestDispatch probe tail with
+          | error problem => rfl
+          | ok found =>
+              cases found <;> cases target <;> rfl
+
+/-- Reusing the stored result gives the same success and error as the outer
+scan followed by reading the selected route's dispatch a second time. -/
+theorem enclosing_dispatch_uses_sealed_chain (probe : Nat → Except ε (Option α))
+    (slots chain : List Nat) (covers : Nat → Bool)
+    (checked : slots.filter covers = chain) :
+    (do
+      match ← deepestDispatch probe (slots.filter covers) with
+      | none => .ok none
+      | some (scope, _) =>
+          let verified ← probe scope
+          .ok (verified.map (fun target => (scope, target)))) =
+      deepestDispatchAcc probe chain none := by
+  rw [checked, deepest_dispatch_accumulator]
+  cases result : deepestDispatch probe chain with
+  | error problem => rfl
+  | ok found =>
+      cases found with
+      | none => rfl
+      | some choice =>
+          rcases choice with ⟨scope, target⟩
+          have exactProbe := deepest_dispatch_remembers_target probe chain scope target result
+          simp [exactProbe, bind, Except.bind]
+
+#print axioms deepest_dispatch_remembers_target
+#print axioms deepest_dispatch_accumulator
+#print axioms enclosing_dispatch_uses_sealed_chain
+
+/-- Taking a row at the requested depth cannot grant an absent scope.
+The identity check is still required when different branches have the same depth. -/
+theorem absent_scope_has_no_direct_hit (chain : List Nat) (offset requested : Nat)
+    (absent : requested ∉ chain) :
+    (chain[offset]?).filter (· == requested) = none := by
+  cases indexed : chain[offset]? with
+  | none => rfl
+  | some found =>
+    have member := List.mem_of_getElem? indexed
+    have different : found ≠ requested := fun same => absent (same ▸ member)
+    simp [different]
+
+#print axioms absent_scope_has_no_direct_hit
 
 end Hibana.CanonicalRouteChain

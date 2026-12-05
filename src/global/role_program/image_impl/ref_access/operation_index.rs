@@ -80,15 +80,32 @@ impl RoleImageRef {
             .map(|slot| self.operation_step_at(slot))
     }
 
-    /// All outbound rows with this logical sender and label, including completed
-    /// rows. Live admission separately checks payload, ownership and progress.
+    /// Outbound rows within the source span, including completed rows.
+    /// Live admission separately checks payload, ownership and progress.
     pub(crate) fn outbound_candidates(
         &self,
         role: u8,
         label: u8,
+        source: core::ops::Range<usize>,
     ) -> impl Iterator<Item = usize> + Clone + '_ {
+        use crate::global::event_program::row_partition_point;
+
         let key = (1 << 16) | (u32::from(role) << 8) | u32::from(label);
-        self.operation_range(key)
-            .map(|slot| self.operation_step_at(slot))
+        let mut slots = self.operation_range(key);
+        if source != (0..usize::MAX) {
+            // Equal-key entries follow local row order, which the constructor
+            // checks against source order. Co-resident facets can share an effect.
+            let origin_at = |slot| {
+                self.local_step_effect(self.operation_step_at(slot))
+                    .dense_ordinal()
+            };
+            let first = slots.start;
+            slots.start +=
+                row_partition_point(slots.len(), |i| origin_at(first + i) < source.start);
+            let first = slots.start;
+            slots.end =
+                first + row_partition_point(slots.len(), |i| origin_at(first + i) < source.end);
+        }
+        slots.map(|slot| self.operation_step_at(slot))
     }
 }

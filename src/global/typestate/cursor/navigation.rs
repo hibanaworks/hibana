@@ -22,9 +22,8 @@ impl EventCursor {
     pub(super) fn outbound_candidates<'a>(
         &'a self,
         selector: crate::global::typestate::MessageSelector,
-        source: core::ops::Range<usize>,
-        indexed: impl Iterator<Item = usize> + 'a,
-    ) -> impl Iterator<Item = usize> + 'a {
+        indexed: impl Iterator<Item = usize> + Clone + 'a,
+    ) -> impl Iterator<Item = usize> + Clone + 'a {
         let repeatable = self.has_reentry_scopes();
         indexed.filter(
             #[inline(always)]
@@ -37,16 +36,12 @@ impl EventCursor {
                 if !repeatable && self.local_event_done(index) {
                     return false;
                 }
-                let (event, direction) =
+                let (event, _) =
                     crate::invariant_some(self.machine().event_program().operation_at(index));
-                if direction == RoleLocalDirection::Recv || !source.contains(&event.dense_ordinal())
-                {
-                    return false;
-                }
-                let atom = self.program_ref().event_atom_at(event.dense_ordinal());
-                atom.from == selector.role
-                    && atom.label == selector.label
-                    && atom.payload == selector.payload_kind
+                self.program_ref()
+                    .event_atom_at(event.dense_ordinal())
+                    .payload
+                    == selector.payload_kind
             },
         )
     }
@@ -55,7 +50,6 @@ impl EventCursor {
     pub(super) fn source_has_outbound_contract(
         &self,
         selector: crate::global::typestate::MessageSelector,
-        source: core::ops::Range<usize>,
         mut indexed: impl Iterator<Item = usize>,
     ) -> bool {
         indexed.any(|index| {
@@ -66,12 +60,10 @@ impl EventCursor {
                 .hit(super::work::Metric::OutboundCandidate);
             let (event, _) =
                 crate::invariant_some(self.machine().event_program().operation_at(index));
-            source.contains(&event.dense_ordinal())
-                && self
-                    .program_ref()
-                    .event_atom_at(event.dense_ordinal())
-                    .payload
-                    == selector.payload_kind
+            self.program_ref()
+                .event_atom_at(event.dense_ordinal())
+                .payload
+                == selector.payload_kind
         })
     }
 
@@ -83,7 +75,7 @@ impl EventCursor {
     ) -> impl Iterator<Item = usize> + '_ {
         self.machine()
             .event_program()
-            .outbound_candidates(role, label)
+            .outbound_candidates(role, label, 0..usize::MAX)
     }
 
     #[inline]

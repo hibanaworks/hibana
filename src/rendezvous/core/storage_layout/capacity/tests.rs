@@ -196,6 +196,55 @@ fn assoc_shrink_returns_storage_to_active_claim_count() {
 }
 
 #[test]
+fn association_fault_follows_live_rows_across_compaction_and_growth() {
+    use crate::{
+        rendezvous::{SessionFaultKind, core::LaneRelease, error::RendezvousError},
+        session::types::{Lane, SessionId},
+    };
+
+    let mut slab = [0u8; 4096];
+    let rv = init_test_rendezvous(&mut slab);
+    rv.ensure_core_lane_tables_for_assoc_entries(4, 4)
+        .expect("association storage");
+    let healthy = SessionId::new(1);
+    let faulted = SessionId::new(2);
+    let missing = SessionId::new(3);
+    let [first, second, third, fourth] = [0, 1, 2, 3].map(Lane::new);
+    rv.activate_lane_attachment(healthy, first).unwrap();
+    rv.activate_lane_attachment(faulted, second).unwrap();
+    rv.activate_lane_attachment(faulted, third).unwrap();
+    assert_eq!(rv.session_fault(healthy), None);
+    assert_eq!(rv.session_fault(faulted), None);
+    assert_eq!(rv.session_fault(missing), None);
+
+    let fault = SessionFaultKind::DecodeFailed;
+    assert_eq!(rv.poison_session(faulted, 0, fault), fault);
+    assert_eq!(
+        rv.poison_session(faulted, 0, SessionFaultKind::TransportClosed),
+        fault,
+    );
+    assert_eq!(
+        rv.activate_lane_attachment(faulted, fourth),
+        Err(RendezvousError::SessionPoisoned { sid: faulted }),
+    );
+    assert_eq!(rv.session_fault(healthy), None);
+    assert_eq!(rv.session_fault(faulted), Some(fault));
+
+    assert_eq!(rv.release_lane(healthy, first), LaneRelease::Released);
+    rv.ensure_core_lane_tables_for_assoc_entries(4, 8)
+        .expect("grow association storage with the faulted rows live");
+    assert_eq!(rv.session_fault(faulted), Some(fault));
+    assert_eq!(rv.release_lane(faulted, second), LaneRelease::Released);
+    rv.shrink_assoc_table_capacity(1);
+    assert_eq!(rv.session_fault(faulted), Some(fault));
+    assert_eq!(rv.session_fault(healthy), None);
+    assert_eq!(rv.release_lane(faulted, third), LaneRelease::Released);
+    assert_eq!(rv.session_fault(faulted), None);
+    rv.activate_lane_attachment(faulted, fourth).unwrap();
+    assert_eq!(rv.session_fault(faulted), None);
+}
+
+#[test]
 fn association_accepts_256_attachments_without_corrupting_fault_state() {
     let mut slab = [0u8; 4096];
     let rv = init_test_rendezvous(&mut slab);

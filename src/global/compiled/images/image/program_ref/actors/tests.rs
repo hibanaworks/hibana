@@ -210,6 +210,23 @@ fn a_shared_route_preview_is_visible_inside_an_arm_or_around_the_whole_choice() 
 }
 
 #[test]
+fn source_order_without_scopes_has_no_parallel_regions() {
+    use crate::{g, global::compiled::lowering::CompiledProgramImage};
+
+    type Step = g::Send<0, 1, g::Msg<1, ()>>;
+    const SOURCE: g::ProgramSourceData<8> = g::ProgramSourceData::lower::<g::Seq<Step, Step>>();
+    const PLAN: ProgramImagePlan = ProgramImagePlan::from_source(&SOURCE);
+    const SUMMARY: CompiledProgramImage = CompiledProgramImage::scan_const(SOURCE.eff_list());
+    static BYTES: ProgramImageBytes<128> =
+        ProgramImageBytes::from_source_if_fits(&SOURCE, PLAN.columns()).expect("test image fits");
+    let image = BYTES.compiled_ref(&SUMMARY, PLAN.columns());
+
+    assert_eq!(image.source_scope_count(), 0);
+    assert!(!image.source_range_parallel_to_event(0, 1, 1));
+    assert!(!image.source_range_parallel_to_event(1, 2, 0));
+}
+
+#[test]
 fn source_order_matches_the_typed_tree_at_nested_and_adjacent_boundaries() {
     use crate::{
         g,

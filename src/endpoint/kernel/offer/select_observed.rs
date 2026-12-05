@@ -87,24 +87,11 @@ where
             {
                 Some(scope)
             } else {
-                let scope = self
-                    .progress
+                self.progress
                     .cursor
-                    .enclosing_passive_route_scope_for_key(idx, key)
-                    .map_err(|_| RecvError::PhaseInvariant)?;
-                match scope {
-                    Some(scope)
-                        if self
-                            .progress
-                            .cursor
-                            .passive_descendant_target_index_for_key(scope, key)
-                            .map_err(|_| RecvError::PhaseInvariant)?
-                            == Some(idx) =>
-                    {
-                        Some(scope)
-                    }
-                    Some(_) | None => None,
-                }
+                    .enclosing_passive_route_target_for_key(idx, key)
+                    .map_err(|_| RecvError::PhaseInvariant)?
+                    .and_then(|(scope, target)| (target == idx).then_some(scope))
             };
             matched = matched.add((scope, idx));
             if matched.is_ambiguous() {

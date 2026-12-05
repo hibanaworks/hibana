@@ -1,3 +1,5 @@
+use core::ops::ControlFlow;
+
 use super::super::{
     ARM_SHARED, CursorInvariantError, EventCursor, InboundFrameKey, PackedEventConflict,
     RouteScopeRows, ScopeId, StateIndex, state_index_to_usize,
@@ -9,7 +11,8 @@ use crate::global::{role_program::PackedLaneRange, typestate::LocalConflict};
 mod tests;
 
 impl EventCursor {
-    pub(crate) fn deeper_route_scope(&self, current: ScopeId, candidate: ScopeId) -> ScopeId {
+    #[cfg(all(test, hibana_repo_tests))]
+    fn deeper_route_scope(&self, current: ScopeId, candidate: ScopeId) -> ScopeId {
         if current.same(candidate) || self.route_scope_descends_from(current, candidate) {
             return current;
         }
@@ -19,6 +22,7 @@ impl EventCursor {
         crate::invariant();
     }
 
+    #[cfg(all(test, hibana_repo_tests))]
     fn route_scope_descends_from(&self, scope: ScopeId, ancestor: ScopeId) -> bool {
         let mut current = scope;
         let mut depth = 0usize;
@@ -195,30 +199,30 @@ impl EventCursor {
             })
     }
 
-    pub(crate) fn enclosing_passive_route_scope_for_key(
+    pub(crate) fn enclosing_passive_route_target_for_key(
         &self,
         idx: usize,
         key: InboundFrameKey,
-    ) -> Result<Option<ScopeId>, CursorInvariantError> {
+    ) -> Result<Option<(ScopeId, usize)>, CursorInvariantError> {
+        if idx >= self.local_steps_len() {
+            return Ok(None);
+        }
+        let Some(chain) = self.route_commit_range_for_conflict(self.event_conflict_for_index(idx))
+        else {
+            return Ok(None);
+        };
         let mut selected = None;
-        let mut slot = 0usize;
-        while slot < self.machine().route_scope_slot_count() {
-            if let Some(region) = self.machine().route_scope_rows_by_slot(slot)
-                && region.start() <= idx
-                && idx < region.end()
+        // The sealed chain lists precisely the enclosing scopes, outermost
+        // first. Keep the target from the deepest matching dispatch.
+        for row in self.route_commit_rows(chain) {
+            let Some(LocalConflict::RouteArm { scope, .. }) = row.to_conflict() else {
+                crate::invariant();
+            };
+            if let Some((arm, target)) = self.first_recv_descendant_target_for_key(scope, key)?
+                && arm != ARM_SHARED
             {
-                let scope = region.scope();
-                if self
-                    .first_recv_descendant_target_for_key(scope, key)?
-                    .is_some_and(|(dispatch_arm, _)| dispatch_arm != ARM_SHARED)
-                {
-                    selected = Some(match selected {
-                        Some(current) => self.deeper_route_scope(current, scope),
-                        None => scope,
-                    });
-                }
+                selected = Some((scope, state_index_to_usize(target)));
             }
-            slot += 1;
         }
         Ok(selected)
     }
@@ -276,30 +280,56 @@ impl EventCursor {
         )
     }
 
-    /// Read the supplied decision before opening its sealed ancestor span.
-    /// The span already terminates within the projected scope count.
-    pub(crate) fn route_conflict_guard_rows(
+    /// Walk the real decisions from inner to outer. Inspect the supplied
+    /// decision before touching its descriptor span. Completion comes from
+    /// the sealed span, with the original bound for nonresident raw decisions.
+    pub(crate) fn visit_route_guards<B>(
         &self,
         conflict: PackedEventConflict,
-    ) -> impl Iterator<Item = PackedEventConflict> + '_ {
-        let mut first = Some(conflict);
-        let mut ancestors = None;
-        let mut terminal = false;
-        core::iter::from_fn(move || {
-            if let Some(row) = first.take() {
-                return Some(row);
+        mut visit: impl FnMut(PackedEventConflict, ScopeId, u8) -> ControlFlow<B>,
+    ) -> Result<ControlFlow<B>, CursorInvariantError> {
+        let Some(LocalConflict::RouteArm { scope, arm }) = conflict.to_conflict() else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        if let ControlFlow::Break(value) = visit(conflict, scope, arm) {
+            return Ok(ControlFlow::Break(value));
+        }
+        if let Some(chain) = self.route_commit_range_for_conflict(conflict) {
+            // Skip the final row in the outer-first span: the raw decision
+            // supplied by the caller has already been inspected.
+            let ancestors = PackedLaneRange::new(chain.start(), chain.len() - 1);
+            for row in self.route_commit_rows(ancestors).rev() {
+                let Some(LocalConflict::RouteArm { scope, arm }) = row.to_conflict() else {
+                    crate::invariant();
+                };
+                if let ControlFlow::Break(value) = visit(row, scope, arm) {
+                    return Ok(ControlFlow::Break(value));
+                }
             }
-            let rows = ancestors.get_or_insert_with(|| {
-                let chain = self.route_commit_range_for_conflict(conflict);
-                terminal = chain.is_some() || self.route_chain_bound() > 1;
-                let range = chain.map_or(PackedLaneRange::EMPTY, |chain| {
-                    PackedLaneRange::new(chain.start(), chain.len() - 1)
-                });
-                self.route_commit_rows(range).rev()
-            });
-            rows.next()
-                .or_else(|| core::mem::take(&mut terminal).then(PackedEventConflict::none))
-        })
+        } else if self.route_chain_bound() == 1 {
+            return Err(CursorInvariantError::INVARIANT);
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn admission_from_route_guards(
+        &self,
+        conflict: PackedEventConflict,
+        mut effective_arm: impl FnMut(ScopeId) -> Option<u8>,
+    ) -> super::ConflictAdmission {
+        match self.visit_route_guards(conflict, |_, scope, arm| {
+            if effective_arm(scope).is_some_and(|selected| selected != arm) {
+                ControlFlow::Break((scope, arm))
+            } else {
+                ControlFlow::Continue(())
+            }
+        }) {
+            Ok(ControlFlow::Continue(())) => super::ConflictAdmission::Allowed,
+            Ok(ControlFlow::Break((scope, arm))) => {
+                super::ConflictAdmission::Excluded { scope, arm }
+            }
+            Err(_) => super::ConflictAdmission::Invalid,
+        }
     }
 
     #[inline(never)]
@@ -310,25 +340,15 @@ impl EventCursor {
         preview_arm: Option<u8>,
         selected_arm_for_scope: &mut dyn FnMut(ScopeId) -> Option<u8>,
     ) -> super::ConflictAdmission {
-        for conflict in self.route_conflict_guard_rows(conflict) {
-            let Some(row) = conflict.to_conflict() else {
-                return super::ConflictAdmission::Allowed;
-            };
-            let LocalConflict::RouteArm { scope, arm } = row else {
-                return super::ConflictAdmission::Allowed;
-            };
-            let selected = match selected_arm_for_scope(scope) {
-                Some(arm) => Some(arm),
-                None if scope == preview_scope && preview_arm.is_some() => preview_arm,
-                None => None,
-            };
-            if let Some(selected) = selected
-                && selected != arm
-            {
-                return super::ConflictAdmission::Excluded { scope, arm };
-            }
-        }
-        super::ConflictAdmission::Invalid
+        self.admission_from_route_guards(conflict, |scope| {
+            selected_arm_for_scope(scope).or_else(|| {
+                if scope == preview_scope {
+                    preview_arm
+                } else {
+                    None
+                }
+            })
+        })
     }
 
     #[inline(never)]
@@ -356,18 +376,19 @@ impl EventCursor {
         preview_conflict: PackedEventConflict,
         selected_arm_for_scope: &mut dyn FnMut(ScopeId) -> Option<u8>,
     ) -> bool {
-        for conflict in self.route_conflict_guard_rows(conflict) {
-            let Some(LocalConflict::RouteArm { scope, arm }) = conflict.to_conflict() else {
-                return true;
-            };
-            if selected_arm_for_scope(scope)
-                .or_else(|| self.preview_conflict_arm(preview_conflict, scope))
-                != Some(arm)
-            {
-                return false;
-            }
-        }
-        false
+        matches!(
+            self.visit_route_guards(conflict, |_, scope, arm| {
+                if selected_arm_for_scope(scope)
+                    .or_else(|| self.preview_conflict_arm(preview_conflict, scope))
+                    == Some(arm)
+                {
+                    ControlFlow::Continue(())
+                } else {
+                    ControlFlow::Break(())
+                }
+            }),
+            Ok(ControlFlow::Continue(()))
+        )
     }
 
     pub(super) fn event_conflict_row_admission_with_preview(
@@ -376,24 +397,10 @@ impl EventCursor {
         preview_conflict: PackedEventConflict,
         selected_arm_for_scope: &mut dyn FnMut(ScopeId) -> Option<u8>,
     ) -> super::ConflictAdmission {
-        for conflict in self.route_conflict_guard_rows(conflict) {
-            let Some(row) = conflict.to_conflict() else {
-                return super::ConflictAdmission::Allowed;
-            };
-            let LocalConflict::RouteArm { scope, arm } = row else {
-                return super::ConflictAdmission::Allowed;
-            };
-            let selected = match selected_arm_for_scope(scope) {
-                Some(arm) => Some(arm),
-                None => self.preview_conflict_arm(preview_conflict, scope),
-            };
-            if let Some(selected) = selected
-                && selected != arm
-            {
-                return super::ConflictAdmission::Excluded { scope, arm };
-            }
-        }
-        super::ConflictAdmission::Invalid
+        self.admission_from_route_guards(conflict, |scope| {
+            selected_arm_for_scope(scope)
+                .or_else(|| self.preview_conflict_arm(preview_conflict, scope))
+        })
     }
 
     #[inline(never)]
@@ -442,22 +449,12 @@ impl EventCursor {
         // The operation's shared query already prefers the committed live arm
         // before ingress/parked preview knowledge; do not recompute it here.
         let mut pending_scope = ScopeId::none();
-        for conflict in self.route_conflict_guard_rows(conflict) {
-            let Some(row) = conflict.to_conflict() else {
-                break;
-            };
-            let LocalConflict::RouteArm { scope, arm } = row else {
-                break;
-            };
-            let selected = preview_selected_arm_for_scope(scope);
-            let Some(selected) = selected else {
-                pending_scope = scope;
-                continue;
-            };
-            if selected != arm {
+        let _ = self.visit_route_guards(conflict, |_, scope, arm| {
+            if preview_selected_arm_for_scope(scope) != Some(arm) {
                 pending_scope = scope;
             }
-        }
+            ControlFlow::<()>::Continue(())
+        });
         if !pending_scope.is_none() {
             return pending_scope;
         }

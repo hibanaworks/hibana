@@ -445,7 +445,8 @@ impl CompiledProgramRef {
         end: usize,
         event: usize,
     ) -> bool {
-        if start >= end
+        if self.source_scopes == 0
+            || start >= end
             || end > self.columns.atom_count()
             || event >= self.columns.atom_count()
             || (start <= event && event < end)

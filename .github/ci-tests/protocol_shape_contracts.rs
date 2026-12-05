@@ -47,19 +47,23 @@ pub(super) fn unresolved_entry_witnesses(source: &Protocol) -> Vec<(u8, u8)> {
     found
 }
 
-/// Source positions whose sends have the same public selector in opposite
-/// parallel arms. The receiver is inferred by send(), so it cannot distinguish
-/// these calls. Receives have distinct source-occurrence evidence.
+/// Source positions with reused public send selectors and different inferred
+/// destinations. Identical contracts in opposite parallel lanes require a
+/// fragment send. Receives identify their distinct source occurrences.
 pub(super) fn parallel_selector_witnesses(source: &Protocol) -> Vec<(u8, u8)> {
-    fn collect(source: &Protocol, witnesses: &mut Vec<(u8, u8)>) -> BTreeMap<(u8, u8, bool), u8> {
+    fn collect(
+        source: &Protocol,
+        witnesses: &mut Vec<(u8, u8)>,
+    ) -> BTreeMap<(u8, u8, bool), BTreeMap<u8, u8>> {
         match source {
             Protocol::Message {
                 from,
+                to,
                 event,
                 contract,
                 owned,
                 ..
-            } => BTreeMap::from([((*from, *contract, *owned), *event)]),
+            } => BTreeMap::from([((*from, *contract, *owned), BTreeMap::from([(*to, *event)]))]),
             Protocol::Roll(body) => collect(body, witnesses),
             Protocol::Seq(left, right)
             | Protocol::Par(left, right)
@@ -67,15 +71,20 @@ pub(super) fn parallel_selector_witnesses(source: &Protocol) -> Vec<(u8, u8)> {
             | Protocol::Resolved(left, right, _) => {
                 let mut a = collect(left, witnesses);
                 let b = collect(right, witnesses);
-                if matches!(source, Protocol::Par(..)) {
-                    for (selector, right) in &b {
-                        if let Some(left) = a.get(selector) {
-                            witnesses.push((*left, *right));
+                for (selector, right_targets) in b {
+                    let left_targets = a.entry(selector).or_default();
+                    if matches!(source, Protocol::Par(..)) {
+                        for (right, right_event) in &right_targets {
+                            if let Some((_, left_event)) =
+                                left_targets.iter().find(|(left, _)| *left != right)
+                            {
+                                witnesses.push((*left_event, *right_event));
+                            }
                         }
                     }
-                }
-                for (selector, event) in b {
-                    a.entry(selector).or_insert(event);
+                    for (target, event) in right_targets {
+                        left_targets.entry(target).or_insert(event);
+                    }
                 }
                 a
             }
@@ -1632,6 +1641,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn parallel_lanes_can_reuse_the_same_complete_contract() {
+        let source = Protocol::Par(
+            Box::new(message(0, 1, 0, false)),
+            Box::new(message(0, 1, 1, false)),
+        );
+        let mut source = source;
+        let Protocol::Par(left, right) = &mut source else {
+            unreachable!();
+        };
+        let (Protocol::Message { contract: a, .. }, Protocol::Message { contract: b, .. }) =
+            (left.as_mut(), right.as_mut())
+        else {
+            unreachable!();
+        };
+        *b = *a;
+        assert!(parallel_selector_witnesses(&source).is_empty());
     }
 
     #[test]

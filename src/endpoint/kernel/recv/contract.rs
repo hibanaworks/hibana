@@ -1,3 +1,5 @@
+use core::ops::ControlFlow;
+
 use crate::{
     endpoint::kernel::core::OperationKernel,
     endpoint::{RecvError, RecvResult},
@@ -244,17 +246,16 @@ where
             .event_conflict_for_index(observed_index);
         // A header identifies a source event, not a repeated visit. A queued
         // frame from a later roll visit must not exclude another visit's arm.
-        let Some(observed) = self
-            .progress
-            .cursor
-            .route_conflict_guard_rows(observed)
-            .find(|row| {
-                matches!(
-                    row.to_conflict(),
-                    Some(crate::global::typestate::LocalConflict::RouteArm { scope, .. })
-                        if !self.progress.cursor.route_scope_reentry(scope)
-                )
-            })
+        let Ok(ControlFlow::Break(observed)) =
+            self.progress
+                .cursor
+                .visit_route_guards(observed, |row, scope, _| {
+                    if self.progress.cursor.route_scope_reentry(scope) {
+                        ControlFlow::Continue(())
+                    } else {
+                        ControlFlow::Break(row)
+                    }
+                })
         else {
             return true;
         };

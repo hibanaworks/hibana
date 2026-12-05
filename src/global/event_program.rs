@@ -121,8 +121,9 @@ impl LocalEventProgram {
         &self,
         role: u8,
         label: u8,
+        source: core::ops::Range<usize>,
     ) -> impl Iterator<Item = usize> + Clone + '_ {
-        self.rows().outbound_candidates(role, label)
+        self.rows().outbound_candidates(role, label, source)
     }
 
     pub(crate) fn parallel_borrow_mask(&self, view: u8, start: usize, stop: usize) -> Option<u16> {
@@ -280,13 +281,14 @@ impl LocalEventProgram {
         self.rows().route_arm_view_lane_entry(slot, arm, view, lane)
     }
 
-    pub(crate) fn view_lane_step_at_or_after(
+    pub(crate) fn find_view_lane_step(
         &self,
         view: u8,
         lane: u8,
         start: usize,
+        inspect: impl FnMut(usize) -> core::ops::ControlFlow<(), usize>,
     ) -> Option<usize> {
-        self.rows().view_lane_step_at_or_after(view, lane, start)
+        self.rows().find_view_lane_step(view, lane, start, inspect)
     }
 
     pub(crate) fn roll_offer_heads(&self, view: u8, lane: u8) -> impl Iterator<Item = usize> + '_ {

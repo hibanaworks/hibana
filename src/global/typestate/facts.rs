@@ -118,6 +118,13 @@ impl PackedEventConflict {
     }
 
     #[inline(always)]
+    pub(crate) const fn same_route_decision(self, other: Self) -> bool {
+        !self.is_none()
+            && !other.is_none()
+            && (self.0 & !Self::ROUTE_REENTRY_BIT) == (other.0 & !Self::ROUTE_REENTRY_BIT)
+    }
+
+    #[inline(always)]
     pub(crate) const fn route_reentry(self) -> bool {
         self.0 != Self::ABSENT_RAW && (self.0 & Self::ROUTE_REENTRY_BIT) != 0
     }

@@ -24,7 +24,7 @@ mod tests;
 pub(super) use decode::decode_resident_local_step_lane;
 pub(super) use decode::{
     decode_resident_roll_scope, decode_resident_route_arm_lane_step, decode_resident_route_scope,
-    passive_child_parent_matches, route_commit_decisions_match,
+    passive_child_parent_matches,
 };
 
 #[cold]
@@ -252,7 +252,7 @@ impl<'a> RoleLaneImage<'a> {
         while pos > start {
             pos -= 1;
             let current = self.route_commit_row_at(pos);
-            if !route_commit_decisions_match(current, expected) {
+            if !current.same_route_decision(expected) {
                 invalid_resident_descriptor();
             }
             let Some(LocalConflict::RouteArm { scope, .. }) = current.to_conflict() else {
@@ -562,7 +562,12 @@ impl<'a> RoleLaneImage<'a> {
         arm: u8,
     ) -> PackedLaneRange {
         let row_idx = route_arm_row_index(slot, arm);
-        self.packed_route_arm_row(row_idx).event_row()
+        // Image construction already certified the event range. Read
+        // its word directly without decoding the unrelated child/lane word.
+        match self.read_u32(self.columns.route_arms, row_idx, ROLE_IMAGE_ROUTE_ARM_STRIDE) {
+            Some(raw) => PackedLaneRange::from_raw(raw),
+            None => invalid_resident_descriptor(),
+        }
     }
 
     #[cfg(all(test, hibana_repo_tests))]

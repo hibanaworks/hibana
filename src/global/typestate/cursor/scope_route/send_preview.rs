@@ -667,9 +667,15 @@ impl EventCursor {
     ) -> Result<(SendMeta, StateIndex), SendPreviewError> {
         let target_label = selector.label;
         let target_payload = selector.payload_kind;
+        let source = selector.borrowed.fragment.cloned().unwrap_or(0..usize::MAX);
+        let indexed = self.machine().event_program().outbound_candidates(
+            selector.role,
+            selector.label,
+            source,
+        );
         let mut idx = match self.send_preview_start_for_contract(
             selector,
-            selector.borrowed.fragment.cloned(),
+            indexed.clone(),
             committed_arm_for_scope,
         )? {
             Some(idx) => {
@@ -677,6 +683,7 @@ impl EventCursor {
                 // cursor borrow. With no route, no callback or choice can
                 // change its interpretation before returning its metadata.
                 if !self.has_route_scopes() {
+                    self.check_parallel_send_contract(selector, idx..idx + 1, indexed)?;
                     return Ok((
                         self.send_preview_meta_at_index(selector.role, idx, None)?,
                         StateIndex::from_usize(idx),
@@ -690,6 +697,12 @@ impl EventCursor {
                 None => self.index(),
             },
         };
+        // A route resolver may select a different row in the same scope.
+        // Check sibling contracts before it can run.
+        let candidates = self
+            .enclosing_route_scope_rows_at(idx)
+            .map_or(idx..idx + 1, |route| route.start()..route.end());
+        self.check_parallel_send_contract(selector, candidates, indexed)?;
         let mut preview_route_arm: Option<SendPreviewRouteArm> = None;
 
         {

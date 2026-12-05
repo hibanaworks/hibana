@@ -18,6 +18,7 @@ pub(super) struct ValidationRows<const E: usize> {
     pub(super) directions: [RoleLocalDirection; E],
     pub(super) len: usize,
     source_len: usize,
+    owned_receives: usize,
     source_bounds: [u16; PROGRAM_IMAGE_ATOM_ONLY_EVENT_CAPACITY + 1],
 }
 
@@ -34,6 +35,7 @@ impl<const E: usize> ValidationRows<E> {
             directions: [RoleLocalDirection::Local; E],
             len: count,
             source_len: image.program.columns.atom_count(),
+            owned_receives: 0,
             source_bounds: [0; PROGRAM_IMAGE_ATOM_ONLY_EVENT_CAPACITY + 1],
         };
         image.validate_actor_event_projection(&mut rows);
@@ -104,34 +106,36 @@ impl RoleImageRef {
             let Some(scope) = lanes.route_scope_by_slot(slot) else {
                 invalid_resident_descriptor();
             };
+            // The final row names this slot. Start ancestry at its already
+            // indexed parent instead of resolving the slot again for both arms.
+            let parent = lanes.route_scope_conflict_by_slot(slot);
             let mut arm = 0;
             while arm < 2 {
                 let row = lanes.certified_route_commit_range_by_slot(slot, arm);
                 if row.len() > scope_count {
                     invalid_resident_descriptor();
                 }
-                let mut expected = PackedEventConflict::route_arm(scope, arm);
-                let mut pos = row.end();
+                let mut pos = row.end() - 1;
+                let own = PackedEventConflict::route_arm(scope, arm);
+                if !lanes.route_commit_row_at(pos).same_route_decision(own) {
+                    invalid_resident_descriptor();
+                }
+                let mut expected = parent;
                 while pos > row.start() {
                     pos -= 1;
-                    let current = lanes.route_commit_row_at(pos);
-                    if !super::super::lane_image::route_commit_decisions_match(current, expected) {
-                        invalid_resident_descriptor();
-                    }
-                    let Some(LocalConflict::RouteArm { scope, .. }) = current.to_conflict() else {
+                    let Some(LocalConflict::RouteArm { scope, .. }) = expected.to_conflict() else {
                         invalid_resident_descriptor();
                     };
+                    if !lanes.route_commit_row_at(pos).same_route_decision(expected) {
+                        invalid_resident_descriptor();
+                    }
                     let Some(parent_slot) = self.route_scope_slot(scope) else {
                         invalid_resident_descriptor();
                     };
-                    let parent = lanes.route_scope_conflict_by_slot(parent_slot);
-                    // Every chain must actually terminate, including routes
-                    // retained only for a post-join actor binding. A self-parent
-                    // is malformed metadata, not an absent source ancestor.
-                    if (pos == row.start()) != parent.is_none() {
-                        invalid_resident_descriptor();
-                    }
-                    expected = parent;
+                    expected = lanes.route_scope_conflict_by_slot(parent_slot);
+                }
+                if !expected.is_none() {
+                    invalid_resident_descriptor();
                 }
                 arm += 1;
             }
@@ -239,7 +243,7 @@ impl RoleImageRef {
             next_scope += 1;
             pending = self.route_context(next_scope);
         }
-        let receipts = self.validate_owned_receipts();
+        let receipts = self.validate_owned_receipts(rows);
         self.validate_roll_entry_receipts(&receipts);
     }
 
@@ -275,7 +279,10 @@ impl RoleImageRef {
         })
     }
 
-    const fn validate_owned_receipts(&self) -> [PackedLaneRange; 256] {
+    const fn validate_owned_receipts<const E: usize>(
+        &self,
+        rows: &ValidationRows<E>,
+    ) -> [PackedLaneRange; 256] {
         let count = self.columns.owned_receipt_count as usize;
         if self.columns.roll_entry_view_count == 0 && count != 0 {
             invalid_resident_descriptor();
@@ -290,18 +297,10 @@ impl RoleImageRef {
         while index < count {
             let (step, retirement) = self.owned_receipt(index);
             let step = step as usize;
-            if step >= self.local_step_count()
-                || !matches!(
-                    self.local_step_direction(step),
-                    super::super::RoleLocalDirection::Recv
-                )
-            {
+            if step >= rows.len || !matches!(rows.directions[step], RoleLocalDirection::Recv) {
                 invalid_resident_descriptor();
             }
-            let Some(role) = self
-                .program
-                .event_endpoint(self.local_step_effect(step).dense_ordinal())
-            else {
+            let Some(role) = self.program.event_endpoint(rows.effects[step] as usize) else {
                 invalid_resident_descriptor();
             };
             if let Some(witness) = retirement {
@@ -316,25 +315,8 @@ impl RoleImageRef {
             counts[role as usize] += 1;
             index += 1;
         }
-        if self.columns.roll_entry_view_count != 0 {
-            let mut expected = 0;
-            let mut step = 0;
-            while step < self.local_step_count() {
-                if matches!(
-                    self.local_step_direction(step),
-                    super::super::RoleLocalDirection::Recv
-                ) && self
-                    .program
-                    .event_endpoint(self.local_step_effect(step).dense_ordinal())
-                    .is_some()
-                {
-                    expected += 1;
-                }
-                step += 1;
-            }
-            if expected != count {
-                invalid_resident_descriptor();
-            }
+        if rows.owned_receives != count {
+            invalid_resident_descriptor();
         }
         let mut ranges = [PackedLaneRange::new(0, 0); 256];
         let mut start = 0;
@@ -398,6 +380,7 @@ impl RoleImageRef {
             decision += 1;
         }
         let mut index = 0;
+        let count_owned = self.columns.owned_receipt_count != 0;
         let lanes = self.lanes();
         let mut event = 0;
         while event < self.program.columns.atom_count() {
@@ -439,6 +422,9 @@ impl RoleImageRef {
                 let _ = lanes.event_conflict_for_index(index);
                 let _ = lanes.dependency_for_index(index);
                 let view = if matches!(direction, RoleLocalDirection::Recv) {
+                    if count_owned && self.program.event_endpoint(event).is_some() {
+                        rows.owned_receives += 1;
+                    }
                     to
                 } else {
                     from

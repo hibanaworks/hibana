@@ -11,7 +11,7 @@ use super::{
     lane_image::{
         decode_resident_local_step_lane, decode_resident_roll_scope,
         decode_resident_route_arm_lane_step, decode_resident_route_scope,
-        passive_child_parent_matches, route_commit_decisions_match,
+        passive_child_parent_matches,
     },
     metadata::{
         derive_active_lane_metadata, lane_columns_are_coherent, roll_scope_columns_are_coherent,
@@ -601,7 +601,7 @@ fn resident_route_commit_decision_match_is_exact() {
             .with_route_reentry(right_mark);
 
         assert!(
-            route_commit_decisions_match(left, right)
+            left.same_route_decision(right)
                 == (left_scope == right_scope && left_arm == right_arm)
         );
     }

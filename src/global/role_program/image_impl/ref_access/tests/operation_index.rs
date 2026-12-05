@@ -75,7 +75,7 @@ fn compare(rows: &RoleImageRef) {
                 })
                 .collect();
             assert_eq!(
-                rows.outbound_candidates(role, label)
+                rows.outbound_candidates(role, label, 0..usize::MAX)
                     .collect::<std::vec::Vec<_>>(),
                 expected_outbound
             );

@@ -8,6 +8,36 @@ lookup with a traversal that accumulates each span's decoded length.
 -/
 namespace Hibana.ArmRowIndex
 
+/-- Removing one observed lane for each accepted record proves the scratch
+domain is empty at the next arm exactly when the observed lane count matches
+the record count. A repeated or foreign record cannot remove a lane. -/
+inductive ConsumeLanes : List Nat → List Nat → List Nat → Prop where
+  | nil (observed) : ConsumeLanes observed [] observed
+  | cons {observed remaining key records} : key ∈ observed →
+      ConsumeLanes (observed.erase key) records remaining →
+      ConsumeLanes observed (key :: records) remaining
+
+theorem remaining_lane_count {observed records remaining}
+    (consume : ConsumeLanes observed records remaining) :
+    remaining.length + records.length = observed.length := by
+  induction consume with
+  | nil observed => simp
+  | @cons observed remaining key records member next ih =>
+      have removed : (observed.erase key).length = observed.length - 1 :=
+        List.length_erase_of_mem member
+      have nonempty : 0 < observed.length := List.length_pos_of_mem member
+      simp only [List.length_cons]
+      omega
+
+theorem equal_record_count_clears_arm_scratch {observed records remaining}
+    (consume : ConsumeLanes observed records remaining)
+    (count : records.length = observed.length) : remaining = [] := by
+  have exactCount := remaining_lane_count consume
+  exact List.length_eq_zero_iff.mp (by omega)
+
+#print axioms remaining_lane_count
+#print axioms equal_record_count_clears_arm_scratch
+
 inductive Ordered : Nat → List Nat → Prop where
   | nil (start) : Ordered start []
   | cons {start stop tail} : start ≤ stop → Ordered stop tail → Ordered start (stop :: tail)

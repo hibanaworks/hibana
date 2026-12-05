@@ -29,6 +29,23 @@ fn walked_admission(
     (2, ScopeId::none(), 0)
 }
 
+fn walked_required(
+    cursor: &EventCursor,
+    mut conflict: PackedEventConflict,
+    effective: &mut dyn FnMut(ScopeId) -> Option<u8>,
+) -> bool {
+    for _ in 0..cursor.route_chain_bound() {
+        let Some(LocalConflict::RouteArm { scope, arm }) = conflict.to_conflict() else {
+            return true;
+        };
+        if effective(scope) != Some(arm) {
+            return false;
+        }
+        conflict = cursor.route_scope_conflict_row(scope);
+    }
+    false
+}
+
 fn walked_offer(
     cursor: &EventCursor,
     index: usize,
@@ -146,6 +163,23 @@ pub(super) fn compare(rows: &'static RoleImageRef) {
                         selected(&choices, scope).or_else(|| walk(cursor, preview, scope))
                     });
                     assert_eq!(admission_key(actual), expected);
+                    assert_eq!(actual_calls, expected_calls);
+
+                    actual_calls.clear();
+                    expected_calls.clear();
+                    let actual = cursor.event_conflict_row_required_with_preview(
+                        conflict,
+                        preview,
+                        &mut |scope| {
+                            actual_calls.push(scope);
+                            selected(&choices, scope)
+                        },
+                    );
+                    let expected = walked_required(cursor, conflict, &mut |scope| {
+                        expected_calls.push(scope);
+                        selected(&choices, scope).or_else(|| walk(cursor, preview, scope))
+                    });
+                    assert_eq!(actual, expected);
                     assert_eq!(actual_calls, expected_calls);
                 }
             }

@@ -40,25 +40,6 @@ pub(in crate::global::role_program::image_impl) const fn decode_resident_local_s
     Some(raw)
 }
 
-pub(in crate::global::role_program::image_impl) const fn route_commit_decisions_match(
-    left: PackedEventConflict,
-    right: PackedEventConflict,
-) -> bool {
-    match (left.to_conflict(), right.to_conflict()) {
-        (
-            Some(LocalConflict::RouteArm {
-                scope: left_scope,
-                arm: left_arm,
-            }),
-            Some(LocalConflict::RouteArm {
-                scope: right_scope,
-                arm: right_arm,
-            }),
-        ) => left_scope.same(right_scope) && left_arm == right_arm,
-        _ => false,
-    }
-}
-
 pub(in crate::global::role_program::image_impl) const fn passive_child_parent_matches(
     parent_scope: ScopeId,
     arm: u8,

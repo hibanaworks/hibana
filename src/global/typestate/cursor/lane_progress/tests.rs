@@ -850,6 +850,45 @@ fn compare_view_lane_lower_bounds(rows: &RoleImageRef) {
                     expected,
                     "view={requested_view} lane={lane} start={start}"
                 );
+                let mut observed = std::vec::Vec::new();
+                assert_eq!(
+                    rows.find_view_lane_step(requested_view, lane as u8, start, |step| {
+                        observed.push(step);
+                        core::ops::ControlFlow::Continue(step + 1)
+                    }),
+                    None
+                );
+                let eligible: std::vec::Vec<_> = (start..count)
+                    .filter(|&step| {
+                        view(step) == requested_view
+                            && raw.local_step_lane(step, rows.footprint().logical_lane_count)
+                                == Some(lane as u8)
+                    })
+                    .collect();
+                assert_eq!(observed, eligible);
+
+                for boundary in start..=count + 1 {
+                    let mut visited = std::vec::Vec::new();
+                    let found =
+                        rows.find_view_lane_step(requested_view, lane as u8, start, |step| {
+                            visited.push(step);
+                            if step < boundary {
+                                core::ops::ControlFlow::Continue(boundary)
+                            } else {
+                                core::ops::ControlFlow::Break(())
+                            }
+                        });
+                    let after = eligible.iter().copied().find(|&step| step >= boundary);
+                    let mut expected_visits = std::vec::Vec::new();
+                    if let Some(first) = expected
+                        && first < boundary
+                    {
+                        expected_visits.push(first);
+                    }
+                    expected_visits.extend(after);
+                    assert_eq!(visited, expected_visits);
+                    assert_eq!(found, after);
+                }
             }
         }
     }

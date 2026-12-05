@@ -395,8 +395,10 @@ fn omitted_empty_route_preserves_later_scope_identity_and_dispatch() {
 
     let key = trace.frame_key_for_label(SECOND_LEFT);
     assert_eq!(
-        trace.cursor().enclosing_passive_route_scope_for_key(0, key),
-        Ok(Some(later.scope()))
+        trace
+            .cursor()
+            .enclosing_passive_route_target_for_key(0, key),
+        Ok(Some((later.scope(), 0)))
     );
 }
 

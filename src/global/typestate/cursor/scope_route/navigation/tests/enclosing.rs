@@ -25,6 +25,35 @@ fn scanned_completion(
     result.and_then(|scope| cursor.route_scope_end_by_id(scope))
 }
 
+fn scanned_passive_dispatch(
+    cursor: &EventCursor,
+    idx: usize,
+    key: InboundFrameKey,
+) -> Result<Option<(ScopeId, usize)>, CursorInvariantError> {
+    let mut selected = None;
+    for slot in 0..cursor.machine().route_scope_slot_count() {
+        if let Some(region) = cursor.machine().route_scope_rows_by_slot(slot)
+            && region.start() <= idx
+            && idx < region.end()
+            && cursor
+                .first_recv_descendant_target_for_key(region.scope(), key)?
+                .is_some_and(|(arm, _)| arm != ARM_SHARED)
+        {
+            let scope = region.scope();
+            selected = Some(match selected {
+                Some(current) => cursor.deeper_route_scope(current, scope),
+                None => scope,
+            });
+        }
+    }
+    let Some(scope) = selected else {
+        return Ok(None);
+    };
+    Ok(cursor
+        .passive_descendant_target_index_for_key(scope, key)?
+        .map(|target| (scope, target)))
+}
+
 fn compare_enclosing_queries(rows: &'static RoleImageRef) {
     let len = rows.local_step_count();
     let count = rows.footprint().route_scope_count;
@@ -47,6 +76,23 @@ fn compare_enclosing_queries(rows: &'static RoleImageRef) {
                 }
             }
             assert_eq!(actual, expected, "ancestry order at {idx}");
+            for row in 0..len {
+                use crate::global::typestate::LocalAction;
+                if let LocalAction::Recv {
+                    peer,
+                    lane,
+                    frame_label,
+                    ..
+                } = cursor.machine().node(row).action()
+                {
+                    let key = InboundFrameKey::new(peer, lane, frame_label);
+                    assert_eq!(
+                        cursor.enclosing_passive_route_target_for_key(idx, key),
+                        scanned_passive_dispatch(cursor, idx, key),
+                        "passive dispatch at index={idx}, frame={frame_label}",
+                    );
+                }
+            }
             for depth in 0..=count {
                 assert_eq!(
                     cursor.send_preview_scope_at_depth_for_decision(idx, depth),

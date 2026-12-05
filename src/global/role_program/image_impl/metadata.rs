@@ -255,6 +255,7 @@ const fn arm_bitmap_matches_lane_steps<const N: usize>(
     step_start: usize,
     metadata: RouteArmLaneMetadata,
     logical_lane_count: usize,
+    lane_extents: &mut [u32; LANE_DOMAIN_SIZE],
 ) -> bool {
     let step_end = match step_start.checked_add(metadata.lane_step_len) {
         Some(end) => end,
@@ -271,9 +272,7 @@ const fn arm_bitmap_matches_lane_steps<const N: usize>(
         return false;
     }
 
-    let mut event_seen = [0u8; lane_byte_count(LANE_DOMAIN_SIZE)];
-    let mut first_steps = [u16::MAX; LANE_DOMAIN_SIZE];
-    let mut last_steps = [0u16; LANE_DOMAIN_SIZE];
+    let mut event_lanes = 0;
     let mut event = metadata.event_start;
     while event < event_end {
         let offset = match column_row_offset(columns.lanes, event, ROLE_IMAGE_LANE_STRIDE, 0) {
@@ -287,14 +286,17 @@ const fn arm_bitmap_matches_lane_steps<const N: usize>(
         if lane >= logical_lane_count || event >= u16::MAX as usize {
             return false;
         }
-        let byte = lane / u8::BITS as usize;
-        let bit = 1u8 << (lane % u8::BITS as usize);
-        event_seen[byte] |= bit;
-        if first_steps[lane] == u16::MAX {
-            first_steps[lane] = event as u16;
-        }
-        last_steps[lane] = event as u16;
+        let first = if lane_extents[lane] == u32::MAX {
+            event_lanes += 1;
+            event as u32
+        } else {
+            lane_extents[lane] & u16::MAX as u32
+        };
+        lane_extents[lane] = first | ((event as u32) << 16);
         event += 1;
+    }
+    if event_lanes != metadata.lane_step_len {
+        return false;
     }
 
     let mut relation_seen = [0u8; lane_byte_count(LANE_DOMAIN_SIZE)];
@@ -313,27 +315,19 @@ const fn arm_bitmap_matches_lane_steps<const N: usize>(
             return false;
         }
         let lane = bytes[offset] as usize;
-        if lane >= logical_lane_count {
+        if lane >= logical_lane_count || lane_extents[lane] == u32::MAX {
             return false;
         }
-        let first_step = match read_u16(bytes, offset + 1) {
-            Some(step) => step,
-            None => return false,
+        let Some(recorded) = read_u32(bytes, offset + 1) else {
+            return false;
         };
-        let last_step = match read_u16(bytes, offset + 3) {
-            Some(step) => step,
-            None => return false,
-        };
-        let byte = lane / u8::BITS as usize;
-        let bit = 1u8 << (lane % u8::BITS as usize);
-        if relation_seen[byte] & bit != 0
-            || first_steps[lane] == u16::MAX
-            || first_step != first_steps[lane]
-            || last_step != last_steps[lane]
-        {
+        if recorded != lane_extents[lane] {
             return false;
         }
-        relation_seen[byte] |= bit;
+        // Clearing the consumed extent also rejects a duplicate lane. Every
+        // observed lane is cleared because their count equals the record count.
+        lane_extents[lane] = u32::MAX;
+        relation_seen[lane / u8::BITS as usize] |= 1u8 << (lane % u8::BITS as usize);
         step += 1;
     }
 
@@ -343,9 +337,7 @@ const fn arm_bitmap_matches_lane_steps<const N: usize>(
             Some(byte) => byte,
             None => return false,
         };
-        if actual != relation_seen[byte_index]
-            || relation_seen[byte_index] != event_seen[byte_index]
-        {
+        if actual != relation_seen[byte_index] {
             return false;
         }
         byte_index += 1;
@@ -460,6 +452,7 @@ pub(super) const fn lane_columns_are_coherent<const N: usize>(
     }
     let mut expected_start = active_lane_row.end();
     let mut lane_step_start = 0usize;
+    let mut lane_extents = [u32::MAX; LANE_DOMAIN_SIZE];
     let mut route_slot = 0usize;
     while route_slot < footprint.route_scope_count {
         let mut arm_rows = [LaneBitmapRow { start: 0, len: 0 }; 2];
@@ -486,7 +479,7 @@ pub(super) const fn lane_columns_are_coherent<const N: usize>(
                 return false;
             }
             let metadata =
-                match decode_route_arm_lane_metadata(bytes, columns.route_arms, row_index) {
+                match decode_route_arm_lane_metadata(bytes, columns.route_arms, row_index, lane_step_start) {
                     Some(metadata) => metadata,
                     None => return false,
                 };
@@ -497,6 +490,7 @@ pub(super) const fn lane_columns_are_coherent<const N: usize>(
                 lane_step_start,
                 metadata,
                 footprint.logical_lane_count,
+                &mut lane_extents,
             ) {
                 return false;
             }

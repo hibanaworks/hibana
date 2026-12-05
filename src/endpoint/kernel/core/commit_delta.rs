@@ -4,10 +4,23 @@ use super::{
     state_index_to_usize,
 };
 use crate::global::const_dsl::{ReentryMark, ScopeId};
-use crate::global::typestate::{EnabledEventCommit, StateIndex};
+use crate::global::typestate::{EnabledEventCommit, EventAdmissionError, StateIndex};
 
 #[cfg(any(kani, all(test, hibana_repo_tests)))]
 mod send_completion;
+
+/// Admission under the current, synchronous actor borrow. The planner
+/// consumes it before any transport, tap, codec or waker callback.
+pub(super) struct CommitAdmission {
+    enabled: EnabledEventCommit,
+    body_reentry: Option<ScopeId>,
+}
+
+impl CommitAdmission {
+    pub(super) const fn enabled(&self) -> EnabledEventCommit {
+        self.enabled
+    }
+}
 
 pub(crate) struct PreparedCommitDelta {
     event: Option<CommitEventRow>,
@@ -473,7 +486,33 @@ where
         enabled: EnabledEventCommit,
     ) -> Result<PreparedCommitDelta, CursorInvariantError> {
         let event = delta.event().ok_or(CursorInvariantError::INVARIANT)?;
+        let admission = self.check_event_commit_entry(event, enabled)?;
+        self.prepare_admitted_event_commit_delta(delta, admission)
+    }
+
+    pub(super) fn check_event_commit_entry(
+        &self,
+        event: CommitEventRow,
+        enabled: EnabledEventCommit,
+    ) -> Result<CommitAdmission, EventAdmissionError> {
         let body_reentry = self.preflight_roll_entry_views(Some(event))?;
+        Ok(CommitAdmission {
+            enabled,
+            body_reentry,
+        })
+    }
+
+    #[inline]
+    pub(super) fn prepare_admitted_event_commit_delta(
+        &mut self,
+        delta: CommitDelta,
+        admission: CommitAdmission,
+    ) -> Result<PreparedCommitDelta, CursorInvariantError> {
+        let CommitAdmission {
+            enabled,
+            body_reentry,
+        } = admission;
+        let event = delta.event().ok_or(CursorInvariantError::INVARIANT)?;
         if event.progress_step() != enabled.progress_step()
             || delta.cursor_after() != enabled.cursor_after()
         {

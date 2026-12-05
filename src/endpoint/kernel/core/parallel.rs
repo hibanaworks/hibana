@@ -1,8 +1,11 @@
-use super::{OperationKernel, PublicActiveOp, SendError, SendResult, Transport};
+use super::{
+    CommitEventRow, CommitRow, OperationKernel, PublicActiveOp, SendError, SendResult, Transport,
+    commit_delta::CommitAdmission,
+};
 use crate::global::event_program::LocalEventRow;
 use crate::{
     endpoint::carrier::OperationRegion,
-    global::typestate::{EventArmView, EventCommitMeta},
+    global::typestate::{EnabledEventCommit, EventAdmissionError, EventArmView, EventCommitMeta},
 };
 
 impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
@@ -41,25 +44,66 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
     pub(crate) fn event_enabled(
         &self,
         index: usize,
+        event: EventCommitMeta,
+        arms: &mut dyn FnMut(crate::global::const_dsl::ScopeId, EventArmView) -> Option<u8>,
+    ) -> Result<EnabledEventCommit, EventAdmissionError> {
+        let enabled = self.event_enabled_before_entry(index, event, arms)?;
+        self.admit_enabled_entry_views(index, event, enabled)
+    }
+
+    fn event_enabled_before_entry(
+        &self,
+        index: usize,
         mut event: EventCommitMeta,
         arms: &mut dyn FnMut(crate::global::const_dsl::ScopeId, EventArmView) -> Option<u8>,
-    ) -> Result<
-        crate::global::typestate::EnabledEventCommit,
-        crate::global::typestate::EventAdmissionError,
-    > {
+    ) -> Result<EnabledEventCommit, EventAdmissionError> {
         event.body_reentry = self
             .borrowed_reentry_scope(index)
             .unwrap_or_else(crate::global::const_dsl::ScopeId::none);
         let held = self.held;
         let actor = self.public_header.actor();
         let borrowed = |role| held.is_some_and(|views| views.contains(actor, role));
-        let enabled = self.progress.cursor.event_enabled_borrowing(
+        self.progress.cursor.event_enabled_borrowing(
             index,
             event,
             self.operation_borrow(&self.region.bounds(), &borrowed),
             arms,
-        )?;
-        self.admit_enabled_entry_views(index, event, enabled)
+        )
+    }
+
+    /// Admission for a send that can prepare a commit in this actor borrow.
+    /// Retain the checked entry scope until the commit planner consumes it.
+    pub(super) fn admit_send_event(
+        &self,
+        index: usize,
+        event: EventCommitMeta,
+        arms: &mut dyn FnMut(crate::global::const_dsl::ScopeId, EventArmView) -> Option<u8>,
+    ) -> Result<CommitAdmission, EventAdmissionError> {
+        let enabled = self.event_enabled_before_entry(index, event, arms)?;
+        self.check_event_commit_entry(Self::entry_row(event, enabled), enabled)
+            .map_err(|error| {
+                // A program without entry custody used to classify a failure
+                // at commit preparation, which exposes a phase invariant.
+                if self.entry_custody_admission_required() {
+                    error
+                } else {
+                    EventAdmissionError::Invariant
+                }
+            })
+    }
+
+    fn entry_custody_admission_required(&self) -> bool {
+        self.context.program.has_actor_bindings() || self.progress.cursor.has_borrow_epochs()
+    }
+
+    fn entry_row(event: EventCommitMeta, enabled: EnabledEventCommit) -> CommitEventRow {
+        CommitEventRow::new(
+            event.eff_index,
+            event.label,
+            event.origin,
+            CommitRow::new(event.scope, event.route_arm, event.lane),
+            enabled.progress_step(),
+        )
     }
 
     fn admit_enabled_entry_views(
@@ -73,19 +117,13 @@ impl<'r, T: Transport + 'r> OperationKernel<'_, 'r, T> {
     > {
         // Image validation proves that a nondelegated program has no entry
         // resources. With no borrow epochs either, this preflight cannot fail.
-        if !self.context.program.has_actor_bindings() && !self.progress.cursor.has_borrow_epochs() {
+        if !self.entry_custody_admission_required() {
             return Ok(enabled);
         }
         // An incoming/local preview may wait for an existing receipt. An
         // outgoing preview must already have its entry resources: borrowing
         // this branch cannot perform the earlier return needed by that send.
-        match self.preflight_roll_entry_views(Some(super::CommitEventRow::new(
-            event.eff_index,
-            event.label,
-            event.origin,
-            super::CommitRow::new(event.scope, event.route_arm, event.lane),
-            enabled.progress_step(),
-        ))) {
+        match self.preflight_roll_entry_views(Some(Self::entry_row(event, enabled))) {
             Ok(_) => {}
             Err(
                 crate::global::typestate::EventAdmissionError::OtherViewPending

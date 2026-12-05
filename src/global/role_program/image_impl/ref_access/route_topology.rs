@@ -299,21 +299,51 @@ impl RoleImageRef {
         lane: u8,
         start: usize,
     ) -> Option<usize> {
-        if start >= self.local_step_count() {
-            return None;
-        }
-        let prefix = (u32::from(view) << 24) | (u32::from(lane) << 16);
-        let low = self.view_lane_slot_at_or_after(view, lane, start);
-        if low == self.local_step_count() {
-            return None;
-        }
-        let step = self.view_lane_step_at(low);
-        (self.view_lane_step_key(step) >> 16 == prefix >> 16).then_some(step)
+        self.find_view_lane_step(view, lane, start, |_| core::ops::ControlFlow::Break(()))
     }
 
-    fn view_lane_slot_at_or_after(&self, view: u8, lane: u8, start: usize) -> usize {
-        let key = (u32::from(view) << 24) | (u32::from(lane) << 16) | start as u32;
-        let mut low = 0;
+    /// Continue at the next index slot for completed or nonlocal rows.
+    /// The inspector may continue at a strictly later local row. An excluded
+    /// arm can skip its entire source interval with one new bound.
+    pub(crate) fn find_view_lane_step(
+        &self,
+        view: u8,
+        lane: u8,
+        start: usize,
+        mut inspect: impl FnMut(usize) -> core::ops::ControlFlow<(), usize>,
+    ) -> Option<usize> {
+        let count = self.local_step_count();
+        if start >= count {
+            return None;
+        }
+        let prefix = (u32::from(view) << 8) | u32::from(lane);
+        let mut slot = self.view_lane_slot_at_or_after(prefix, start, 0);
+        while slot < count {
+            let step = self.view_lane_step_at(slot);
+            if self.view_lane_step_key(step) >> 16 != prefix {
+                break;
+            }
+            match inspect(step) {
+                core::ops::ControlFlow::Break(()) => return Some(step),
+                core::ops::ControlFlow::Continue(start) => {
+                    slot += 1;
+                    if start != step + 1 {
+                        if start <= step {
+                            crate::invariant();
+                        }
+                        if start >= count {
+                            break;
+                        }
+                        slot = self.view_lane_slot_at_or_after(prefix, start, slot);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn view_lane_slot_at_or_after(&self, prefix: u32, start: usize, mut low: usize) -> usize {
+        let key = (prefix << 16) | start as u32;
         let mut high = self.local_step_count();
         while low < high {
             let mid = low + (high - low) / 2;
@@ -330,12 +360,12 @@ impl RoleImageRef {
     /// checks the forward links against source scopes; no progress is stored.
     pub(crate) fn roll_offer_heads(&self, view: u8, lane: u8) -> impl Iterator<Item = usize> + '_ {
         let count = self.local_step_count();
+        let prefix = (u32::from(view) << 8) | u32::from(lane);
         let mut position = if self.columns.roll_scopes.len == 0 {
             count
         } else {
-            self.view_lane_slot_at_or_after(view, lane, 0)
+            self.view_lane_slot_at_or_after(prefix, 0, 0)
         };
-        let prefix = (u32::from(view) << 8) | u32::from(lane);
         let heads = self.columns.roll_offer_heads().start;
         core::iter::from_fn(move || {
             if position == count

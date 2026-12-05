@@ -60,14 +60,15 @@ where
                     )
             }
         };
-        let enabled = match self.event_enabled(
+        let admission = match self.admit_send_event(
             preview_idx,
             crate::global::typestate::EventCommitMeta::from(meta),
             &mut selected_arm,
         ) {
-            Ok(enabled) => enabled,
+            Ok(admission) => admission,
             Err(_) => return Err(SendError::PhaseInvariant),
         };
+        let enabled = admission.enabled();
         let current_route_scope = meta.route_scope;
         let current_route_arm = meta.selected_route_arm;
         let reentry_cursor = self
@@ -96,7 +97,7 @@ where
             enabled.progress_step(),
         )
         .with_lane_relocation(reentry_cursor);
-        let delta = match self.prepare_enabled_event_commit_delta(delta, enabled) {
+        let delta = match self.prepare_admitted_event_commit_delta(delta, admission) {
             Ok(delta) => delta,
             Err(CursorInvariantError::INVARIANT) => return Err(SendError::PhaseInvariant),
         };

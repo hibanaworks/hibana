@@ -83,9 +83,12 @@ pub(crate) const fn validate_parallel_endpoint_selectors<const E: usize>(
 ) -> bool {
     // Decode each event once, rather than decoding both sides of every pair.
     let mut outbound = [0u64; E];
+    let mut destinations = [[0u8; 2]; E];
     let mut event = 0;
     while event < eff_list.len() {
-        outbound[event] = EndpointSelector::outbound(eff_list.atom_at(event)).0;
+        let atom = eff_list.atom_at(event);
+        outbound[event] = EndpointSelector::outbound(atom).0;
+        destinations[event] = [atom.to, atom.lane];
         event += 1;
     }
     let sorted = sorted_selector_events(&outbound, eff_list.len());
@@ -103,6 +106,7 @@ pub(crate) const fn validate_parallel_endpoint_selectors<const E: usize>(
             };
             if parallel_endpoint_selector_conflicts(
                 &outbound,
+                &destinations,
                 &sorted,
                 eff_list.len(),
                 left_start,
@@ -146,7 +150,8 @@ pub(crate) const fn roll_reentry_endpoint_conflict<const E: usize>(
     let mut outbound = [0u64; E];
     let mut event = 0;
     while event < eff_list.len() {
-        outbound[event] = EndpointSelector::outbound(eff_list.atom_at(event)).0;
+        let atom = eff_list.atom_at(event);
+        outbound[event] = EndpointSelector::outbound(atom).0;
         event += 1;
     }
     let sorted = sorted_selector_events(&outbound, eff_list.len());
@@ -175,9 +180,7 @@ pub(crate) const fn roll_reentry_endpoint_conflict<const E: usize>(
                     }
                     while low < eff_list.len() && outbound[sorted[low]] == key {
                         let later = sorted[low];
-                        if later >= body_end
-                            && !matches!(paths.separation(head, later), Some(ScopeKind::Route))
-                        {
+                        if later >= body_end && paths.separation(head, later).is_none() {
                             return Some((head, later));
                         }
                         low += 1;
@@ -294,6 +297,7 @@ const fn sift_selector_heap<const E: usize>(
 
 const fn parallel_endpoint_selector_conflicts<const E: usize>(
     outbound: &[u64; E],
+    destinations: &[[u8; 2]; E],
     sorted: &[usize; E],
     len: usize,
     left_start: usize,
@@ -330,7 +334,14 @@ const fn parallel_endpoint_selector_conflicts<const E: usize>(
         while low < len && outbound[sorted[low]] == key {
             let event = sorted[low];
             if event >= right_start && event < right_end {
-                return true;
+                let [left_role, left_lane] = destinations[left];
+                let [right_role, right_lane] = destinations[event];
+                // Repeated contracts for the same logical destination can
+                // be used in disjoint borrowed lanes. The send preview must
+                // still refuse any unsplit view covering both occurrences.
+                if left_role != right_role || left_lane == right_lane {
+                    return true;
+                }
             }
             low += 1;
         }
@@ -594,6 +605,7 @@ mod pruning_tests {
     fn cached_parallel_selectors_match_pairwise_reference() {
         let mut events = EffList::<16>::new_partitioned(8, 0, 0);
         let mut outbound = [0u64; 16];
+        let mut destinations = [[0u8; 2]; 16];
         for (i, key) in outbound.iter_mut().enumerate().take(8) {
             let atom = eff::EffAtom {
                 from: (i % 2) as u8,
@@ -601,10 +613,11 @@ mod pruning_tests {
                 label: (i % 3) as u8,
                 payload: crate::eff::EventPayload::Wire(0),
                 origin: eff::EventOrigin::User,
-                lane: 0,
+                lane: (i % 4) as u8,
             };
             events.push_event_mut(atom);
             *key = EndpointSelector::outbound(atom).0;
+            destinations[i] = [atom.to, atom.lane];
         }
         for left_start in 0..10 {
             for left_end in 0..10 {
@@ -612,8 +625,10 @@ mod pruning_tests {
                     for right_end in 0..10 {
                         let expected = (left_start..left_end.min(events.len())).any(|left| {
                             (right_start..right_end.min(events.len())).any(|right| {
-                                EndpointSelector::outbound(events.atom_at(left))
-                                    .same(EndpointSelector::outbound(events.atom_at(right)))
+                                let a = events.atom_at(left);
+                                let b = events.atom_at(right);
+                                (EndpointSelector::outbound(a).same(EndpointSelector::outbound(b))
+                                    && (a.to != b.to || a.lane == b.lane))
                                     || inbound_selector_at(left)
                                         .unwrap()
                                         .same(inbound_selector_at(right).unwrap())
@@ -622,6 +637,7 @@ mod pruning_tests {
                         assert_eq!(
                             parallel_endpoint_selector_conflicts(
                                 &outbound,
+                                &destinations,
                                 &sorted_selector_events(&outbound, events.len()),
                                 events.len(),
                                 left_start,

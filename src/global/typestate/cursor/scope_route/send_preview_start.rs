@@ -24,27 +24,53 @@ impl EventCursor {
         })
     }
 
+    /// An ordinary send cannot choose between matching operations in sibling
+    /// parallel regions. A borrow excludes every row outside its source span.
+    pub(super) fn check_parallel_send_contract(
+        &self,
+        selector: MessageSelector,
+        candidates: core::ops::Range<usize>,
+        indexed: impl Iterator<Item = usize> + Clone,
+    ) -> Result<(), SendPreviewError> {
+        let program = self.program_ref();
+        if program.source_scope_count() == 0 {
+            return Ok(());
+        }
+        let matching = self.outbound_candidates(selector, indexed);
+        for row in matching.clone().filter(|row| candidates.contains(row)) {
+            let (effect, _) =
+                crate::invariant_some(self.machine().event_program().operation_at(row));
+            let start = effect.dense_ordinal();
+            if matching.clone().any(|other| {
+                if other == row {
+                    return false;
+                }
+                let (effect, _) =
+                    crate::invariant_some(self.machine().event_program().operation_at(other));
+                program.source_range_parallel_to_event(start, start + 1, effect.dense_ordinal())
+            }) {
+                return Err(SendPreviewError::Unavailable);
+            }
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     pub(super) fn send_preview_start_for_contract(
         &self,
         selector: MessageSelector,
-        source: Option<core::ops::Range<usize>>,
+        indexed: impl Iterator<Item = usize> + Clone,
         committed_arm_for_scope: &mut dyn FnMut(ScopeId) -> Option<u8>,
     ) -> Result<Option<usize>, SendPreviewError> {
-        let indexed = self
-            .machine()
-            .event_program()
-            .outbound_candidates(selector.role, selector.label);
         // Reuse one immutable lookup for scope checking and live admission.
         // Check membership before completion filtering or resolver callbacks.
-        if let Some(source) = &source
-            && !self.source_has_outbound_contract(selector, source.clone(), indexed.clone())
+        if selector.borrowed.fragment.is_some()
+            && !self.source_has_outbound_contract(selector, indexed.clone())
         {
             return Err(SendPreviewError::OutOfOrder);
         }
-        let source = source.unwrap_or(0..usize::MAX);
         let mut blocked = None;
-        for idx in self.outbound_candidates(selector, source.clone(), indexed.clone()) {
+        for idx in self.outbound_candidates(selector, indexed.clone()) {
             let event = crate::invariant_some(self.send_preview_outbound_event_at(idx));
             let preview_conflict = self.machine().event_conflict_for_index(idx);
             let mut arms = |scope, view| match view {
@@ -56,7 +82,9 @@ impl EventCursor {
                 ),
             };
             match self.event_enabled_borrowing(idx, event, selector.borrowed, &mut arms) {
-                Ok(_) => return Ok(Some(idx)),
+                Ok(_) => {
+                    return Ok(Some(idx));
+                }
                 Err(EventAdmissionError::OtherViewPending) => {
                     blocked = Some(SendPreviewError::OtherViewPending);
                 }
@@ -84,20 +112,18 @@ impl EventCursor {
         }
         if let Some(error) = blocked {
             Err(error)
-        } else if self.source_has_outbound_contract(selector, source.clone(), indexed.clone())
-            && self
-                .outbound_candidates(selector, source, indexed)
-                .all(|idx| {
-                    self.local_event_done(idx)
-                        || matches!(
-                            self.event_conflict_row_admission_with_preview(
-                                self.machine().event_conflict_for_index(idx),
-                                self.machine().event_conflict_for_index(idx),
-                                committed_arm_for_scope,
-                            ),
-                            super::ConflictAdmission::Excluded { .. }
-                        )
-                })
+        } else if self.source_has_outbound_contract(selector, indexed.clone())
+            && self.outbound_candidates(selector, indexed).all(|idx| {
+                self.local_event_done(idx)
+                    || matches!(
+                        self.event_conflict_row_admission_with_preview(
+                            self.machine().event_conflict_for_index(idx),
+                            self.machine().event_conflict_for_index(idx),
+                            committed_arm_for_scope,
+                        ),
+                        super::ConflictAdmission::Excluded { .. }
+                    )
+            })
         {
             // Reentry admission above found no enabled or independently waiting
             // occurrence. Every remaining row is completed or excluded by the

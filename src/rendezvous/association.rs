@@ -282,19 +282,23 @@ impl AssocTable {
 
     #[inline]
     pub(super) fn session_fault(&self, sid: SessionId) -> Option<SessionFaultKind> {
-        /* SAFETY: the scan is bounded by `assoc_slots` and reads packed state
-        only from slots belonging to the queried session. */
+        // Registration fills the first empty row, removal closes gaps, and
+        // storage replacement keeps the active prefix. Poisoning marks every
+        // active row for a session before returning. A faulted session cannot
+        // add a lane, so its first matching row determines the result.
+        /* SAFETY: bounded by `assoc_slots`. Read a session id only after
+        confirming that its row is live. */
         unsafe {
             let sids = self.entry_sids_ptr();
             let states = self.entry_states_ptr();
             let mut idx = 0usize;
             while idx < self.assoc_slots() {
                 let raw = *states.add(idx);
-                if Self::entry_count(raw) != 0
-                    && *sids.add(idx) == sid
-                    && let Some(kind) = Self::entry_fault(raw)
-                {
-                    return Some(kind);
+                if Self::entry_count(raw) == 0 {
+                    break;
+                }
+                if *sids.add(idx) == sid {
+                    return Self::entry_fault(raw);
                 }
                 idx += 1;
             }
