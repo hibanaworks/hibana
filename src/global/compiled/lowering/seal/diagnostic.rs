@@ -42,6 +42,18 @@ pub(crate) const fn projection_diagnostic<const E: usize>(
         return diagnostic;
     }
     let participants = participating_roles(eff_list);
+    let mut participant_count = 0;
+    let mut word = 0;
+    while word < participants.len() {
+        participant_count += participants[word].count_ones() as usize;
+        word += 1;
+    }
+    #[cfg(all(test, hibana_repo_tests))]
+    let mut work = RouteObserverWork {
+        census_event_visits: 0,
+        event_visits: 0,
+        word_visits: 0,
+    };
     let markers = eff_list.scope_markers();
     let mut marker_idx = 0;
     while marker_idx < markers.len() {
@@ -56,10 +68,12 @@ pub(crate) const fn projection_diagnostic<const E: usize>(
             } else {
                 validate_route_scope(
                     summary.compiled_program_role_count(),
-                    &participants,
                     eff_list,
                     markers,
                     marker_idx,
+                    participant_count,
+                    #[cfg(all(test, hibana_repo_tests))]
+                    &mut work,
                 )
                 .is_some()
             }
@@ -111,6 +125,23 @@ pub(crate) const fn projection_diagnostic<const E: usize>(
         marker_idx += 1;
     }
     diagnostic
+}
+
+// Preserve the diagnostic's existing role order and exact first witnesses.
+// Successful construction uses only its count; rejected sources still need
+// the complete membership bitmap for the unchanged diagnostic walk below.
+const fn participating_roles<const E: usize>(
+    eff_list: &EffList<E>,
+) -> [u8; PARTICIPATING_ROLE_BYTES] {
+    let mut roles = [0u8; PARTICIPATING_ROLE_BYTES];
+    let mut event = 0;
+    while event < eff_list.len() {
+        let atom = eff_list.atom_at(event);
+        roles[atom.from as usize / 8] |= 1u8 << (atom.from % 8);
+        roles[atom.to as usize / 8] |= 1u8 << (atom.to % 8);
+        event += 1;
+    }
+    roles
 }
 
 const fn first_role_event<const E: usize>(

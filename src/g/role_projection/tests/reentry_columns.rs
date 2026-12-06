@@ -7,7 +7,7 @@ fn certificate<const ROLE: u8, Steps: g::ProgramShape + LeanChoreo, const CAPACI
     name: &str,
 ) -> String {
     let () = g::ProgramProjection::<Steps, CAPACITY>::VALIDATION;
-    let image = &RoleProjection::<ROLE, Steps, CAPACITY>::IMAGE_REF;
+    let image = RoleProjection::<ROLE, Steps, CAPACITY>::IMAGE_REF;
     let rows = (0..usize::from(image.columns().roll_scopes.len))
         .map(|slot| {
             let row = image.roll_scope_row(slot).unwrap();
@@ -120,7 +120,7 @@ pub(super) fn export() {
         ));
     }
 
-    let image = &RoleProjection::<1, reentry::Steps, 16>::IMAGE_REF;
+    let image = RoleProjection::<1, reentry::Steps, 16>::IMAGE_REF;
     assert_eq!(image.local_step_count(), 6);
     let range = image.roll_scope_row(0).unwrap().event_row();
     assert_eq!((range.start(), range.end()), (0, 4));
@@ -198,7 +198,7 @@ pub(super) fn export() {
          (data.sourcePredecessors path event).all rollAfter.done)) = true := by\n  decide\n\n",
         bools(&before), bools(&after), bools(&ready),
     ));
-    let parallel = &RoleProjection::<1, ParallelTail, 32>::IMAGE_REF;
+    let parallel = RoleProjection::<1, ParallelTail, 32>::IMAGE_REF;
     assert_eq!(parallel.local_step_count(), 9);
     let mut parallel_done = Vec::new();
     let mut parallel_ready = Vec::new();

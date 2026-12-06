@@ -94,9 +94,9 @@ fn conditional_resource_admission_requires_a_known_local_holder() {
     use crate::global::typestate::EventAdmissionError;
 
     let images = [
-        (1, &RoleProjection::<1, Steps, 32>::IMAGE_REF),
-        (2, &RoleProjection::<2, Steps, 32>::IMAGE_REF),
-        (3, &RoleProjection::<3, Steps, 32>::IMAGE_REF),
+        (1, RoleProjection::<1, Steps, 32>::IMAGE_REF),
+        (2, RoleProjection::<2, Steps, 32>::IMAGE_REF),
+        (3, RoleProjection::<3, Steps, 32>::IMAGE_REF),
     ];
     let program = g::ProgramProjection::<Steps, 32>::PROGRAM_REF;
     let [reference, _] = program

@@ -44,7 +44,8 @@ fn source_marker_slots_keep_sparse_scope_kinds_distinct() {
         let scopes = ScopeFacts::new(&source);
         for role in [0, 1] {
             let role_rows = crate::global::role_program::RoleLocalRows::new(&source, role);
-            let mut cursor = DependencyCursor::new(&source, &scopes, LocalRows::Role(&role_rows));
+            let mut cursor =
+                DependencyCursor::new_verifying(&source, &scopes, LocalRows::Role(&role_rows));
             let dependencies: [_; 5] =
                 core::array::from_fn(|event| cursor.next(event, source.atom_at(event).lane, event));
             // Source: prefix; choice { par(left, right), other }; continuation.
@@ -261,7 +262,8 @@ fn sequential_prefix_is_retained_at_nested_forks_without_sibling_edges() {
 fn assert_cursor_matches_reference<const E: usize>(eff_list: &EffList<E>, role: u8) {
     let scopes = ScopeFacts::new(eff_list);
     let role_rows = crate::global::role_program::RoleLocalRows::new(eff_list, role);
-    let mut cursor = DependencyCursor::new(eff_list, &scopes, LocalRows::Role(&role_rows));
+    let mut cursor =
+        DependencyCursor::new_verifying(eff_list, &scopes, LocalRows::Role(&role_rows));
     let mut local_step = 0usize;
     let mut eff_idx = 0usize;
     while eff_idx < eff_list.len() {
@@ -301,7 +303,8 @@ fn reentrant_route_parallel_dependencies_preserve_source_order_in_each_alternati
             })
             .collect();
         let role_rows = crate::global::role_program::RoleLocalRows::new(effects, role);
-        let mut cursor = DependencyCursor::new(effects, &scopes, LocalRows::Role(&role_rows));
+        let mut cursor =
+            DependencyCursor::new_verifying(effects, &scopes, LocalRows::Role(&role_rows));
         for (target, &event) in rows.iter().enumerate() {
             let lane = effects.atom_at(event).lane;
             let actual = cursor.next(event, lane, target).to_dependency(rows.len());
@@ -362,4 +365,45 @@ fn joins_at_parallel_splits_do_not_contaminate_new_sibling_inputs() {
     for role in 0..=2 {
         assert_cursor_matches_reference(source.eff_list(), role);
     }
+}
+
+#[test]
+fn composition_lane_summaries_match_scans_with_empty_arms_and_word_boundaries() {
+    use crate::eff::{EffAtom, EventOrigin, EventPayload};
+    use crate::global::const_dsl::ReentryMark;
+    let mut walks = 0;
+    for lanes in [[0, 1, 63, 64, 127, 255], [255, 0, 255, 0, 128, 128], [0; 6]] {
+        for membership in 0u8..64 {
+            let mut source = EffList::<13>::new_partitioned(6, 7, 0);
+            for (event, lane) in lanes.into_iter().enumerate() {
+                source.push_event_mut(EffAtom {
+                    from: if membership & (1 << event) != 0 { 0 } else { 2 },
+                    to: 3,
+                    label: event as u8,
+                    lane,
+                    payload: EventPayload::Wire(0),
+                    origin: EventOrigin::User,
+                });
+            }
+            source.push_parallel_scope_mut(ScopeId::parallel(0), 1, 4, 5);
+            source.push_route_scope_mut(ScopeId::route(1), 1, 2, 4, ReentryMark::SinglePass);
+            let scopes = ScopeFacts::new(&source);
+            for role in [0, 2, 3] {
+                let role_rows = crate::global::role_program::RoleLocalRows::new(&source, role);
+                let rows = LocalRows::Role(&role_rows);
+                let mut cursor = DependencyCursor::new_verifying(&source, &scopes, rows);
+                let mut step = 0;
+                for event in 0..source.len() {
+                    for _ in 0..rows.count(&source, event) {
+                        // The repository-only join checker compares every updated
+                        // candidate lane with the independent original source scan.
+                        let _ = cursor.next(event, source.atom_at(event).lane, step);
+                        step += 1;
+                    }
+                }
+                walks += 1;
+            }
+        }
+    }
+    assert_eq!(walks, 576);
 }

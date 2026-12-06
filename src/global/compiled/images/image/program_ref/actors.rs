@@ -217,7 +217,10 @@ impl CompiledProgramRef {
             || (start <= first && boundary <= end)
     }
 
-    const fn source_route_bounds(&self, scope: ScopeId) -> Option<(usize, usize, usize)> {
+    pub(crate) const fn source_route_bounds(
+        &self,
+        scope: ScopeId,
+    ) -> Option<(usize, usize, usize)> {
         if !matches!(scope.kind(), Some(ScopeKind::Route)) {
             return None;
         }
@@ -359,7 +362,27 @@ impl CompiledProgramRef {
     /// Dedicated repetition links skip binary scopes. The image constructor
     /// checks the links and event heads once.
     pub(crate) fn source_roll_ancestors(&self, event: usize) -> impl Iterator<Item = ScopeId> + '_ {
-        let mut scope = self.source_roll_head(event);
+        self.source_roll_chain(self.source_roll_head(event))
+    }
+
+    /// Proper enclosing repetitions of an already identified source roll.
+    pub(crate) fn source_roll_parents(&self, child: ScopeId) -> impl Iterator<Item = ScopeId> + '_ {
+        let parent = if child.kind() == Some(ScopeKind::Roll) {
+            let slot = child.local_ordinal() as usize;
+            if slot < self.source_scopes as usize
+                && self.source_order.byte_at(slot * 9 + 8) == ScopeKind::Roll as u8
+            {
+                self.source_order_u16(slot * 9 + 6)
+            } else {
+                u16::MAX
+            }
+        } else {
+            u16::MAX
+        };
+        self.source_roll_chain(parent)
+    }
+
+    fn source_roll_chain(&self, mut scope: u16) -> impl Iterator<Item = ScopeId> + '_ {
         core::iter::from_fn(move || {
             if scope == u16::MAX {
                 return None;
@@ -804,11 +827,41 @@ impl CompiledProgramRef {
         None
     }
 
+    // First source occurrences are shared by all initial-resource checks.
+    // Atom validation already checked each immutable payload encoding.
+    const fn first_endpoint_occurrences(&self) -> [u16; 256] {
+        let mut first = [u16::MAX; 256];
+        let mut event = 0;
+        while event < self.columns.atom_count() {
+            if let Some(role) = self.event_endpoint(event)
+                && first[role as usize] == u16::MAX
+            {
+                first[role as usize] = event as u16;
+            }
+            event += 1;
+        }
+        first
+    }
+
+    #[cfg(all(test, hibana_repo_tests))]
+    const fn first_endpoint_occurrence_reference(&self, role: u8) -> u16 {
+        let mut event = 0;
+        while event < self.columns.atom_count() {
+            if let EventPayload::Endpoint(payload) = self.event_atom_at(event).payload
+                && payload == role
+            {
+                return event as u16;
+            }
+            event += 1;
+        }
+        u16::MAX
+    }
+
     pub(super) const fn validate_actor_rows(&self) {
         let Some(columns) = self.ownership_columns() else {
             let mut event = 0;
             while event < self.columns.atom_count() {
-                if matches!(self.event_atom_at(event).payload, EventPayload::Endpoint(_)) {
+                if self.event_endpoint(event).is_some() {
                     crate::invariant();
                 }
                 event += 1;
@@ -824,6 +877,11 @@ impl CompiledProgramRef {
         if initial_actors > 256 || decisions > u16::MAX as usize - 256 {
             crate::invariant();
         }
+        let first_transfers = if initial_actors == 0 {
+            [u16::MAX; 256]
+        } else {
+            self.first_endpoint_occurrences()
+        };
         let mut row = 0;
         let mut previous = None;
         while row < initial_actors {
@@ -839,19 +897,11 @@ impl CompiledProgramRef {
                 crate::invariant();
             }
             previous = Some(role);
-            let mut event = 0;
-            while event < self.columns.atom_count() {
-                if let EventPayload::Endpoint(payload) = self.event_atom_at(event).payload
-                    && payload == role
-                {
-                    break;
-                }
-                event += 1;
-            }
-            if event == self.columns.atom_count() {
+            let event = first_transfers[role as usize];
+            if event == u16::MAX {
                 crate::invariant();
             }
-            let Some([sender, _]) = self.actor_binding_at(event) else {
+            let Some([sender, _]) = self.actor_binding_at(event as usize) else {
                 crate::invariant();
             };
             if sender != actor as u16 {
@@ -863,7 +913,7 @@ impl CompiledProgramRef {
         let mut has_owned_payload = false;
         let mut event = 0;
         while event < self.columns.atom_count() {
-            if let EventPayload::Endpoint(role) = self.event_atom_at(event).payload {
+            if let Some(role) = self.event_endpoint(event) {
                 has_owned_payload = true;
                 if self.initial_actor_for(role).is_none() {
                     crate::invariant();

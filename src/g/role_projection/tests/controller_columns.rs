@@ -7,7 +7,7 @@ fn certificate<const ROLE: u8, Steps: g::ProgramShape + LeanChoreo, const CAPACI
     name: &str,
 ) -> String {
     let () = g::ProgramProjection::<Steps, CAPACITY>::VALIDATION;
-    let image = &RoleProjection::<ROLE, Steps, CAPACITY>::IMAGE_REF;
+    let image = RoleProjection::<ROLE, Steps, CAPACITY>::IMAGE_REF;
     let mut observations = Vec::new();
     if image.footprint().route_scope_count != 0 {
         with_cursor(image, |cursor| {
@@ -131,7 +131,7 @@ pub(super) fn export() {
              {name}Image.actorControllerCheck controllerConditionalSecondChoreo = false := by\n  decide\n\n",
         ));
     }
-    let image = &RoleProjection::<3, conditional_controller::Steps, 32>::IMAGE_REF;
+    let image = RoleProjection::<3, conditional_controller::Steps, 32>::IMAGE_REF;
     let slot = (0..image.footprint().route_scope_count)
         .find(|&slot| {
             image

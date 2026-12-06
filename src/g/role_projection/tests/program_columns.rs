@@ -89,7 +89,7 @@ fn certificate<Steps: g::ProgramShape + LeanChoreo, const CAPACITY: usize>(name:
     let scope_offset = prefix + if bindings.is_empty() { 0 } else { 4 };
     let choreo = Steps::lean_source();
     let image = descriptor_source(RoleDescriptorRef::from_resident(
-        &RoleProjection::<0, Steps, CAPACITY>::IMAGE_REF,
+        RoleProjection::<0, Steps, CAPACITY>::IMAGE_REF,
     ));
     let mut source = format!(
         "def {name}Header : List Nat := {header}\n\n\
@@ -185,7 +185,7 @@ fn actor_certificate<const ROLE: u8, Steps: g::ProgramShape + LeanChoreo, const 
 ) -> String {
     let () = g::ProgramProjection::<Steps, CAPACITY>::VALIDATION;
     let descriptor =
-        RoleDescriptorRef::from_resident(&RoleProjection::<ROLE, Steps, CAPACITY>::IMAGE_REF);
+        RoleDescriptorRef::from_resident(RoleProjection::<ROLE, Steps, CAPACITY>::IMAGE_REF);
     assert!(descriptor.local_len() > 0);
     let choreo = Steps::lean_source();
     let image = descriptor_source(descriptor);
@@ -323,7 +323,7 @@ fn export_program_columns_for_lean() {
     source.push_str(&actor_certificate::<1, routing::Steps, 32>(
         "nestedActorRoutes",
     ));
-    let routed = &RoleProjection::<1, routing::Steps, 32>::IMAGE_REF;
+    let routed = RoleProjection::<1, routing::Steps, 32>::IMAGE_REF;
     assert_eq!(routed.footprint().route_scope_count, 2);
     let root = routed.route_scope_by_slot(0).unwrap();
     for (name, raw) in [
@@ -351,8 +351,7 @@ fn export_program_columns_for_lean() {
          theorem cyclicRouteParentCommitColumnsRejected :\n  \
          cyclicRouteParentImage.routeCommitColumnsCoherent = false := by\n  decide\n\n",
     );
-    let nested =
-        RoleDescriptorRef::from_resident(&RoleProjection::<1, order::Steps, 16>::IMAGE_REF);
+    let nested = RoleDescriptorRef::from_resident(RoleProjection::<1, order::Steps, 16>::IMAGE_REF);
     assert_eq!(nested.local_len(), 5);
     let join_dependency = [
         nested.proof_byte_at(3 * ROLE_IMAGE_EVENT_STRIDE + 2),

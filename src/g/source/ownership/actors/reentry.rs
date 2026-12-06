@@ -30,6 +30,10 @@ mod kani;
 #[path = "reentry/tests.rs"]
 mod tests;
 
+#[cfg(all(test, hibana_repo_tests))]
+#[path = "reentry/entry_owners_tests.rs"]
+mod entry_owners_tests;
+
 #[cfg(hibana_profile)]
 pub(super) const fn conflict<const S: usize, const E: usize, const D: usize>(
     source: &Source<'_>,
@@ -112,6 +116,40 @@ struct Body<'a> {
     source: &'a Source<'a>,
     start: usize,
     key: EndpointKey,
+    entry_owners: &'a EntryOwners,
+}
+
+#[derive(Clone, Copy)]
+struct EntryOwner {
+    component: u16,
+    actor: u8,
+}
+
+// Scratch for one roll under its selected ancestors. A slot is only a cache:
+// full component/role equality is required, and a collision is a cache miss.
+// This does not add ownership facts or retain any protocol state.
+struct EntryOwners {
+    roles: [Option<EntryOwner>; ACTOR_COUNT],
+}
+
+impl EntryOwners {
+    const EMPTY: Self = Self {
+        roles: [None; ACTOR_COUNT],
+    };
+
+    const fn insert(&mut self, key: EndpointKey, actor: u8) {
+        self.roles[key.role as usize] = Some(EntryOwner {
+            component: key.component,
+            actor,
+        });
+    }
+
+    const fn get(&self, key: EndpointKey) -> Option<u8> {
+        match self.roles[key.role as usize] {
+            Some(entry) if entry.component == key.component => Some(entry.actor),
+            _ => None,
+        }
+    }
 }
 
 enum Transfer {
@@ -502,6 +540,64 @@ impl<const E: usize> Checker<'_, E> {
         }
     }
 
+    const fn entry_owner(
+        &self,
+        body: &Body<'_>,
+        key: EndpointKey,
+        path: &Context<'_>,
+    ) -> Result<u8, Scope> {
+        match body.entry_owners.get(key) {
+            Some(actor) => Ok(actor),
+            None => self.owner(key, body.start, path),
+        }
+    }
+
+    const fn reentry_key(
+        &self,
+        symbol: super::super::Symbol,
+        (start, end): (usize, usize),
+    ) -> bool {
+        let role = symbol.key.role as usize;
+        let first = self.transfer_offsets[role];
+        let stop = self.transfer_offsets[role + 1];
+        matches!(symbol.kind, EndpointKind::Delegated)
+            && first < stop
+            && self.transfer_events[stop - 1] as usize >= end
+            && self.uses_in(symbol.key, (start, end))
+    }
+
+    const fn collect_entry_owners(
+        &self,
+        interval: (usize, usize),
+        ancestors: &Context<'_>,
+    ) -> EntryOwners {
+        let mut owners = EntryOwners::EMPTY;
+        let mut index = 0;
+        while index < self.query.symbols.len() {
+            let Some(symbol) = self.query.symbols[index] else {
+                panic!("collected reentry resource");
+            };
+            if self.reentry_key(symbol, interval) {
+                // Production Checkers exist only after complete ownership
+                // validation. Every queried full key is collected, all initial
+                // owners are rooted, and the query returns an actor or a choice.
+                // A choice (or an unresolved fixture atom) is not a diagnostic
+                // here: leave it to the original demand-driven owner lookup.
+                if let Evaluation::Atom(Atom::Actor(actor)) = self.query.delegated_owner(
+                    At {
+                        key: symbol.key,
+                        cut: interval.0,
+                    },
+                    ancestors,
+                ) {
+                    owners.insert(symbol.key, actor);
+                }
+            }
+            index += 1;
+        }
+        owners
+    }
+
     #[cfg(any(kani, all(test, hibana_repo_tests)))]
     const fn present(
         source: &Source<'_>,
@@ -556,7 +652,7 @@ impl<const E: usize> Checker<'_, E> {
     ) -> Result<bool, Scope> {
         let owner = match owners.0 {
             Some(actor) => actor,
-            None => match self.owner(body.key, body.start, path) {
+            None => match self.entry_owner(body, body.key, path) {
                 Ok(actor) => {
                     owners.0 = Some(actor);
                     actor
@@ -946,7 +1042,21 @@ impl<const E: usize> Checker<'_, E> {
             witnesses[receiver as usize] = first as u16;
         }
         let mut event = first + 1;
+        // Every witness is first or structurally after first. A right arm
+        // excluded by first's source-order ancestors cannot extend any witness.
+        // These ancestor ranges are increasing and disjoint; skip each once.
+        let mut excluded = self.event_scopes[first].1;
         while event < last {
+            while excluded != 0 && event >= excluded as usize {
+                let (scope, _, parent) = self.scopes[excluded as usize];
+                if event < scope.stop as usize {
+                    event = scope.stop as usize;
+                }
+                excluded = parent;
+            }
+            if event >= last {
+                break;
+            }
             let pair = self.events[event];
             if let Ok(sender_actor) = pair.sender.resolve(self.decisions, path) {
                 let prior = witnesses[sender_actor as usize];
@@ -1013,7 +1123,7 @@ impl<const E: usize> Checker<'_, E> {
                 && self.uses_in(key, (body.start, floor))
             {
                 let result = self.guard_covers_departure(
-                    (body.start, key),
+                    (body, key),
                     (actor, owner),
                     (guard, departure),
                     &mut returned,
@@ -1036,7 +1146,7 @@ impl<const E: usize> Checker<'_, E> {
 
     const fn guard_covers_departure(
         &self,
-        (entry, key): (usize, EndpointKey),
+        (body, key): (&Body<'_>, EndpointKey),
         (actor, owner): (u8, u8),
         (guard, departure): (usize, usize),
         returned: &mut Option<Result<Option<usize>, Scope>>,
@@ -1053,7 +1163,7 @@ impl<const E: usize> Checker<'_, E> {
         if sender != actor || receiver == actor {
             return Ok(false);
         }
-        match self.owner(key, entry, path) {
+        match self.entry_owner(body, key, path) {
             Ok(holder) if holder == actor => (),
             Ok(_) => return Ok(false),
             Err(scope) => return Err(scope),
@@ -1927,6 +2037,15 @@ impl<const E: usize> Checker<'_, E> {
             Source::Roll(inner, _) => {
                 if start >= interval.0 {
                     let end = start + inner.event_count();
+                    // Every later path used for this roll only refines these
+                    // ancestors. A resolved owner remains the same under that
+                    // refinement; unknowns still use the original query. The
+                    // borrowed table is shared by all resources and guards in
+                    // this roll, not copied during selected_body recursion.
+                    let entry_owners = self.collect_entry_owners(
+                        (start, end),
+                        &Context::from_source_slots(selections),
+                    );
                     // Collection already contains each complete resource key once.
                     // Reentry checks quantify over those keys, not every ordinary
                     // message followed by another search for its first transfer.
@@ -1935,21 +2054,15 @@ impl<const E: usize> Checker<'_, E> {
                         let Some(symbol) = self.query.symbols[index] else {
                             panic!("collected reentry resource");
                         };
-                        let role = symbol.key.role as usize;
-                        let first = self.transfer_offsets[role];
-                        let stop = self.transfer_offsets[role + 1];
                         // Ownership validation equates both sides of this roll.
                         // A resource with no later transfer keeps that owner and
                         // has no departure for this reentry check to inspect.
-                        if matches!(symbol.kind, EndpointKind::Delegated)
-                            && first < stop
-                            && self.transfer_events[stop - 1] as usize >= end
-                            && self.uses_in(symbol.key, (start, end))
-                        {
+                        if self.reentry_key(symbol, (start, end)) {
                             let body = Body {
                                 source: inner,
                                 start,
                                 key: symbol.key,
+                                entry_owners: &entry_owners,
                             };
                             if !self.selected_body(
                                 &body,
@@ -1966,5 +2079,55 @@ impl<const E: usize> Checker<'_, E> {
                 self.nested(inner, start, selections, interval)
             }
         }
+    }
+
+    #[cfg(all(test, hibana_repo_tests))]
+    const fn known_causal_path_unpruned(
+        &self,
+        (first, last): (usize, usize),
+        (origin, receiver): (u8, Option<u8>),
+        (target, sender): (u8, Option<u8>),
+        path: &Context<'_>,
+    ) -> bool {
+        let mut witnesses = [u16::MAX; ACTOR_COUNT];
+        witnesses[origin as usize] = first as u16;
+        if let Some(receiver) = receiver {
+            witnesses[receiver as usize] = first as u16;
+        }
+        let mut event = first + 1;
+        while event < last {
+            let pair = self.events[event];
+            if let Ok(sender_actor) = pair.sender.resolve(self.decisions, path) {
+                let prior = witnesses[sender_actor as usize];
+                if prior != u16::MAX && self.before(prior as usize, event) {
+                    match self.excluded_until(self.event_scopes[event].0, event, path) {
+                        Ok(Some(end)) => {
+                            event = end;
+                            continue;
+                        }
+                        Err(scope) => {
+                            event = scope.stop as usize;
+                            continue;
+                        }
+                        Ok(None) => (),
+                    }
+                    if let Ok(receiver) = pair.receiver.resolve(self.decisions, path) {
+                        if (receiver == target
+                            || matches!(sender, Some(actor) if actor == receiver))
+                            && self.before(event, last)
+                        {
+                            return true;
+                        }
+                        // An already witnessed point remains valid. Keeping one
+                        // per actor is sufficient for this positive search.
+                        if witnesses[receiver as usize] == u16::MAX {
+                            witnesses[receiver as usize] = event as u16;
+                        }
+                    }
+                }
+            }
+            event += 1;
+        }
+        false
     }
 }

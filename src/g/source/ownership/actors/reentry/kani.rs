@@ -51,6 +51,7 @@ fn check_outgoing_return<const RETURNED: bool>() {
     assert_eq!(
         checker.temporary_departures(
             &Body {
+                entry_owners: &super::EntryOwners::EMPTY,
                 source: &body,
                 start: 0,
                 key
@@ -127,6 +128,7 @@ fn a_remote_origin_without_a_fresh_permit_is_rejected() {
     assert_eq!(
         Checker::wire_fixture(&WORK, &image, &wire_events::<2>(&WORK)).origins(
             &Body {
+                entry_owners: &super::EntryOwners::EMPTY,
                 source: &WORK,
                 start: 0,
                 key: RESOURCE
@@ -153,6 +155,7 @@ fn a_fresh_permit_authorizes_the_dependent_sender() {
     assert_eq!(
         Checker::wire_fixture(&PERMITTED, &image, &wire_events::<3>(&PERMITTED)).origins(
             &Body {
+                entry_owners: &super::EntryOwners::EMPTY,
                 source: &PERMITTED,
                 start: 0,
                 key: RESOURCE
@@ -185,6 +188,7 @@ fn a_parallel_permit_does_not_authorize_an_independently_enabled_send() {
         )
         .origins(
             &Body {
+                entry_owners: &super::EntryOwners::EMPTY,
                 source: &PARALLEL_PERMIT,
                 start: 0,
                 key: RESOURCE
@@ -209,6 +213,7 @@ fn parallel_reentry_checks_the_physical_participant_component() {
         )
         .origins(
             &Body {
+                entry_owners: &super::EntryOwners::EMPTY,
                 source: &PARALLEL_UNRELATED,
                 start: 0,
                 key: RESOURCE

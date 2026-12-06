@@ -259,7 +259,7 @@ fn source_order_rejects_a_missing_join_and_spurious_parallel_order() {
         .columns()
         .blob_len();
     const BYTES: [[u8; N]; 2] = {
-        let original = &RoleProjection::<1, Steps, 16>::IMAGE_REF;
+        let original = RoleProjection::<1, Steps, 16>::IMAGE_REF;
         let descriptor = RoleDescriptorRef::from_resident(original);
         let columns = original.columns();
         let mut bytes = [0; N];
@@ -312,7 +312,7 @@ fn source_order_rejects_a_missing_join_and_spurious_parallel_order() {
         [missing_join, extra_order]
     };
     const IMAGES: [RoleImageRef; 2] = {
-        let original = &RoleProjection::<1, Steps, 16>::IMAGE_REF;
+        let original = RoleProjection::<1, Steps, 16>::IMAGE_REF;
         [
             RoleImageRef::new(
                 original.program(),
@@ -330,7 +330,7 @@ fn source_order_rejects_a_missing_join_and_spurious_parallel_order() {
             ),
         ]
     };
-    let original = &RoleProjection::<1, Steps, 16>::IMAGE_REF;
+    let original = RoleProjection::<1, Steps, 16>::IMAGE_REF;
     assert!(crate::g::role_projection::source_order::check::<Steps, 16>(
         original
     ));
@@ -547,7 +547,7 @@ async fn a_conditional_handoff_keeps_the_receivers_prefix_when_the_local_send_is
 #[cfg(not(miri))]
 fn conditional_handoff_certificate() -> std::string::String {
     use crate::test_support::{lean_choreo::LeanChoreo, lean_descriptor::descriptor_source};
-    const BASE: &RoleImageRef = &RoleProjection::<0, ConditionalHandoff, 8>::IMAGE_REF;
+    const BASE: &RoleImageRef = RoleProjection::<0, ConditionalHandoff, 8>::IMAGE_REF;
     const N: usize = BASE.columns().blob_len();
     const BYTES: [[u8; N]; 2] = {
         let descriptor = RoleDescriptorRef::from_resident(BASE);

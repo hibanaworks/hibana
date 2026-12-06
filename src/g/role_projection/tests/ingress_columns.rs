@@ -6,7 +6,7 @@ use std::{format, fs, string::ToString, vec::Vec};
 pub(super) fn export() {
     type Steps = ingress::Steps;
     let () = g::ProgramProjection::<Steps, 16>::VALIDATION;
-    let image = &RoleProjection::<1, Steps, 16>::IMAGE_REF;
+    let image = RoleProjection::<1, Steps, 16>::IMAGE_REF;
     let descriptor = descriptor_source(RoleDescriptorRef::from_resident(image));
     let choreo = Steps::lean_source();
     let mut ready = Vec::new();

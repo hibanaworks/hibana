@@ -3,6 +3,9 @@
 use super::{RoleImageRef, invalid_resident_descriptor, validation::ValidationRows};
 use crate::global::compiled::images::{CompiledProgramRef, PROGRAM_IMAGE_ATOM_ONLY_EVENT_CAPACITY};
 
+#[cfg(all(test, hibana_repo_tests))]
+mod tests;
+
 /// A resource received by an actor with no possible outgoing handoff cannot
 /// return. Conditional senders conservatively prevent this conclusion. These
 /// are immutable source facts, not the live location of any Endpoint.
@@ -85,12 +88,18 @@ impl RoleImageRef {
             invalid_resident_descriptor();
         }
         let mut resources = [0u8; 32];
+        let mut resource_count = 0;
         let mut transfers = [0u16; PROGRAM_IMAGE_ATOM_ONLY_EVENT_CAPACITY];
         let mut transfer_count = 0;
         let mut event = 0;
         while owned && event < self.program.columns.atom_count() {
             if let Some(role) = self.program.event_endpoint(event) {
-                resources[role as usize / 8] |= 1 << (role % 8);
+                let byte = &mut resources[role as usize / 8];
+                let bit = 1 << (role % 8);
+                if *byte & bit == 0 {
+                    *byte |= bit;
+                    resource_count += 1;
+                }
                 transfers[transfer_count] = event as u16;
                 transfer_count += 1;
             }
@@ -179,10 +188,20 @@ impl RoleImageRef {
             if range.start() != expected {
                 invalid_resident_descriptor();
             }
+            // One resource already needs only one source walk. Keep that
+            // path free of the multi-resource collector's workspace.
+            let entries = if resource_count > 1 {
+                Some(self.source_entry_owners(rows, start, end, &resources, resource_count))
+            } else {
+                None
+            };
             let mut resource = 0;
             while resource <= self.program.facts.max_role as usize {
                 if resources[resource / 8] & (1 << (resource % 8)) != 0
-                    && let Some(owner) = self.source_entry_owner(rows, start, end, resource as u8)
+                    && let Some(owner) = match &entries {
+                        Some(entries) => entries[resource],
+                        None => self.source_entry_owner(rows, start, end, resource as u8),
+                    }
                 {
                     if expected >= range.end() {
                         invalid_resident_descriptor();
@@ -204,6 +223,65 @@ impl RoleImageRef {
         {
             invalid_resident_descriptor();
         }
+    }
+
+    const fn source_entry_owners<const E: usize>(
+        &self,
+        rows: &ValidationRows<E>,
+        start: usize,
+        end: usize,
+        resources: &[u8; 32],
+        mut remaining: usize,
+    ) -> [Option<u16>; 256] {
+        let mut owners = [None; 256];
+        let mut unseen = *resources;
+        let mut event = start;
+        while event < end && remaining != 0 {
+            let (from, to) = self.program.event_roles(event);
+            // A sender or payload occurrence takes precedence over a receiver
+            // occurrence at the same event, as in source_entry_owner.
+            let candidates = [Some(from), self.program.event_endpoint(event), Some(to)];
+            let mut bindings = [0; 2];
+            let mut directions = 0u8;
+            let mut prepared = false;
+            let mut candidate = 0;
+            while candidate < candidates.len() && remaining != 0 {
+                if let Some(resource) = candidates[candidate] {
+                    let resource = resource as usize;
+                    let bit = 1 << (resource % 8);
+                    let byte = &mut unseen[resource / 8];
+                    if *byte & bit != 0 {
+                        // A first occurrence without a local side also settles
+                        // the resource. A later acquisition is not its entry.
+                        *byte &= !bit;
+                        remaining -= 1;
+                        if !prepared {
+                            bindings = match self.program.actor_binding_at(event) {
+                                Some(bindings) => bindings,
+                                None => invalid_resident_descriptor(),
+                            };
+                            // ValidationRows already checked all facets and
+                            // source bounds independently of the producer.
+                            let mut local = rows.bound(event);
+                            let limit = rows.bound(event + 1);
+                            while local < limit {
+                                directions |= 1 << rows.directions[local] as u8;
+                                local += 1;
+                            }
+                            prepared = true;
+                        }
+                        let side = (candidate == 2) as usize;
+                        let direction = if from == to { 0 } else { side + 1 };
+                        if directions & (1 << direction) != 0 {
+                            owners[resource] = Some(bindings[side]);
+                        }
+                    }
+                }
+                candidate += 1;
+            }
+            event += 1;
+        }
+        owners
     }
 
     const fn source_entry_owner<const E: usize>(

@@ -1,18 +1,21 @@
 //! Const translation validation for the source and the emitted local guards.
 //! This reads immutable projection data; it adds no runtime progress state.
-use super::{ProgramProjection, ProgramShape};
+use super::{ActorProjection, ProgramProjection, ProgramShape};
 use crate::{
     g::{
         ProgramSourceData, ProgramSourceNode, SourceArm, SourceContext, SourcePayload, SourceScope,
         SourceSelection,
     },
     global::{
+        compiled::images::CompiledProgramRef,
         const_dsl::{ScopeId, ScopeKind},
         role_program::RoleImageRef,
         typestate::{LocalAction, LocalConflict, LocalDependency},
     },
 };
 
+#[cfg(all(test, hibana_repo_tests))]
+mod agreement_tests;
 mod presence;
 #[cfg(all(test, hibana_repo_tests))]
 mod reference;
@@ -22,8 +25,15 @@ mod kani;
 
 impl<Steps: ProgramShape, const E: usize> ProgramProjection<Steps, E> {
     const SOURCE_PRESENCE: SourcePresence<E> = SourcePresence::new(&Steps::SOURCE_NODE);
+
+    // This verdict concerns the shared program image, independently of the
+    // actor's local rows. It is evaluated once for this exact source/capacity.
+    const SOURCE_AGREEMENT: bool = program_matches_source::<Steps, E>(&Self::PROGRAM_REF);
 }
 
+// Keep the general validator for independently supplied images in its test
+// and profiling callers. Normal projection uses the canonical entry below.
+#[cfg(any(hibana_profile, all(test, hibana_repo_tests)))]
 pub(super) const fn check<Steps: ProgramShape, const E: usize>(image: &RoleImageRef) -> bool {
     let result = word_check::<Steps, E>(image);
     #[cfg(all(test, hibana_repo_tests))]
@@ -33,11 +43,58 @@ pub(super) const fn check<Steps: ProgramShape, const E: usize>(image: &RoleImage
     result
 }
 
-const fn word_check<Steps: ProgramShape, const E: usize>(image: &RoleImageRef) -> bool {
+/// Validate only the canonical image selected here. Its constructor passes the
+/// same `ProgramProjection<Steps, E>::PROGRAM_REF` through to the immutable
+/// `RoleImageRef::program` field, so this source verdict belongs to this image.
+/// Keeping this entry point argument-free prevents a foreign image from being
+/// checked using that cached verdict.
+pub(super) const fn check_canonical<const ACTOR: u8, Steps: ProgramShape, const E: usize>() -> bool
+{
+    let image = &ActorProjection::<ACTOR, Steps, E>::BUILT_IMAGE_REF;
+    let result = if ProgramProjection::<Steps, E>::SOURCE.actors().is_none() {
+        true
+    } else if !ProgramProjection::<Steps, E>::SOURCE_AGREEMENT {
+        false
+    } else {
+        word_order_check::<Steps, E>(image)
+    };
+    // The general checker compares this image's actual program and also runs
+    // the pairwise reference checker. Both remain independent of the cache.
+    #[cfg(all(test, hibana_repo_tests))]
+    if result != check::<Steps, E>(image) {
+        panic!("canonical and general source-order validation disagree");
+    }
+    result
+}
+
+const fn program_matches_source<Steps: ProgramShape, const E: usize>(
+    program: &CompiledProgramRef,
+) -> bool {
     let data = &ProgramProjection::<Steps, E>::SOURCE;
     if data.actors().is_none() {
         return true;
     }
+    SourceAgreement {
+        source: &Steps::SOURCE_NODE,
+        data,
+        program,
+    }
+    .check()
+}
+
+#[cfg(any(hibana_profile, all(test, hibana_repo_tests)))]
+const fn word_check<Steps: ProgramShape, const E: usize>(image: &RoleImageRef) -> bool {
+    if ProgramProjection::<Steps, E>::SOURCE.actors().is_none() {
+        return true;
+    }
+    if !program_matches_source::<Steps, E>(image.program()) {
+        return false;
+    }
+    word_order_check::<Steps, E>(image)
+}
+
+const fn word_order_check<Steps: ProgramShape, const E: usize>(image: &RoleImageRef) -> bool {
+    let data = &ProgramProjection::<Steps, E>::SOURCE;
     let mut check = SourceOrder {
         source: &Steps::SOURCE_NODE,
         data,
@@ -51,9 +108,6 @@ const fn word_check<Steps: ProgramShape, const E: usize>(image: &RoleImageRef) -
         source_rows: [0; E],
         guard_rows: [u16::MAX; E],
     };
-    if !check.same_source() {
-        return false;
-    }
     let row_count = image.local_step_count();
     if row_count > E * 2 {
         return false;
@@ -406,6 +460,139 @@ impl<const E: usize> LaneBits<E> {
     }
 }
 
+/// Translation validation for the shared immutable program. No actor-local
+/// image, row, dependency, or mutable execution state is part of this check.
+struct SourceAgreement<'a, const E: usize> {
+    source: &'a ProgramSourceNode,
+    data: &'a ProgramSourceData<E>,
+    program: &'a CompiledProgramRef,
+}
+
+impl<const E: usize> SourceAgreement<'_, E> {
+    const fn source_scope(&self, scope: ScopeId) -> SourceScope {
+        let Some((start, split, stop)) = self.program.source_scope_bounds(scope) else {
+            crate::invariant();
+        };
+        SourceScope {
+            start: start as u16,
+            split: split as u16,
+            stop: stop as u16,
+        }
+    }
+
+    const fn check(&self) -> bool {
+        let program = self.program;
+        let Some(actors) = self.data.actors() else {
+            crate::invariant()
+        };
+        if program.columns.atom_count() != self.source.event_count()
+            || program.actor_decision_count() != actors.decision_count()
+        {
+            return false;
+        }
+        let mut scope = 0;
+        if !self.same_source_tree(self.source, 0, &mut scope)
+            || scope != program.source_scope_count()
+        {
+            return false;
+        }
+        let mut index = 0;
+        while index < actors.decision_count() {
+            let Some((expected, refs)) = actors.decision(index) else {
+                crate::invariant()
+            };
+            let Some((scope, actual)) = program.actor_decision_at(index) else {
+                return false;
+            };
+            let coordinates = self.source_scope(scope);
+            if refs[0] != actual[0]
+                || refs[1] != actual[1]
+                || expected.start != coordinates.start
+                || expected.split != coordinates.split
+                || expected.stop != coordinates.stop
+            {
+                return false;
+            }
+            index += 1;
+        }
+        true
+    }
+
+    /// Compare every typed message and scope once. Scope kind and bounds
+    /// determine series/parallel order; source messages supply each row's
+    /// roles, payload and actor binding independently of local projection.
+    const fn same_source_tree(
+        &self,
+        source: &ProgramSourceNode,
+        start: usize,
+        next: &mut usize,
+    ) -> bool {
+        let kind = match source {
+            ProgramSourceNode::Send(expected) => {
+                let program = self.program;
+                let actual = program.event_atom_at(start);
+                if expected.from.component != 0
+                    || expected.to.component != 0
+                    || expected.from.role != actual.from
+                    || expected.to.role != actual.to
+                    || expected.label != actual.label
+                {
+                    return false;
+                }
+                match (expected.payload, actual.payload) {
+                    (SourcePayload::Wire { schema }, crate::eff::EventPayload::Wire(actual))
+                        if schema == actual => {}
+                    (SourcePayload::Endpoint(key), crate::eff::EventPayload::Endpoint(role))
+                        if key.component == 0 && key.role == role => {}
+                    _ => return false,
+                }
+                let Some(actors) = self.data.actors() else {
+                    crate::invariant()
+                };
+                return match (
+                    actors.event_references(start),
+                    program.actor_binding_at(start),
+                ) {
+                    (Some(expected), Some(actual)) => {
+                        expected[0] == actual[0] && expected[1] == actual[1]
+                    }
+                    _ => false,
+                };
+            }
+            ProgramSourceNode::Seq(left, right, _) => {
+                return self.same_source_tree(left, start, next)
+                    && self.same_source_tree(right, start + left.event_count(), next);
+            }
+            ProgramSourceNode::Par(..) => ScopeKind::Parallel,
+            ProgramSourceNode::Route { .. } => ScopeKind::Route,
+            ProgramSourceNode::Roll(..) => ScopeKind::Roll,
+        };
+        if *next >= ScopeId::LOCAL_CAPACITY as usize {
+            return false;
+        }
+        let scope = ScopeId::new(kind, *next as u16);
+        *next += 1;
+        let Some((first, split, stop)) = self.program.source_scope_bounds(scope) else {
+            return false;
+        };
+        if first != start || stop != start + source.event_count() {
+            return false;
+        }
+        match source {
+            ProgramSourceNode::Roll(body, _) => {
+                split == u16::MAX as usize && self.same_source_tree(body, start, next)
+            }
+            ProgramSourceNode::Par(left, right, _)
+            | ProgramSourceNode::Route { left, right, .. } => {
+                split == start + left.event_count()
+                    && self.same_source_tree(left, start, next)
+                    && self.same_source_tree(right, split, next)
+            }
+            ProgramSourceNode::Send(_) | ProgramSourceNode::Seq(..) => crate::invariant(),
+        }
+    }
+}
+
 struct SourceOrder<'a, const E: usize> {
     source: &'a ProgramSourceNode,
     data: &'a ProgramSourceData<E>,
@@ -570,116 +757,14 @@ impl<const E: usize> SourceOrder<'_, E> {
         }
     }
 
+    #[cfg(all(test, hibana_repo_tests))]
     const fn same_source(&self) -> bool {
-        let program = self.image.program();
-        let Some(actors) = self.data.actors() else {
-            crate::invariant()
-        };
-        if program.columns.atom_count() != self.source.event_count()
-            || program.actor_decision_count() != actors.decision_count()
-        {
-            return false;
+        SourceAgreement {
+            source: self.source,
+            data: self.data,
+            program: self.image.program(),
         }
-        let mut scope = 0;
-        if !self.same_source_tree(self.source, 0, &mut scope)
-            || scope != program.source_scope_count()
-        {
-            return false;
-        }
-        let mut index = 0;
-        while index < actors.decision_count() {
-            let Some((expected, refs)) = actors.decision(index) else {
-                crate::invariant()
-            };
-            let Some((scope, actual)) = program.actor_decision_at(index) else {
-                return false;
-            };
-            let coordinates = self.source_scope(scope);
-            if refs[0] != actual[0]
-                || refs[1] != actual[1]
-                || expected.start != coordinates.start
-                || expected.split != coordinates.split
-                || expected.stop != coordinates.stop
-            {
-                return false;
-            }
-            index += 1;
-        }
-        true
-    }
-
-    /// Compare every typed message and scope once. Scope kind and bounds
-    /// determine series/parallel order; source messages supply each row's
-    /// roles, payload and actor binding independently of local projection.
-    const fn same_source_tree(
-        &self,
-        source: &ProgramSourceNode,
-        start: usize,
-        next: &mut usize,
-    ) -> bool {
-        let kind = match source {
-            ProgramSourceNode::Send(expected) => {
-                let program = self.image.program();
-                let actual = program.event_atom_at(start);
-                if expected.from.component != 0
-                    || expected.to.component != 0
-                    || expected.from.role != actual.from
-                    || expected.to.role != actual.to
-                    || expected.label != actual.label
-                {
-                    return false;
-                }
-                match (expected.payload, actual.payload) {
-                    (SourcePayload::Wire { schema }, crate::eff::EventPayload::Wire(actual))
-                        if schema == actual => {}
-                    (SourcePayload::Endpoint(key), crate::eff::EventPayload::Endpoint(role))
-                        if key.component == 0 && key.role == role => {}
-                    _ => return false,
-                }
-                let Some(actors) = self.data.actors() else {
-                    crate::invariant()
-                };
-                return match (
-                    actors.event_references(start),
-                    program.actor_binding_at(start),
-                ) {
-                    (Some(expected), Some(actual)) => {
-                        expected[0] == actual[0] && expected[1] == actual[1]
-                    }
-                    _ => false,
-                };
-            }
-            ProgramSourceNode::Seq(left, right, _) => {
-                return self.same_source_tree(left, start, next)
-                    && self.same_source_tree(right, start + left.event_count(), next);
-            }
-            ProgramSourceNode::Par(..) => ScopeKind::Parallel,
-            ProgramSourceNode::Route { .. } => ScopeKind::Route,
-            ProgramSourceNode::Roll(..) => ScopeKind::Roll,
-        };
-        if *next >= ScopeId::LOCAL_CAPACITY as usize {
-            return false;
-        }
-        let scope = ScopeId::new(kind, *next as u16);
-        *next += 1;
-        let Some((first, split, stop)) = self.image.program().source_scope_bounds(scope) else {
-            return false;
-        };
-        if first != start || stop != start + source.event_count() {
-            return false;
-        }
-        match source {
-            ProgramSourceNode::Roll(body, _) => {
-                split == u16::MAX as usize && self.same_source_tree(body, start, next)
-            }
-            ProgramSourceNode::Par(left, right, _)
-            | ProgramSourceNode::Route { left, right, .. } => {
-                split == start + left.event_count()
-                    && self.same_source_tree(left, start, next)
-                    && self.same_source_tree(right, split, next)
-            }
-            ProgramSourceNode::Send(_) | ProgramSourceNode::Seq(..) => crate::invariant(),
-        }
+        .check()
     }
 
     const fn operation(&self, row: usize) -> LocalAction {

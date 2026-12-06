@@ -49,7 +49,7 @@ fn controls(rows: &'static RoleImageRef, raw_scope: u16) -> bool {
 fn initial_resource_issuance_cannot_confer_later_route_control() {
     let raw_scope: u16 = kani::any();
     assert!(!controls(
-        &RoleProjection::<2, Steps, 32>::IMAGE_REF,
+        RoleProjection::<2, Steps, 32>::IMAGE_REF,
         raw_scope
     ));
 }
@@ -59,7 +59,7 @@ fn initial_resource_issuance_cannot_confer_later_route_control() {
 fn received_controller_view_has_only_its_projected_route() {
     let raw_scope: u16 = kani::any();
     assert_eq!(
-        controls(&RoleProjection::<1, Steps, 32>::IMAGE_REF, raw_scope),
+        controls(RoleProjection::<1, Steps, 32>::IMAGE_REF, raw_scope),
         raw_scope == ScopeId::route(0).raw()
     );
 }
@@ -68,7 +68,7 @@ fn received_controller_view_has_only_its_projected_route() {
 #[kani::unwind(10)]
 fn cached_parallel_lane_membership_is_exact_for_every_probe_lane() {
     type Parallel = g::Par<g::Send<0, 1, g::Msg<1, ()>>, g::Send<1, 0, g::Msg<2, ()>>>;
-    let rows = &RoleProjection::<0, Parallel, 8>::IMAGE_REF;
+    let rows = RoleProjection::<0, Parallel, 8>::IMAGE_REF;
     let lane: u16 = kani::any();
     let left = rows.parallel_borrow_mask(0, 0, 1).unwrap();
     let right = rows.parallel_borrow_mask(0, 1, 2).unwrap();

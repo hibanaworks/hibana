@@ -148,6 +148,7 @@ fn merged_branch_summaries_match_explicit_paths_and_preserve_dependency_closure(
         let source = pair(&choice, &tail, shape);
         let messages = wire_events::<3>(&source);
         let body = Body {
+            entry_owners: &super::EntryOwners::EMPTY,
             source: &source,
             start: 0,
             key,
@@ -506,6 +507,7 @@ fn only_a_resource_used_by_the_return_can_obstruct_a_fresh_visit() {
                 assert_eq!(
                     checker.temporary_departures(
                         &Body {
+                            entry_owners: &super::EntryOwners::EMPTY,
                             source: &body,
                             start: 0,
                             key: resource
@@ -551,6 +553,7 @@ fn both_arms_check_only_their_outgoing_seeds() {
         stop: 2,
     };
     let body = Body {
+        entry_owners: &super::EntryOwners::EMPTY,
         source: &body,
         start: 0,
         key: resource,
@@ -629,6 +632,7 @@ fn refining_a_later_departure_reuses_the_empty_prefix() {
         stop: 9,
     };
     let body = Body {
+        entry_owners: &super::EntryOwners::EMPTY,
         source: &body,
         start: 0,
         key: resource,
@@ -952,6 +956,7 @@ fn a_proven_permanent_guard_does_not_wait_for_optional_guards_or_returns() {
     assert_eq!(
         checker.guarded_departures(
             &Body {
+                entry_owners: &super::EntryOwners::EMPTY,
                 source: &body,
                 start: 0,
                 key: key(10),
@@ -1006,6 +1011,7 @@ fn indexed_branch_exploration_preserves_given_choices_and_checks_both_unknown_ar
         ),
     );
     let body = Body {
+        entry_owners: &super::EntryOwners::EMPTY,
         source: &choice,
         start: 1,
         key,
@@ -1237,6 +1243,7 @@ fn a_parallel_receiver_that_holds_the_resource_couples_its_remote_origin() {
         assert_eq!(
             Checker::wire_fixture(&body, &image, &wire_events::<2>(&body)).origins(
                 &Body {
+                    entry_owners: &super::EntryOwners::EMPTY,
                     source: &body,
                     start: 0,
                     key
@@ -1287,6 +1294,7 @@ fn participant_coupling_is_transitive_and_does_not_supply_causal_permission() {
             assert_eq!(
                 Checker::wire_fixture(&body, &image, &wire_events::<3>(&body)).origins(
                     &Body {
+                        entry_owners: &super::EntryOwners::EMPTY,
                         source: &body,
                         start: 0,
                         key
@@ -1345,6 +1353,7 @@ fn an_empty_outgoing_seed_set_still_checks_the_resource_return() {
         assert_eq!(
             checker.temporary_departures(
                 &Body {
+                    entry_owners: &super::EntryOwners::EMPTY,
                     source: &body,
                     start: 0,
                     key
@@ -1622,6 +1631,7 @@ fn every_small_restoring_trace_matches_the_explicit_departure_check() {
             ),
         );
         let body = Body {
+            entry_owners: &super::EntryOwners::EMPTY,
             source: &body,
             start: 0,
             key,
@@ -1689,6 +1699,7 @@ fn a_different_component_with_the_same_role_still_needs_fresh_permission() {
         ),
     );
     let body = Body {
+        entry_owners: &super::EntryOwners::EMPTY,
         source: &body,
         start: 0,
         key,
@@ -1806,6 +1817,34 @@ fn bounded_closure_matches_all_prior_action_edges_across_mixed_shapes() {
                                 }
                                 for first_side in 0..2 {
                                     for second_side in 0..2 {
+                                        let origin =
+                                            checker.side(first, first_side, &path).unwrap();
+                                        let target =
+                                            checker.side(second, second_side, &path).unwrap();
+                                        let receiver = if first_side == 0 {
+                                            Some(checker.side(first, 1, &path).unwrap())
+                                        } else {
+                                            None
+                                        };
+                                        let sender = if second_side == 1 {
+                                            Some(checker.side(second, 0, &path).unwrap())
+                                        } else {
+                                            None
+                                        };
+                                        assert_eq!(
+                                            checker.known_causal_path(
+                                                (first, second),
+                                                (origin, receiver),
+                                                (target, sender),
+                                                &path
+                                            ),
+                                            checker.known_causal_path_unpruned(
+                                                (first, second),
+                                                (origin, receiver),
+                                                (target, sender),
+                                                &path
+                                            )
+                                        );
                                         let expected =
                                             if first == second && first_side >= second_side {
                                                 false
@@ -1897,6 +1936,7 @@ fn bounded_closure_matches_all_prior_action_edges_across_mixed_shapes() {
                                         assert_eq!(
                                             checker.permitted_origins(
                                                 &Body {
+                                                    entry_owners: &super::EntryOwners::EMPTY,
                                                     source: &root,
                                                     start: 0,
                                                     key
@@ -1919,4 +1959,129 @@ fn bounded_closure_matches_all_prior_action_edges_across_mixed_shapes() {
         }
     }
     assert_eq!(comparisons, 460_800);
+}
+
+#[test]
+fn origin_pruning_keeps_partial_context_jumps_and_boundary_targets_exact() {
+    let key = EndpointKey {
+        component: 0,
+        role: 0,
+    };
+    let leaves = core::array::from_fn::<_, 8, _>(|index| {
+        Source::Send(Message {
+            from: key,
+            to: key,
+            label: index as u8,
+            payload: Payload::Wire { schema: 0 },
+        })
+    });
+    let prefix = Source::seq(&leaves[0], &leaves[1]);
+    let first_fork = Source::par(&prefix, &leaves[2]);
+    let second_fork = Source::par(&first_fork, &leaves[3]);
+    let third_fork = Source::par(&second_fork, &leaves[4]);
+    let branch = Source::route(&third_fork, &leaves[5], None);
+    let suffix = Source::seq(&leaves[6], &leaves[7]);
+    let source = Source::seq(&branch, &suffix);
+    let branch_scope = Scope {
+        start: 0,
+        split: 5,
+        stop: 6,
+    };
+    let actor_scope = Scope {
+        start: 10,
+        split: 11,
+        stop: 12,
+    };
+    let decisions = [(actor_scope, [1, 255]), (actor_scope, [0, 4])];
+    let mut compared = 0;
+    for conditional in [false, true] {
+        let bindings = [
+            [255, 0],
+            [0, if conditional { 256 } else { 1 }],
+            [1, 2],
+            [2, 3],
+            [3, 4],
+            [4, 5],
+            [if conditional { 257 } else { 0 }, 6],
+            [6, 255],
+        ];
+        let image = ActorImage::<8, 2>::causal_fixture(&bindings, &decisions);
+        let messages = wire_events::<8>(&source);
+        let checker = Checker::wire_fixture(&source, &image, &messages);
+        let mut chain = checker.event_scopes[0].1;
+        let mut intervals = std::vec::Vec::new();
+        while chain != 0 {
+            let (scope, _, parent) = checker.scopes[chain as usize];
+            intervals.push((scope.split, scope.stop));
+            chain = parent;
+        }
+        assert_eq!(intervals, [(2, 3), (3, 4), (4, 5), (5, 6)]);
+        assert!(checker.before(0, 1));
+        // The old helper reaches event 1 then an unknown-route jump passes
+        // all four pending intervals. Its caller would instead send unknown
+        // origin presence through the general causally_before fallback.
+        assert_eq!(
+            checker.excluded_until(checker.event_scopes[1].0, 1, &Context::new(&[])),
+            Err(branch_scope),
+        );
+        for branch_arm in [None, Some(Arm::Left), Some(Arm::Right)] {
+            for actor_arm in [None, Some(Arm::Left), Some(Arm::Right)] {
+                let mut selected = std::vec::Vec::new();
+                if let Some(arm) = branch_arm {
+                    selected.push(Selection {
+                        scope: branch_scope,
+                        arm,
+                    });
+                }
+                if let Some(arm) = actor_arm {
+                    selected.push(Selection {
+                        scope: actor_scope,
+                        arm,
+                    });
+                }
+                let path = Context::new(&selected);
+                for last in 1..8 {
+                    for first_side in 0..2 {
+                        for last_side in 0..2 {
+                            let (Ok(origin), Ok(target)) = (
+                                checker.side(0, first_side, &path),
+                                checker.side(last, last_side, &path),
+                            ) else {
+                                continue;
+                            };
+                            let receiver = if first_side == 0 {
+                                checker.side(0, 1, &path).ok()
+                            } else {
+                                None
+                            };
+                            let sender = if last_side == 1 {
+                                checker.side(last, 0, &path).ok()
+                            } else {
+                                None
+                            };
+                            assert_eq!(
+                                checker.known_causal_path(
+                                    (0, last),
+                                    (origin, receiver),
+                                    (target, sender),
+                                    &path
+                                ),
+                                checker.known_causal_path_unpruned(
+                                    (0, last),
+                                    (origin, receiver),
+                                    (target, sender),
+                                    &path
+                                ),
+                                "conditional={conditional} branch={branch_arm:?} actors={actor_arm:?} sides={first_side}/{last_side} last={last}",
+                            );
+                            compared += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Targets 2..=5 are inside excluded arms; 6 and 7 resume after the
+    // chain. Actor 255 and unresolved/resolved references 256/257 appear.
+    assert_eq!(compared, 492);
 }

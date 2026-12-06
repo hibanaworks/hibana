@@ -6,6 +6,10 @@ use super::super::{
 };
 use crate::global::{role_program::PackedLaneRange, typestate::LocalConflict};
 
+#[path = "navigation/preview_metadata.rs"]
+mod preview_metadata;
+use preview_metadata::PreviewConflictQuery;
+
 #[cfg(all(test, hibana_repo_tests))]
 #[path = "navigation/tests.rs"]
 mod tests;
@@ -397,10 +401,47 @@ impl EventCursor {
         preview_conflict: PackedEventConflict,
         selected_arm_for_scope: &mut dyn FnMut(ScopeId) -> Option<u8>,
     ) -> super::ConflictAdmission {
-        self.admission_from_route_guards(conflict, |scope| {
-            selected_arm_for_scope(scope)
-                .or_else(|| self.preview_conflict_arm(preview_conflict, scope))
-        })
+        // Preserve callback order and short circuiting. Only the immutable
+        // preview descriptor is reused, never live choices or admission.
+        let mut preview = PreviewConflictQuery::new(self, preview_conflict);
+        #[cfg(all(test, any(hibana_repo_tests, hibana_generated_protocols)))]
+        let mut answers = std::vec::Vec::new();
+        let actual = self.admission_from_route_guards(conflict, |scope| {
+            let selected = selected_arm_for_scope(scope);
+            #[cfg(all(test, any(hibana_repo_tests, hibana_generated_protocols)))]
+            answers.push((scope, selected));
+            selected.or_else(|| preview.arm_for(scope))
+        });
+        #[cfg(all(test, any(hibana_repo_tests, hibana_generated_protocols)))]
+        {
+            // Replay immutable queries with captured answers, never invoke a
+            // stateful selected callback twice. This also checks actual
+            // Endpoint query cuts, including which guard short-circuited.
+            let mut next = 0;
+            let expected = self.admission_from_route_guards(conflict, |scope| {
+                let (observed, selected) = answers[next];
+                assert_eq!(scope, observed);
+                next += 1;
+                selected.or_else(|| self.preview_conflict_arm(preview_conflict, scope))
+            });
+            assert_eq!(next, answers.len());
+            use super::ConflictAdmission::{Allowed, Excluded, Invalid};
+            assert!(match (&actual, &expected) {
+                (Allowed, Allowed) | (Invalid, Invalid) => true,
+                (
+                    Excluded {
+                        scope: left,
+                        arm: a,
+                    },
+                    Excluded {
+                        scope: right,
+                        arm: b,
+                    },
+                ) => left == right && a == b,
+                _ => false,
+            });
+        }
+        actual
     }
 
     #[inline(never)]

@@ -7,8 +7,8 @@
 //! ordering still belong to the projected local control/dependency facts.
 
 use super::{
-    ActorPair, Arm, At, Atom, Context, Error, ErrorKind, Evaluation, Owner, Query, Scope, Scratch,
-    Selection, Source, error,
+    ActorPair, Arm, At, Atom, Context, EndpointKind, Error, ErrorKind, Evaluation, Owner, Payload,
+    Query, Scope, Scratch, Selection, Source, error,
 };
 
 #[path = "actors/knowledge.rs"]
@@ -351,9 +351,9 @@ impl<const E: usize, const D: usize> ActorImage<E, D> {
         &mut self,
         ownership @ (query, scratch): (&Query<'_>, &Scratch<S, E>),
         at: At,
-        context: &Context<'_>,
+        path: &mut [Option<Arm>; E],
     ) -> Result<ActorRef, Error> {
-        let scope = match query.owner(at, context) {
+        let scope = match query.owner(at, &Context::from_source_slots(path)) {
             Evaluation::Atom(Atom::Actor(actor)) => return Ok(ActorRef::actor(actor)),
             Evaluation::Atom(Atom::Initial(key)) => {
                 let Some(index) = scratch.index(key) else {
@@ -366,92 +366,111 @@ impl<const E: usize, const D: usize> ActorImage<E, D> {
             }
             Evaluation::Choice(scope) => scope,
         };
-        let left_context = context.select(Selection {
-            scope,
-            arm: Arm::Left,
-        });
-        let left = match self.lower_actor(ownership, at, &left_context) {
-            Ok(reference) => reference,
-            Err(error) => return Err(error),
+        // The query returns a canonical source route with no selected arm.
+        // Refine that slot for the two recursive queries, then restore it.
+        let split = scope.split as usize;
+        assert!(path[split].is_none());
+        path[split] = Some(Arm::Left);
+        let result = match self.lower_actor(ownership, at, path) {
+            Ok(left) => {
+                path[split] = Some(Arm::Right);
+                match self.lower_actor(ownership, at, path) {
+                    Ok(right) => self.choice(scope, left, right),
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
         };
-        let right_context = context.select(Selection {
-            scope,
-            arm: Arm::Right,
-        });
-        let right = match self.lower_actor(ownership, at, &right_context) {
-            Ok(reference) => reference,
-            Err(error) => return Err(error),
-        };
-        self.choice(scope, left, right)
+        path[split] = None;
+        result
     }
 
     const fn emit<const S: usize>(
         &mut self,
         source: &Source<'_>,
-        ownership: (&Query<'_>, &Scratch<S, E>),
+        ownership @ (_, scratch): (&Query<'_>, &Scratch<S, E>),
         cut: usize,
-        path: &mut [Option<Selection>; E],
+        path: &mut [Option<Arm>; E],
+        known: &mut [Option<u8>; S],
     ) -> Result<(), Error> {
         match source {
             Source::Send(message) => {
                 if cut >= E {
                     return Err(error(ErrorKind::Capacity, None));
                 }
-                let context = Context::from_index(path);
-                let sender = match self.lower_actor(
-                    ownership,
-                    At {
-                        key: message.from,
-                        cut,
-                    },
-                    &context,
-                ) {
-                    Ok(actor) => actor,
-                    Err(error) => return Err(error),
-                };
-                let receiver = match self.lower_actor(
-                    ownership,
-                    At {
-                        key: message.to,
-                        cut,
-                    },
-                    &context,
-                ) {
-                    Ok(actor) => actor,
-                    Err(error) => return Err(error),
-                };
+                let endpoints = [message.from, message.to];
+                let mut actors = [ActorRef::actor(0); 2];
+                let mut side = 0;
+                while side < 2 {
+                    let key = endpoints[side];
+                    let Some(index) = scratch.index(key) else {
+                        panic!("collected endpoint symbol");
+                    };
+                    actors[side] = match known[index] {
+                        Some(actor) => ActorRef::actor(actor),
+                        None => match self.lower_actor(ownership, At { key, cut }, path) {
+                            Ok(actor) => actor,
+                            Err(error) => return Err(error),
+                        },
+                    };
+                    side += 1;
+                }
+                let [sender, receiver] = actors;
                 self.events[cut] = ActorPair { sender, receiver };
+                if let Payload::Endpoint(key) = message.payload {
+                    let Some(index) = scratch.index(key) else {
+                        panic!("collected endpoint symbol");
+                    };
+                    known[index] = if receiver.0 < ActorRef::NODE_BASE as u16 {
+                        Some(receiver.0 as u8)
+                    } else {
+                        None
+                    };
+                }
                 Ok(())
             }
             Source::Seq(left, right, _) | Source::Par(left, right, _) => {
-                if let Err(error) = self.emit(left, ownership, cut, path) {
+                // Validated parallel branches cannot use a role transferred
+                // by their sibling, so its binding facts can be carried through.
+                if let Err(error) = self.emit(left, ownership, cut, path, known) {
                     return Err(error);
                 }
-                self.emit(right, ownership, cut + left.event_count(), path)
+                self.emit(right, ownership, cut + left.event_count(), path, known)
             }
             Source::Route { left, right, .. } => {
                 let split = cut + left.event_count();
-                let scope = Scope {
-                    start: cut as u16,
-                    split: split as u16,
-                    stop: (split + right.event_count()) as u16,
-                };
-                path[split] = Some(Selection {
-                    scope,
-                    arm: Arm::Left,
-                });
-                let mut result = self.emit(left, ownership, cut, path);
-                if result.is_ok() {
-                    path[split] = Some(Selection {
-                        scope,
-                        arm: Arm::Right,
-                    });
-                    result = self.emit(right, ownership, split, path);
+                let entry = *known;
+                path[split] = Some(Arm::Left);
+                let left_result = self.emit(left, ownership, cut, path, known);
+                if let Err(error) = left_result {
+                    path[split] = None;
+                    return Err(error);
                 }
+                let left_owners = *known;
+                *known = entry;
+                path[split] = Some(Arm::Right);
+                let right_result = self.emit(right, ownership, split, path, known);
                 path[split] = None;
+                if let Err(error) = right_result {
+                    return Err(error);
+                }
+                let mut index = 0;
+                while index < scratch.symbol_len {
+                    known[index] = match (left_owners[index], known[index]) {
+                        (Some(left), Some(right)) if left == right => Some(left),
+                        _ => None,
+                    };
+                    index += 1;
+                }
+                Ok(())
+            }
+            Source::Roll(body, _) => {
+                // Validation proves that every visit restores each entry owner.
+                let entry = *known;
+                let result = self.emit(body, ownership, cut, path, known);
+                *known = entry;
                 result
             }
-            Source::Roll(body, _) => self.emit(body, ownership, cut, path),
         }
     }
 
@@ -462,8 +481,22 @@ impl<const E: usize, const D: usize> ActorImage<E, D> {
         source: &Source<'_>,
         scratch: &Scratch<S, E>,
     ) -> Result<(), Error> {
+        // Propagate unconditional bindings directly. Only conditional owners
+        // require source-prefix queries and a decision in the emitted image.
+        let mut known = [None; S];
+        let mut index = 0;
+        while index < scratch.symbol_len {
+            let Some(symbol) = scratch.symbols[index] else {
+                panic!("collected endpoint symbol");
+            };
+            known[index] = match symbol.kind {
+                EndpointKind::Control => Some(symbol.key.role),
+                EndpointKind::Delegated => scratch.resolve(Owner::Initial(index as u16)),
+            };
+            index += 1;
+        }
         let query = Query::from_facts(source, scratch, scratch.event_len + 1);
-        if let Err(error) = self.emit(source, (&query, scratch), 0, &mut [None; E]) {
+        if let Err(error) = self.emit(source, (&query, scratch), 0, &mut [None; E], &mut known) {
             self.reset();
             return Err(error);
         }

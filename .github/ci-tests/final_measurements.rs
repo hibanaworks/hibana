@@ -310,7 +310,7 @@ fn map_report(map_path: &str, bin_path: &str, llvm_nm: &str) -> Result<()> {
     let symbols = String::from_utf8_lossy(&nm.stdout);
     let names = [
         "ProgramProjectionBlob",
-        "RoleProjectionBlob",
+        "ActorProjectionBlob",
         "ProgramImageBytes",
         "RoleImageBytes",
     ];

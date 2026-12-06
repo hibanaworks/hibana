@@ -310,7 +310,7 @@ async fn a_queued_old_branch_does_not_skip_the_fresh_body_receive()
 
 #[test]
 fn retained_completion_never_supplies_a_fresh_body_predecessor() {
-    let image = &RoleProjection::<0, Steps, 8>::IMAGE_REF;
+    let image = RoleProjection::<0, Steps, 8>::IMAGE_REF;
     let roll = image.roll_scope_row(0).unwrap().scope();
     with_cursor(image, |cursor| {
         for index in 0..2 {
@@ -338,7 +338,7 @@ fn retained_completion_never_supplies_a_fresh_body_predecessor() {
 fn restarting_an_outer_visit_discards_its_old_inner_completion() {
     type Nested = g::Roll<g::Seq<g::Roll<Body>, g::Send<1, 0, Finish>>>;
     let () = g::ProgramProjection::<Nested, 8>::VALIDATION;
-    let image = &RoleProjection::<0, Nested, 8>::IMAGE_REF;
+    let image = RoleProjection::<0, Nested, 8>::IMAGE_REF;
     let scopes = [
         image.roll_scope_row(0).unwrap(),
         image.roll_scope_row(1).unwrap(),
@@ -395,7 +395,7 @@ fn retained_roll_completion_has_storage_past_a_full_event_word() {
         g::Seq<Sixteen, g::Seq<Eight, g::Seq<Four, g::Seq<Two, Tail>>>>,
     >;
     let () = g::ProgramProjection::<Boundary, 128>::VALIDATION;
-    let image = &RoleProjection::<0, Boundary, 128>::IMAGE_REF;
+    let image = RoleProjection::<0, Boundary, 128>::IMAGE_REF;
     assert_eq!(image.local_step_count(), 32);
     assert_eq!(image.footprint().completion_bit_count(), 33);
     with_cursor(image, |cursor| {

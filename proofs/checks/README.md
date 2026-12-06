@@ -16,6 +16,10 @@ They are checked once by the projection runner.
 | --- | --- |
 | [endpoint-delegation](projection/endpoint-delegation/README.md) | [`g/source`](../../src/g/source): initial ownership, transfers, branch knowledge and actor order |
 | [compiler-participant-mask](projection/compiler-participant-mask) | [`seal.rs`](../../src/global/compiled/lowering/seal.rs): exact set of participating roles |
+| [Route observers](projection/compiler-route-observers/RouteObservers.lean) | [`seal.rs`](../../src/global/compiled/lowering/seal.rs): first-selector information preserves the observer validation result |
+| [Actor image sharing](projection/compiler-actor-sharing/ActorProjectionSharing.lean), [source agreement](projection/compiler-actor-sharing/CanonicalSourceAgreement.lean) | [`role_projection.rs`](../../src/g/role_projection.rs): roles of one actor share an immutable projection while retaining their requested view; each actor still checks local order |
+| [Known owners](projection/compiler-fixed-owners/FixedOwnerPrefixes.lean), [roll entry](projection/compiler-entry-owners/EntryOwnerRefinement.lean), [causal search](projection/compiler-origin-prune/OriginPrune.lean) | [`ownership/actors.rs`](../../src/g/source/ownership/actors.rs) and [`reentry.rs`](../../src/g/source/ownership/actors/reentry.rs): reuse resolved ownership facts and skip origins outside a possible causal path |
+| [Image scans](projection/compiler-image-scans/ImageScans.lean), [parallel masks](projection/compiler-image-scans/ParallelMaskScan.lean) | [`image_impl`](../../src/global/role_program/image_impl): dependency lane unions, first endpoint occurrences and grouped mask validation |
 | [passive-child-window](projection/passive-child-window) | [`seal/passive_child.rs`](../../src/global/compiled/lowering/seal/passive_child.rs): lower bounds with duplicate offsets |
 | [projection-conflict-reuse](projection/projection-conflict-reuse) | [`projection.rs`](../../src/global/role_program/image_impl/projection.rs): reuse of an immutable conflict calculation preserves results and errors |
 | [projection-diagnostics](projection/projection-diagnostics) | [`g/diagnostic.rs`](../../src/g/diagnostic.rs): rejected protocol classifications |
@@ -60,6 +64,13 @@ The pointwise Rust check exercises the causal predicate with physical holders
 and correlated paths.
 
 ## Local execution
+
+[Roll credit ancestry](runtime/rolled-route-ownership/RollCreditAncestors.lean)
+proves that a roll enclosing a child in the projected rows is on its source
+parent chain, including equal local spans. [Preview metadata](runtime/sealed-route-commit/PreviewMetadata.lean)
+checks reuse of immutable source bounds during one guard walk, preserving the
+committed-choice callback order. Native Endpoint tests check the runtime
+correspondence on nested receives and retained roll credit.
 
 The [tap-commit encoding proof](runtime/tap-commit/Encoding.lean) proves recovery and
 injectivity of the actor, view, lane, direction, complete source-event and scope

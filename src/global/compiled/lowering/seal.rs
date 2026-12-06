@@ -22,6 +22,49 @@ mod tests;
 
 const PARTICIPATING_ROLE_BYTES: usize = (u8::MAX as usize + 1) / 8;
 
+// First local selector facts for one complete source arm. A self-send is
+// outbound, matching next_local_endpoint_selector's sender-first priority.
+struct RouteObserverFacts {
+    present: [u8; PARTICIPATING_ROLE_BYTES],
+    outbound: [u8; PARTICIPATING_ROLE_BYTES],
+    seen: usize,
+}
+
+impl RouteObserverFacts {
+    const EMPTY: Self = Self {
+        present: [0; PARTICIPATING_ROLE_BYTES],
+        outbound: [0; PARTICIPATING_ROLE_BYTES],
+        seen: 0,
+    };
+
+    // True means this event establishes a new outbound first selector.
+    const fn record(&mut self, atom: crate::eff::EffAtom) -> bool {
+        let sender = atom.from as usize;
+        let receiver = atom.to as usize;
+        let sender_bit = 1u8 << (sender % 8);
+        let first_sender = self.present[sender / 8] & sender_bit == 0;
+        if first_sender {
+            self.outbound[sender / 8] |= sender_bit;
+            self.present[sender / 8] |= sender_bit;
+            self.seen += 1;
+        }
+        let receiver_bit = 1u8 << (receiver % 8);
+        if self.present[receiver / 8] & receiver_bit == 0 {
+            self.present[receiver / 8] |= receiver_bit;
+            self.seen += 1;
+        }
+        first_sender
+    }
+}
+
+#[cfg(all(test, hibana_repo_tests))]
+#[derive(Default, Debug)]
+struct RouteObserverWork {
+    census_event_visits: usize,
+    event_visits: usize,
+    word_visits: usize,
+}
+
 const LANE_FACT_WORDS: usize = lane_word_count(u8::MAX as usize + 1);
 
 #[derive(Clone, Copy)]
@@ -96,22 +139,55 @@ pub(super) const fn exact_role_facts<const E: usize>(
     }
 }
 
-// A globally absent role has no selector in either route arm, so its observer
-// check always accepts. Collect both endpoints; receiver-only roles still matter.
-const fn participating_roles<const E: usize>(
+// Count the exact global participant set once, as in the previous mask pass.
+const fn participating_role_count<const E: usize>(
     eff_list: &EffList<E>,
-) -> [u8; PARTICIPATING_ROLE_BYTES] {
+    #[cfg(all(test, hibana_repo_tests))] work: &mut RouteObserverWork,
+) -> usize {
     let mut roles = [0u8; PARTICIPATING_ROLE_BYTES];
-    let mut event_idx = 0usize;
-    while event_idx < eff_list.len() {
-        let atom = eff_list.atom_at(event_idx);
-        let sender = atom.from as usize;
-        let receiver = atom.to as usize;
-        roles[sender / 8] |= 1u8 << (sender % 8);
-        roles[receiver / 8] |= 1u8 << (receiver % 8);
+    let mut count = 0;
+    let mut event = 0;
+    while event < eff_list.len() {
+        #[cfg(all(test, hibana_repo_tests))]
+        {
+            work.census_event_visits += 1;
+        }
+        let atom = eff_list.atom_at(event);
+        let mut side = 0;
+        while side < 2 {
+            let role = if side == 0 { atom.from } else { atom.to };
+            let word = role as usize / 8;
+            let bit = 1u8 << (role % 8);
+            if roles[word] & bit == 0 {
+                roles[word] |= bit;
+                count += 1;
+            }
+            side += 1;
+        }
+        event += 1;
+    }
+    count
+}
+
+// Compute every role's first selector together. Later occurrences cannot
+// replace a role's first selector; both endpoints still establish presence.
+#[cfg(all(test, hibana_repo_tests))]
+const fn route_observer_facts<const E: usize>(
+    eff_list: &EffList<E>,
+    start: usize,
+    end: usize,
+    participant_count: usize,
+    work: &mut RouteObserverWork,
+) -> RouteObserverFacts {
+    let mut facts = RouteObserverFacts::EMPTY;
+    let mut event_idx = start;
+    // All first heads are fixed once every global participant has appeared.
+    while event_idx < end && facts.seen < participant_count {
+        work.event_visits += 1;
+        facts.record(eff_list.atom_at(event_idx));
         event_idx += 1;
     }
-    roles
+    facts
 }
 
 // Global route authority and selector facts do not depend on a projected role.
@@ -120,22 +196,53 @@ pub(crate) const fn validate_route_projection_guarantees<const E: usize>(
     summary: &CompiledProgramImage,
     eff_list: &EffList<E>,
 ) -> Option<ProgramSourceError> {
-    let participants = participating_roles(eff_list);
+    #[cfg(all(test, hibana_repo_tests))]
+    let mut work = RouteObserverWork {
+        census_event_visits: 0,
+        event_visits: 0,
+        word_visits: 0,
+    };
+    route_projection_error(
+        summary,
+        eff_list,
+        #[cfg(all(test, hibana_repo_tests))]
+        &mut work,
+    )
+}
+
+const fn route_projection_error<const E: usize>(
+    summary: &CompiledProgramImage,
+    eff_list: &EffList<E>,
+    #[cfg(all(test, hibana_repo_tests))] work: &mut RouteObserverWork,
+) -> Option<ProgramSourceError> {
     let scope_markers = eff_list.scope_markers();
+    // A valid source is nonempty, so zero also denotes an unused census.
+    // Sources with no route need no observer facts at all.
+    let mut participant_count = 0;
     let mut marker_idx = 0usize;
     while marker_idx < scope_markers.len() {
         let marker = scope_markers.at(marker_idx);
         if matches!(marker.scope_id.kind(), Some(ScopeKind::Route))
             && marker.event.is_primary_enter()
-            && let Some(error) = validate_route_scope(
+        {
+            if participant_count == 0 {
+                participant_count = participating_role_count(
+                    eff_list,
+                    #[cfg(all(test, hibana_repo_tests))]
+                    work,
+                );
+            }
+            if let Some(error) = validate_route_scope(
                 summary.compiled_program_role_count(),
-                &participants,
                 eff_list,
                 scope_markers,
                 marker_idx,
-            )
-        {
-            return Some(error);
+                participant_count,
+                #[cfg(all(test, hibana_repo_tests))]
+                work,
+            ) {
+                return Some(error);
+            }
         }
         marker_idx += 1;
     }
@@ -144,10 +251,11 @@ pub(crate) const fn validate_route_projection_guarantees<const E: usize>(
 
 const fn validate_route_scope<const E: usize>(
     role_count: usize,
-    participants: &[u8; PARTICIPATING_ROLE_BYTES],
     eff_list: &EffList<E>,
     scope_markers: crate::global::const_dsl::ScopeMarkerView<'_>,
     route_enter_marker_idx: usize,
+    participant_count: usize,
+    #[cfg(all(test, hibana_repo_tests))] work: &mut RouteObserverWork,
 ) -> Option<ProgramSourceError> {
     let controller = match route_controller_and_selectors(eff_list, route_enter_marker_idx, None) {
         Ok(controller) => controller,
@@ -155,17 +263,67 @@ const fn validate_route_scope<const E: usize>(
     };
     let [(arm0_start, arm0_end), (arm1_start, arm1_end)] =
         route_arm_ranges_from_first_enter(scope_markers, route_enter_marker_idx);
-    let mut role = 0usize;
-    while role < role_count {
-        if (participants[role / 8] & (1u8 << (role % 8))) != 0 {
-            let observer_paths_mergeable = local_route_observer_paths_mergeable(
-                eff_list, arm0_start, arm0_end, arm1_start, arm1_end, role as u8,
-            );
-            if !route_role_has_branch_knowledge(role as u8, controller, observer_paths_mergeable) {
+    let mut left = RouteObserverFacts::EMPTY;
+    let mut right = RouteObserverFacts::EMPTY;
+    let mut left_index = arm0_start;
+    let mut right_index = arm1_start;
+    // Alternate the independent arm scans so an early rejecting head in
+    // either arm does not wait for the other arm's unrelated tail. A first
+    // outbound operation cannot become inbound later in the same source arm.
+    loop {
+        let mut advanced = false;
+        if left_index < arm0_end && left.seen < participant_count {
+            #[cfg(all(test, hibana_repo_tests))]
+            {
+                work.event_visits += 1;
+            }
+            let atom = eff_list.atom_at(left_index);
+            if left.record(atom) && atom.from != controller && (atom.from as usize) < role_count {
                 return Some(ProgramSourceError::ProjectionRouteUnprojectable);
             }
+            left_index += 1;
+            advanced = true;
         }
-        role += 1;
+        if right_index < arm1_end && right.seen < participant_count {
+            #[cfg(all(test, hibana_repo_tests))]
+            {
+                work.event_visits += 1;
+            }
+            let atom = eff_list.atom_at(right_index);
+            if right.record(atom) && atom.from != controller && (atom.from as usize) < role_count {
+                return Some(ProgramSourceError::ProjectionRouteUnprojectable);
+            }
+            right_index += 1;
+            advanced = true;
+        }
+        if !advanced {
+            break;
+        }
+    }
+    // The source constructor guarantees disjoint, contiguous arms. Therefore
+    // inbound selectors in opposite arms have different source identities:
+    // the old observer walk cannot continue past its first pair. Apart from
+    // the already-checked controller, both first selectors must be inbound or
+    // both must be absent. Check those facts for eight roles at a time.
+    let mut word = 0;
+    while word * 8 < role_count {
+        #[cfg(all(test, hibana_repo_tests))]
+        {
+            work.word_visits += 1;
+        }
+        let mut invalid =
+            (left.present[word] ^ right.present[word]) | left.outbound[word] | right.outbound[word];
+        if word == controller as usize / 8 {
+            invalid &= !(1u8 << (controller % 8));
+        }
+        let remaining = role_count - word * 8;
+        if remaining < 8 {
+            invalid &= (1u8 << remaining) - 1;
+        }
+        if invalid != 0 {
+            return Some(ProgramSourceError::ProjectionRouteUnprojectable);
+        }
+        word += 1;
     }
     None
 }
@@ -233,6 +391,7 @@ const fn route_controller_and_selectors<const E: usize>(
 }
 
 #[inline(always)]
+#[cfg(any(kani, all(test, hibana_repo_tests)))]
 const fn route_role_has_branch_knowledge(
     role: u8,
     controller: u8,

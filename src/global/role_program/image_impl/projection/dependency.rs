@@ -57,11 +57,14 @@ impl CandidateKey {
     }
 }
 
+const JOIN_LANE_WORDS: usize = LANE_DOMAIN_SIZE.div_ceil(u64::BITS as usize);
+
 #[derive(Clone, Copy)]
 struct CompositionInput {
     barrier: CandidateKey,
     outer_floor: u16,
     context: u16,
+    outer_lanes: [u64; JOIN_LANE_WORDS],
 }
 
 pub(in crate::global::role_program::image_impl) struct DependencyCursor<'a, const E: usize> {
@@ -79,7 +82,12 @@ pub(in crate::global::role_program::image_impl) struct DependencyCursor<'a, cons
     // source arena. Sparse scope identifiers need no additional workspace.
     inputs: [Option<CompositionInput>; E],
     lane_candidates: [CandidateKey; LANE_DOMAIN_SIZE],
+    // Lanes encountered in the current composition, across both source arms.
+    // Nested joins restore and union their saved outer summary.
+    composition_lanes: [u64; JOIN_LANE_WORDS],
     needs_dependencies: bool,
+    #[cfg(all(test, hibana_repo_tests))]
+    verify_join_summaries: bool,
 }
 
 impl<'a, const E: usize> DependencyCursor<'a, E> {
@@ -108,25 +116,91 @@ impl<'a, const E: usize> DependencyCursor<'a, E> {
             context: u16::MAX,
             inputs: [None; E],
             lane_candidates: [CandidateKey::NONE; LANE_DOMAIN_SIZE],
+            composition_lanes: [0; JOIN_LANE_WORDS],
             needs_dependencies: cross_lane
                 || scope_markers_contain_kind(markers, ScopeKind::Parallel),
+            #[cfg(all(test, hibana_repo_tests))]
+            verify_join_summaries: false,
         }
+    }
+
+    // Explicit native-test mode: ordinary const fixtures retain the production
+    // cost, while dedicated cursor tests compare every join with the old scan.
+    #[cfg(all(test, hibana_repo_tests))]
+    fn new_verifying(
+        eff_list: &'a EffList<E>,
+        scopes: &'a ScopeFacts<E>,
+        rows: LocalRows<'a, E>,
+    ) -> Self {
+        let mut cursor = Self::new(eff_list, scopes, rows);
+        cursor.verify_join_summaries = true;
+        cursor
     }
 
     const fn update_lane_candidates(
         &mut self,
+        lanes: [u64; JOIN_LANE_WORDS],
+        candidate: CandidateKey,
+    ) {
+        let mut word = 0;
+        while word < JOIN_LANE_WORDS {
+            let mut pending = lanes[word];
+            while pending != 0 {
+                let lane = word * u64::BITS as usize + pending.trailing_zeros() as usize;
+                // Repeating .later(candidate) for the same lane is idempotent.
+                self.lane_candidates[lane] = self.lane_candidates[lane].later(candidate);
+                pending &= pending - 1;
+            }
+            word += 1;
+        }
+    }
+
+    // Independently retain the former full-subtree scan for repository tests.
+    #[cfg(all(test, hibana_repo_tests))]
+    const fn reference_join_candidates(
+        &self,
         start_eff: usize,
         end_eff: usize,
         candidate: CandidateKey,
-    ) {
+    ) -> [CandidateKey; LANE_DOMAIN_SIZE] {
+        let mut candidates = self.lane_candidates;
         let mut eff_index = start_eff;
         while eff_index < end_eff {
             let atom = self.eff_list.atom_at(eff_index);
             if self.rows.count(self.eff_list, eff_index) != 0 {
                 let lane = atom.lane as usize;
-                self.lane_candidates[lane] = self.lane_candidates[lane].later(candidate);
+                candidates[lane] = candidates[lane].later(candidate);
             }
             eff_index += 1;
+        }
+        candidates
+    }
+
+    #[cfg(all(test, hibana_repo_tests))]
+    const fn update_lane_candidates_checked(
+        &mut self,
+        start: usize,
+        end: usize,
+        lanes: [u64; JOIN_LANE_WORDS],
+        candidate: CandidateKey,
+    ) {
+        if !self.verify_join_summaries {
+            self.update_lane_candidates(lanes, candidate);
+            return;
+        }
+        let reference = self.reference_join_candidates(start, end, candidate);
+        self.update_lane_candidates(lanes, candidate);
+        let mut lane = 0;
+        while lane < LANE_DOMAIN_SIZE {
+            let actual = self.lane_candidates[lane];
+            let expected = reference[lane];
+            assert!(
+                actual.marker_index == expected.marker_index
+                    && actual.local_start == expected.local_start
+                    && actual.local_end == expected.local_end,
+                "composition lane summary and source scan disagree"
+            );
+            lane += 1;
         }
     }
 
@@ -149,13 +223,22 @@ impl<'a, const E: usize> DependencyCursor<'a, E> {
         self.branch_floor = input.outer_floor as usize;
         self.branch_barrier = input.barrier;
         self.context = input.context;
+        let joined_lanes = self.composition_lanes;
+        let mut word = 0;
+        while word < JOIN_LANE_WORDS {
+            self.composition_lanes[word] |= input.outer_lanes[word];
+            word += 1;
+        }
         let row =
             local_step_range_for_eff_range(self.eff_list, enter.offset(), exit_eff, self.rows);
         if row.is_absent_or_zero_len() {
             return;
         }
         let candidate = CandidateKey::new(Some(enter_index), row.start(), row.end());
-        self.update_lane_candidates(enter.offset(), exit_eff, candidate);
+        #[cfg(all(test, hibana_repo_tests))]
+        self.update_lane_candidates_checked(enter.offset(), exit_eff, joined_lanes, candidate);
+        #[cfg(not(all(test, hibana_repo_tests)))]
+        self.update_lane_candidates(joined_lanes, candidate);
 
         // The join covers both arms. Their selected rows supply the preceding
         // work; each arm starts from the composition's saved input.
@@ -180,7 +263,9 @@ impl<'a, const E: usize> DependencyCursor<'a, E> {
             barrier: self.branch_barrier,
             outer_floor: self.branch_floor as u16,
             context: self.context,
+            outer_lanes: self.composition_lanes,
         });
+        self.composition_lanes = [0; JOIN_LANE_WORDS];
         self.branch_floor = local_step;
         if index >= u16::MAX as usize {
             crate::invariant();
@@ -334,6 +419,10 @@ impl<'a, const E: usize> DependencyCursor<'a, E> {
             return PackedLocalDependency::none();
         }
         self.process_boundaries_through(current_eff, local_step);
+        // The current event lies after every just-processed join. Record it
+        // once, after those boundaries, for its enclosing composition summary.
+        let lane = current_lane as usize;
+        self.composition_lanes[lane / u64::BITS as usize] |= 1 << (lane % u64::BITS as usize);
         let mut candidate = self
             .applicable_candidate(self.branch_barrier, current_eff)
             .later(

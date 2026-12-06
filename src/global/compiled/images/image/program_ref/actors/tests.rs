@@ -476,3 +476,18 @@ fn tagged_ownership_image_rejects_invalid_columns_with_wire_payloads() {
     };
     let _ = CompiledProgramRef::compact(PROGRAM.facts, COLUMNS, &BYTES);
 }
+
+#[test]
+fn first_endpoint_catalog_matches_independent_prefixes_for_all_roles() {
+    let first = PROGRAM.first_endpoint_occurrences();
+    for role in 0u16..=255 {
+        assert_eq!(
+            first[role as usize],
+            PROGRAM.first_endpoint_occurrence_reference(role as u8)
+        );
+    }
+    // This fixture transfers role 255 in both alternatives; source occurrence
+    // zero is the first transfer even though an actor binding is conditional.
+    assert_eq!(first[255], 0);
+    assert!(first[..255].iter().all(|&event| event == u16::MAX));
+}

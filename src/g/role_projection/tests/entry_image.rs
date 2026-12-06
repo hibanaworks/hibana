@@ -12,7 +12,7 @@ fn missing_wrong_owner_and_unrelated_roll_entry_resources_are_rejected() {
         .columns()
         .blob_len();
     const MUTANTS: [(crate::global::role_program::RoleImageColumns, [u8; N]); 4] = {
-        let image = &RoleProjection::<1, Steps, 16>::IMAGE_REF;
+        let image = RoleProjection::<1, Steps, 16>::IMAGE_REF;
         let descriptor = RoleDescriptorRef::from_resident(image);
         let mut bytes = [0; N];
         let mut index = 0;
@@ -45,7 +45,7 @@ fn missing_wrong_owner_and_unrelated_roll_entry_resources_are_rejected() {
             (missing_roll, bytes),
         ]
     };
-    let image = &RoleProjection::<1, Steps, 16>::IMAGE_REF;
+    let image = RoleProjection::<1, Steps, 16>::IMAGE_REF;
     #[cfg(not(miri))]
     {
         use std::{format, string::String, vec::Vec};

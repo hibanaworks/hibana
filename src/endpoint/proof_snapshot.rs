@@ -550,6 +550,98 @@ pub(crate) unsafe fn work_counts<T: crate::transport::Transport>(
     )
 }
 
+/// Observe credit-retention search work without retaining the kernel lease.
+///
+/// # Safety
+/// The tagged view and actor must be live and attached with transport `T`.
+pub(crate) unsafe fn roll_credit_work<T: crate::transport::Transport>(
+    tag: ViewTagObservation,
+) -> (u64, u64) {
+    // SAFETY: the caller identifies the concrete transport of this live view.
+    let (actor, role) = unsafe {
+        let header = tag.ptr.as_ref();
+        assert!(tag.handle.matches_header(header));
+        (
+            header.actor().cast::<ResidentActor<'_, T>>().as_ref(),
+            header.role(),
+        )
+    };
+    let mut operation = actor
+        .context
+        .try_operation_lease()
+        .expect("credit work observation lease");
+    actor.with_kernel(
+        &mut operation,
+        actor.views.get(role).expect("credit work observation view"),
+        super::carrier::OperationRegion::WHOLE,
+        |kernel| kernel.progress.cursor.roll_credit_work(),
+    )
+}
+
+/// Read the actual fallback-query work without changing endpoint progress.
+///
+/// # Safety
+/// The tagged Endpoint and its actor must remain live and use transport `T`.
+pub(crate) unsafe fn preview_query_work<T: crate::transport::Transport>(
+    tag: ViewTagObservation,
+) -> [u64; 3] {
+    // SAFETY: the caller identifies the live view and concrete transport.
+    let (actor, role) = unsafe {
+        let header = tag.ptr.as_ref();
+        assert!(tag.handle.matches_header(header));
+        (
+            header.actor().cast::<ResidentActor<'_, T>>().as_ref(),
+            header.role(),
+        )
+    };
+    let mut operation = actor
+        .context
+        .try_operation_lease()
+        .expect("preview work lease");
+    actor.with_kernel(
+        &mut operation,
+        actor.views.get(role).expect("preview work view"),
+        super::carrier::OperationRegion::WHOLE,
+        |kernel| kernel.progress.cursor.preview_query_work(),
+    )
+}
+
+/// Evaluate the frozen all-scope query on this exact actor cut.
+///
+/// # Safety
+/// The tagged view and actor must be live and attached with transport `T`.
+pub(crate) unsafe fn roll_credit_scan<T: crate::transport::Transport>(
+    tag: ViewTagObservation,
+    scope: u16,
+    entry: usize,
+) -> (bool, u64) {
+    // SAFETY: the caller identifies the concrete transport of this live view.
+    let (actor, role) = unsafe {
+        let header = tag.ptr.as_ref();
+        assert!(tag.handle.matches_header(header));
+        (
+            header.actor().cast::<ResidentActor<'_, T>>().as_ref(),
+            header.role(),
+        )
+    };
+    let mut operation = actor
+        .context
+        .try_operation_lease()
+        .expect("credit comparison lease");
+    actor.with_kernel(
+        &mut operation,
+        actor.views.get(role).expect("credit comparison view"),
+        super::carrier::OperationRegion::WHOLE,
+        |kernel| {
+            kernel.progress.cursor.roll_credit_scan_reference(
+                crate::global::const_dsl::ScopeId::roll_scope(scope),
+                Some(entry),
+                &mut |scope| kernel.selected_arm_for_scope(scope),
+            )
+        },
+    )
+}
+
 unsafe fn snapshot_from_handle<T: crate::transport::Transport>(
     ptr: core::ptr::NonNull<super::carrier::KernelEndpointHeader>,
     handle: super::carrier::EndpointHandle,

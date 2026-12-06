@@ -36,6 +36,8 @@ mod ops;
 mod owner;
 mod parallel;
 #[cfg(all(test, any(hibana_repo_tests, hibana_generated_protocols)))]
+mod preview_metadata_tests;
+#[cfg(all(test, any(hibana_repo_tests, hibana_generated_protocols)))]
 pub(crate) mod proof_snapshot;
 mod public_types;
 #[cfg(all(test, hibana_repo_tests, hibana_profile))]

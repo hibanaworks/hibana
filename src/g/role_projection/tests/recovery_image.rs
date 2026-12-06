@@ -8,12 +8,12 @@ fn missing_wrong_and_out_of_bounds_owned_receipts_are_rejected() {
         g::Roll<g::Seq<g::Send<0, 1, Tick>, g::Send<10, 3, Read>>>,
         g::Seq<g::Send<11, 4, Loan>, g::Seq<g::Send<4, 11, Loan>, g::Send<1, 2, OtherLoan>>>,
     >;
-    let image = &RoleProjection::<1, Steps, 16>::IMAGE_REF;
+    let image = RoleProjection::<1, Steps, 16>::IMAGE_REF;
     const N: usize = RoleProjection::<1, Steps, 16>::IMAGE_REF
         .columns()
         .blob_len();
     const MUTANTS: [(crate::global::role_program::RoleImageColumns, [u8; N]); 4] = {
-        let image = &RoleProjection::<1, Steps, 16>::IMAGE_REF;
+        let image = RoleProjection::<1, Steps, 16>::IMAGE_REF;
         let descriptor = RoleDescriptorRef::from_resident(image);
         let mut bytes = [0; N];
         let mut index = 0;

@@ -8,6 +8,7 @@ use crate::global::{
 };
 use crate::{Endpoint, g};
 use core::mem::MaybeUninit;
+mod actor_sharing;
 mod adjacent_rolls;
 mod admission;
 mod bounded_conformance;
@@ -357,9 +358,9 @@ fn later_conditional_bindings_keep_their_original_route_context() {
     type Left = g::Seq<g::Send<0, 1, Loan>, g::Send<0, 2, g::Msg<5, ()>>>;
     type Right = g::Seq<g::Send<0, 1, g::Msg<6, ()>>, g::Send<0, 2, Loan>>;
     type Steps = g::Seq<g::Resolve<g::Route<Left, Right>, 701>, g::Send<10, 3, Read>>;
-    let holder = &RoleProjection::<1, Steps, 32>::IMAGE_REF;
-    let peer = &RoleProjection::<3, Steps, 32>::IMAGE_REF;
-    let absent = &RoleProjection::<4, Steps, 32>::IMAGE_REF;
+    let holder = RoleProjection::<1, Steps, 32>::IMAGE_REF;
+    let peer = RoleProjection::<3, Steps, 32>::IMAGE_REF;
+    let absent = RoleProjection::<4, Steps, 32>::IMAGE_REF;
     assert_eq!(holder.local_step_count(), 3);
     assert_eq!(peer.local_step_count(), 1);
     assert_eq!(peer.footprint().route_scope_count, 1);
@@ -381,7 +382,7 @@ fn later_conditional_bindings_keep_their_original_route_context() {
 
 #[test]
 fn resource_and_holder_operations_share_one_cursor_and_reject_early_return() {
-    let image = &RoleProjection::<1, DbLoan, 32>::IMAGE_REF;
+    let image = RoleProjection::<1, DbLoan, 32>::IMAGE_REF;
     assert_eq!(image.local_step_count(), 4);
     assert!(image.local_step_node(1).unwrap().action().is_send());
     assert!(image.local_step_node(2).unwrap().action().is_recv());
@@ -415,7 +416,7 @@ fn resource_and_holder_operations_share_one_cursor_and_reject_early_return() {
 #[test]
 fn distinct_logical_facets_at_one_actor_are_two_cursor_steps() {
     type Steps = g::Seq<g::Send<0, 1, Loan>, g::Send<10, 1, Read>>;
-    let image = &RoleProjection::<1, Steps, 8>::IMAGE_REF;
+    let image = RoleProjection::<1, Steps, 8>::IMAGE_REF;
     assert_eq!(image.local_step_count(), 3);
     assert!(image.local_step_node(1).unwrap().action().is_send());
     assert!(image.local_step_node(2).unwrap().action().is_recv());
@@ -441,7 +442,7 @@ fn distinct_logical_facets_at_one_actor_are_two_cursor_steps() {
 #[test]
 fn shared_holder_can_finish_either_parallel_loan_first_and_join_requires_both() {
     type Steps = g::Seq<g::Par<g::Roll<DbLoan>, g::Roll<AuthLoan>>, g::Send<1, 0, g::Msg<9, ()>>>;
-    let image = &RoleProjection::<1, Steps, 32>::IMAGE_REF;
+    let image = RoleProjection::<1, Steps, 32>::IMAGE_REF;
     assert_eq!(image.local_step_count(), 9);
     assert_eq!(image.footprint().active_lane_count, 2);
     for (slot, start) in [(0, 0), (1, 4)] {
@@ -497,7 +498,7 @@ fn resolved_route_expands_both_facets_in_the_original_arm_ranges() {
             >,
         >,
     >;
-    let image = &RoleProjection::<1, Steps, 32>::IMAGE_REF;
+    let image = RoleProjection::<1, Steps, 32>::IMAGE_REF;
     assert_eq!(image.local_step_count(), 5);
     assert_eq!(image.footprint().route_scope_count, 1);
     for (arm, start) in [(0, 1), (1, 3)] {

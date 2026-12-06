@@ -479,3 +479,114 @@ theorem packed_operation_index_exact
   · omega
 
 end Hibana.ConstRadixIndex
+
+namespace Hibana.ConstRadixIndex
+
+private def selectorByte (key : Nat → Nat) (digit row : Nat) : Nat :=
+  key row / 256 ^ digit % 256
+
+/-- Every addition to the histogram is in the same bucket. Stable scatter
+    leaves the input slots in exactly their original order. -/
+theorem constant_bucket_pass (digit : Nat → Nat) (xs : List Nat) (value : Nat)
+    (same : ∀ x ∈ xs, digit x = value) (capacity : Nat) (fits : value < capacity) :
+    buckets digit capacity xs = xs := by
+  have selected (i : Nat) :
+      xs.filter (fun x => digit x == i) = if value = i then xs else [] := by
+    induction xs with
+    | nil => simp
+    | cons row rest ih =>
+      have head : digit row = value := same row (by simp)
+      have tail : ∀ x ∈ rest, digit x = value := fun x hx => same x (by simp [hx])
+      simp only [List.filter_cons, head, ih tail]
+      by_cases equal : value = i <;> simp [equal]
+  have atSize (size : Nat) : buckets digit size xs = if value < size then xs else [] := by
+    induction size with
+    | zero => simp [buckets]
+    | succ size ih =>
+      rw [buckets, ih, selected]
+      by_cases lower : value < size
+      · simp [lower, Nat.ne_of_lt lower, Nat.lt_succ_of_lt lower]
+      · by_cases equal : value = size
+        · simp [equal]
+        · have beyond : ¬ value < size + 1 := by omega
+          simp [lower, equal, beyond]
+  simpa [fits] using atSize capacity
+
+private def selectorDifferences (key : Nat → Nat) (pivot : Nat) : List Nat → Nat
+  | [] => 0
+  | row :: rest => (key row ^^^ pivot) ||| selectorDifferences key pivot rest
+
+private theorem zero_or_parts (a b : Nat) (h : a ||| b = 0) : a = 0 ∧ b = 0 := by
+  have atBit (i : Nat) := congrArg (fun word : Nat => word.testBit i) h
+  simp only [Nat.testBit_or, Nat.zero_testBit, Bool.or_eq_false_iff] at atBit
+  exact ⟨Nat.eq_of_testBit_eq (fun i => by simpa using (atBit i).1),
+    Nat.eq_of_testBit_eq (fun i => by simpa using (atBit i).2)⟩
+
+private theorem zero_difference_means_constant
+    (key : Nat → Nat) (pivot shift : Nat) (xs : List Nat)
+    (unchanged : selectorDifferences key pivot xs / 2 ^ shift % 256 = 0) :
+    ∀ row ∈ xs, key row / 2 ^ shift % 256 = pivot / 2 ^ shift % 256 := by
+  induction xs with
+  | nil => simp
+  | cons head rest ih =>
+    rw [selectorDifferences, Nat.or_div_two_pow,
+      show (256 : Nat) = 2 ^ 8 by decide, Nat.or_mod_two_pow,
+      Nat.xor_div_two_pow, Nat.xor_mod_two_pow] at unchanged
+    obtain ⟨same, tail⟩ := zero_or_parts _ _ unchanged
+    intro row member
+    rcases List.mem_cons.mp member with rfl | inRest
+    · have cleared := congrArg (fun word => word ^^^ (pivot / 2 ^ shift % 256)) same
+      simpa [Nat.xor_assoc] using cleared
+    · exact ih tail row inRest
+
+/-- The Rust change mask can skip an entire byte without changing the
+    permutation or the order of equal keys. -/
+theorem skip_unchanged_selector_byte (key : Nat → Nat) (pivot n : Nat) (xs : List Nat)
+    (unchanged : (selectorDifferences key pivot xs >>> (8 * n)) &&& 255 = 0) :
+    buckets (selectorByte key n) 256 xs = xs := by
+  rw [native_digit8] at unchanged
+  have same := zero_difference_means_constant key pivot (8 * n) xs unchanged
+  apply constant_bucket_pass (value := pivot / 256 ^ n % 256)
+  · intro row member
+    simpa [selectorByte, Nat.pow_mul] using same row member
+  · exact Nat.mod_lt _ (by decide)
+
+private def selectorBytes (key : Nat → Nat) (xs : List Nat) : Nat → List Nat
+  | 0 => xs
+  | n + 1 => buckets (selectorByte key n) 256 (selectorBytes key xs n)
+
+theorem selector_bytes_preserve_occurrences (key : Nat → Nat) (xs : List Nat) (n : Nat) :
+    (selectorBytes key xs n).Perm xs := by
+  induction n with
+  | zero => exact List.Perm.refl xs
+  | succ n ih =>
+    exact (pass_perm _ _ _ (fun _ _ => Nat.mod_lt _ (by decide))).trans ih
+
+theorem selector_bytes_retain_source_ties (key : Nat → Nat) (xs : List Nat) (n : Nat)
+    (initial : xs.Pairwise (· ≤ ·)) :
+    Ordered (fun row => key row % 256 ^ n) (selectorBytes key xs n) := by
+  induction n with
+  | zero =>
+    unfold selectorBytes Ordered
+    exact initial.imp (fun h => by simpa only [Nat.pow_zero, Nat.mod_one, Nat.le_refl, true_and, true_implies] using h)
+  | succ n ih =>
+    have pass := buckets_ordered (selectorByte key n) (fun row => key row % 256 ^ n)
+      (256 ^ n) 256 (selectorBytes key xs n) ih
+      (fun _ _ => Nat.mod_lt _ (Nat.pow_pos (by decide)))
+    change Ordered (fun row => key row % 256 ^ (n + 1))
+      (buckets (selectorByte key n) 256 (selectorBytes key xs n))
+    have composed : (fun row => key row % 256 ^ (n + 1)) =
+        (fun row => selectorByte key n row * 256 ^ n + key row % 256 ^ n) := by
+      funext row
+      rw [Nat.pow_succ, Nat.mod_mul]
+      unfold selectorByte
+      ac_rfl
+    rw [composed]
+    exact pass
+
+#print axioms skip_unchanged_selector_byte
+#print axioms constant_bucket_pass
+#print axioms selector_bytes_preserve_occurrences
+#print axioms selector_bytes_retain_source_ties
+
+end Hibana.ConstRadixIndex

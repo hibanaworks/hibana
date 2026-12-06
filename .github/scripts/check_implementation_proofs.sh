@@ -6,6 +6,22 @@ trap 'rm -rf "$scratch"' EXIT
 rustc +"${TOOLCHAIN:-stable}" --edition=2024 -D warnings -O \
   "$ROOT/.github/ci-tests/implementation_proofs.rs" -o "$scratch/run"
 "$scratch/run" "$ROOT" "$scratch"
+
+# The owner and a logical resource view use the same immutable actor image.
+# Regenerate actual commits through both views and audit that same image/source.
+(
+  source "$ROOT/.github/scripts/repo_rustflags.sh"
+  hibana_enable_repo_tests_cfg
+  export HIBANA_ACTOR_SHARING_PROOF="$scratch/ActorSharingEndpoint.lean"
+  CARGO_BUILD_JOBS=1 cargo +"${TOOLCHAIN:-stable}" test --locked --manifest-path "$ROOT/Cargo.toml" \
+    --lib g::role_projection::tests::actor_sharing::actor_sharing_keeps_endpoint_progress_independent_between_sessions \
+    -- --exact --test-threads=1
+  export ELAN_TOOLCHAIN="$(cat "$ROOT/proofs/lean/lean-toolchain")"
+  export LEAN_BIN="$(elan which lean)"
+  export LEAN_PATH="$ROOT/proofs/lean/.lake/build/lib/lean"
+  bash "$ROOT/.github/scripts/lib/supplemental_proofs_tool.sh" module "$HIBANA_ACTOR_SHARING_PROOF"
+)
+
 observations="$scratch/alternate-visit-polls.txt"
 : > "$observations"
 HIBANA_VISIT_WAIT_OBSERVATIONS="$observations" CARGO_BUILD_JOBS=1 \

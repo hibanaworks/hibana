@@ -4,6 +4,10 @@ use super::super::super::{EventArmView, EventCursor, ScopeId};
 mod kani;
 
 #[cfg(all(test, hibana_repo_tests))]
+mod credit_ancestor_tests;
+#[cfg(all(test, any(hibana_repo_tests, hibana_generated_protocols)))]
+mod credit_observation;
+#[cfg(all(test, hibana_repo_tests))]
 mod tests;
 
 #[inline]
@@ -130,13 +134,23 @@ impl EventCursor {
         if self.completed_roll_credits(child) != 0 {
             return true;
         }
-        let mut slot = 0;
-        while let Some((parent, row)) = self.machine().roll_scope_row_by_slot(slot) {
-            if !parent.same(child)
-                && Self::roll_rows_nested_within((child, child_row), (parent, row))
-                && self.roll_scope_events_complete_at(parent, entry, selected)
+        // Every retained roll row is a nonempty, exact projection of its
+        // source interval. A containing local parent is therefore on this
+        // child's checked source ancestry, including equal projected spans.
+        // The kernel supplies its immutable committed-choice snapshot here:
+        // the existential query may inspect parents from inner to outer.
+        // Proper source ancestry already establishes distinctness and local
+        // nesting, including the equal-span ordinal tie; those old filters
+        // are discharged by RollCreditAncestors' source-derived coverage proof.
+        #[cfg(all(test, any(hibana_repo_tests, hibana_generated_protocols)))]
+        self.record_roll_credit_work(true);
+        for parent in self.program_ref().source_roll_parents(child) {
+            #[cfg(all(test, any(hibana_repo_tests, hibana_generated_protocols)))]
+            self.record_roll_credit_work(false);
+            let row = crate::invariant_some(self.machine().roll_scope_row(parent));
+            if self.roll_scope_events_complete_at(parent, entry, selected)
                 && (row.start()..row.end()).any(|index| {
-                    !self.roll_scope_contains_index(child, index)
+                    !(child_row.start() <= index && index < child_row.end())
                         && self.event_lane_at(index).is_some()
                         && self.event_actor_is_local(index, selected) != Some(false)
                         && self.event_conflict_row_allows(
@@ -150,7 +164,6 @@ impl EventCursor {
             {
                 return true;
             }
-            slot += 1;
         }
         false
     }

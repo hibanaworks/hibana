@@ -330,6 +330,13 @@ pub(crate) struct EventCursorState {
     /// operation and is absent from production storage and generated images.
     #[cfg(any(kani, all(test, any(hibana_repo_tests, hibana_generated_protocols))))]
     completion_mutations: u64,
+    /// Qualification-only reads of the actual credit-retention search. These
+    /// counters do not participate in snapshot equality or runtime authority.
+    #[cfg(all(test, any(hibana_repo_tests, hibana_generated_protocols)))]
+    roll_credit_work: core::cell::Cell<(u64, u64)>,
+    /// Qualification-only reference reads, cached reads and compared queries.
+    #[cfg(all(test, any(hibana_repo_tests, hibana_generated_protocols)))]
+    preview_query_work: core::cell::Cell<[u64; 3]>,
 }
 
 const CURRENT_STEP_UNLABELED_CODE: u16 = u16::MAX;
@@ -376,6 +383,10 @@ impl EventCursorState {
             core::ptr::addr_of_mut!((*dst).completed_event_words).write(completed_event_words);
             #[cfg(any(kani, all(test, any(hibana_repo_tests, hibana_generated_protocols))))]
             core::ptr::addr_of_mut!((*dst).completion_mutations).write(0);
+            #[cfg(all(test, any(hibana_repo_tests, hibana_generated_protocols)))]
+            core::ptr::addr_of_mut!((*dst).roll_credit_work).write(core::cell::Cell::new((0, 0)));
+            #[cfg(all(test, any(hibana_repo_tests, hibana_generated_protocols)))]
+            core::ptr::addr_of_mut!((*dst).preview_query_work).write(core::cell::Cell::new([0; 3]));
             let mut lane_idx = 0usize;
             while lane_idx < logical_lane_count {
                 lane_cursors.add(lane_idx).write(0);
@@ -405,6 +416,49 @@ pub(crate) struct EventCursor {
 }
 
 impl EventCursor {
+    #[cfg(all(test, any(hibana_repo_tests, hibana_generated_protocols)))]
+    pub(crate) fn preview_query_work(&self) -> [u64; 3] {
+        self.state().preview_query_work.get()
+    }
+
+    #[cfg(all(test, any(hibana_repo_tests, hibana_generated_protocols)))]
+    fn record_preview_query_work(&self, reference: u64, cached: u64, compared: u64) {
+        let before = self.state().preview_query_work.get();
+        let added = [reference, cached, compared];
+        self.state()
+            .preview_query_work
+            .set(core::array::from_fn(|index| {
+                before[index]
+                    .checked_add(added[index])
+                    .expect("preview query count exhausted")
+            }));
+    }
+
+    #[cfg(all(test, any(hibana_repo_tests, hibana_generated_protocols)))]
+    pub(crate) fn roll_credit_work(&self) -> (u64, u64) {
+        self.state().roll_credit_work.get()
+    }
+
+    #[cfg(all(test, any(hibana_repo_tests, hibana_generated_protocols)))]
+    fn record_roll_credit_work(&self, search: bool) {
+        let (searches, candidates) = self.state().roll_credit_work.get();
+        self.state().roll_credit_work.set(if search {
+            (
+                searches
+                    .checked_add(1)
+                    .expect("credit search count exhausted"),
+                candidates,
+            )
+        } else {
+            (
+                searches,
+                candidates
+                    .checked_add(1)
+                    .expect("credit candidate count exhausted"),
+            )
+        });
+    }
+
     #[cfg(all(hibana_profile, test, hibana_repo_tests))]
     pub(crate) fn work_counts(&self) -> [(&'static str, u64); work::NAMES.len()] {
         self.machine.event_program.work.report()

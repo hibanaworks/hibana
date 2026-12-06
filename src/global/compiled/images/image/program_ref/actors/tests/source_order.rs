@@ -284,6 +284,17 @@ fn compare<const E: usize, const B: usize>(tree: &Tree) {
             "roll bounds {tree:?}: {marker}"
         );
         if let Some((child, start, end)) = image.source_roll_at_scan(marker) {
+            let expected: Vec<_> = rolls[start]
+                .iter()
+                .copied()
+                .skip_while(|scope| !scope.same(child))
+                .skip(1)
+                .collect();
+            assert_eq!(
+                image.source_roll_parents(child).collect::<Vec<_>>(),
+                expected,
+                "roll parents {tree:?}: {child:?}",
+            );
             for event in (0..=events + 1).chain([usize::MAX]) {
                 let expected = (0..source.scope_markers().len()).any(|m| {
                     image.source_parallel_at(m).is_some_and(|(a, split, b)| {
@@ -298,6 +309,14 @@ fn compare<const E: usize, const B: usize>(tree: &Tree) {
                 );
             }
         }
+    }
+    for invalid in [
+        ScopeId::none(),
+        ScopeId::parallel(8191),
+        ScopeId::route(8191),
+        ScopeId::roll_scope(8191),
+    ] {
+        assert_eq!(image.source_roll_parents(invalid).next(), None);
     }
     for event in (0..=events + 1).chain([usize::MAX]) {
         assert_eq!(
